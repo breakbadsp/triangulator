@@ -1,6 +1,8 @@
 # Rules for $HOME/ai/scripts/kaizen-checks.sh. Tab-separated. See its header.
-@all	Makefile
+@all	.kaizen-checks Makefile
 @skip	*.md docs/* .claude/* .codex/*
-setup-ai	.kaizen-checks scripts/setup-ai.sh tests/test_setup_ai.py	python3 -m unittest tests/test_setup_ai.py
-dashboard	dashboard/*	cd dashboard && npm run check
+setup-ai	scripts/setup-ai.sh tests/test_setup_ai.py	python3 -m unittest tests/test_setup_ai.py
+qa-summary	README.md docs/qa/* tests/test_qa_summary.py	python3 -m unittest tests/test_qa_summary.py
+benchmark-page	docs/sampler-benchmark.* docs/sampling-performance.json docs/assets/sampler-benchmark.svg tests/test_sampler_benchmark_page.py	python3 -m unittest tests/test_sampler_benchmark_page.py
+dashboard	dashboard/*	make dashboard-check dashboard/dist/index.html
 cpp	sampler/* collector/* common/*	make check

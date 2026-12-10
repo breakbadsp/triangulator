@@ -819,12 +819,12 @@
 - Test: Configure `process_patterns = ["T3*"]` with a running process named `t3code` that has at least two direct children whose names no rule matches. Open the fleet page. Stop `t3code`. Add a pattern that differs from another only in case.
 - Expected: `t3code` has a tile. Its children have none, and they do not count as excluded. The duplicate pattern is rejected and the previous rules stay.
 
-## QA-135: LoomFlow setup on another machine
+## QA-135: KaizenFlow setup on another machine
 
 - Status: NOT_RUN
 - Driver: judged
-- Test: Clone Triangulator in a disposable user account with no `~/ai`. Run `bash scripts/setup-ai.sh`, then start `/loomflow` in Claude Code. Repeat after a new ai-assets `main` commit. Block access to GitHub and start another session. Restore access, change a tracked file in `~/ai`, and retry.
-- Expected: Setup installs the shared files and reports the current ai-assets commit. Each LoomFlow session runs setup before reading the shared command. The next session uses the new commit. Network failure or tracked local edits stop the session with an error. Local edits stay intact.
+- Test: Clone Triangulator in a disposable user account with no `~/ai`. Run `bash scripts/setup-ai.sh`, then start `/kaizenflow` in Claude Code. Repeat after a new ai-assets `main` commit. Block access to GitHub and re-run setup. Restore access, change a tracked file in `~/ai`, and retry.
+- Expected: Setup clones or fast-forwards `~/ai`, runs `install.sh`, verifies the KaizenFlow command, reviewer, and merge script, and reports the current ai-assets commit. Re-running after an upstream commit updates `~/ai`. Network failure or tracked local edits stop setup with an error while keeping local edits intact.
 
 ## QA-136: Assessment verdict help
 

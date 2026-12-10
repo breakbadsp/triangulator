@@ -121,6 +121,27 @@ class SetupAITests(unittest.TestCase):
         self.commit(self.remote)
         self.setup_ai(success=False)
 
+    def test_missing_kaizenflow_install_is_rejected(self):
+        for missing in ("kaizenflow.md", "kaizen-reviewer.md", "kaizen-merge.sh"):
+            with self.subTest(missing=missing):
+                self.setUp()
+                if missing == "kaizen-merge.sh":
+                    (self.remote / "scripts/kaizen-merge.sh").unlink()
+                else:
+                    create_cmd = 'touch "$HOME/.claude/commands/kaizenflow.md"\n'
+                    create_rev = 'touch "$HOME/.claude/agents/kaizen-reviewer.md"\n'
+                    body = (
+                        '#!/bin/bash\nset -eu\n'
+                        'mkdir -p "$HOME/.claude/commands" "$HOME/.claude/agents"\n'
+                        + ("" if missing == "kaizenflow.md" else create_cmd)
+                        + ("" if missing == "kaizen-reviewer.md" else create_rev)
+                        + 'git -C "$HOME/ai" rev-parse HEAD > "$HOME/installed-commit"\n'
+                    )
+                    (self.remote / "install.sh").write_text(body)
+                self.commit(self.remote)
+                result = self.setup_ai(success=False)
+                self.assertIn("KaizenFlow installation check failed", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
