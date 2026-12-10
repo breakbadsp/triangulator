@@ -1,0 +1,6 @@
+# Rules for $HOME/ai/scripts/kaizen-checks.sh. Tab-separated. See its header.
+@all	Makefile
+@skip	*.md docs/* .claude/* .codex/*
+setup-ai	.kaizen-checks scripts/setup-ai.sh tests/test_setup_ai.py	python3 -m unittest tests/test_setup_ai.py
+dashboard	dashboard/*	cd dashboard && npm run check
+cpp	sampler/* collector/* common/*	make check
