@@ -62,7 +62,8 @@ See [Multi-target design](docs/multi-target-design.md).
   before you make C++ changes. Do not skip the C++ rules without saying so.
 - For C++ changes, run `make format` and `make format-check`. Keep the default
   warning flags and `-Werror` enabled.
-- Each commit must build and pass `make check`.
+- Run targeted unit tests while coding; run `make format-check` and `make check`
+  once before pushing.
 
 ## Frontend skills
 
@@ -98,28 +99,23 @@ These skills are manual-only. Repository rules govern checks and delivery.
 
 ## Git workflow
 
-Before each LoomFlow session, run `bash scripts/setup-ai.sh` from the repository
-root. It installs or updates the shared ai-assets files and checks the LoomFlow
-references. If it fails, stop and report the error before loading shared instructions.
+Before a KaizenFlow session when `~/ai` may be stale, run `bash scripts/setup-ai.sh`
+from the repository root to update `ai-assets` and install shared links.
 
 1. Create a new worktree and a descriptive branch for each change, including
    documentation. Never edit in the primary checkout or on `master`.
-2. When the change is complete and checks pass, commit, push, and open a pull
-   request against `master` without a separate request. In Claude Code, start
-   a change with `/loomflow <task>`, or run `/loomflow <PR>` on an open PR
-   (`.claude/commands/loomflow.md`; tool-neutral definition in
-   [LoomFlow](docs/loomflow.md)). For a task, it sizes and builds the change
-   first. It reviews the PR, merges only when no `blocker` or `major` issue is
-   open, and reports anything still open for manual handling. A run never
-   starts itself again, and agents that `/loomflow` starts never run it. Other
-   agents, such as Codex, stop after they open the PR and report its URL.
-3. After confirmed merge, preserve uncommitted and untracked work. Remove the
-   worktree with `git worktree remove` from another checkout. Never force removal
-   or remove the primary checkout.
+2. Follow KaizenFlow (`$HOME/ai/claude/commands/kaizenflow.md`): specify and pick
+   a depth (`quick`, `standard`, or `deep`), build and prove locally, push once,
+   run a fresh `kaizen-reviewer` when depth requires it, and merge only through
+   `$HOME/ai/scripts/kaizen-merge.sh <PR> <head SHA> --log "<fields>" --cleanup`.
+   Other agents that do not run KaizenFlow stop after opening the PR and report
+   its URL.
+3. After confirmed merge, remove the linked worktree (or pass `--cleanup` to
+   `kaizen-merge.sh`). Never force removal or remove the primary checkout.
 
 ## Review triage
 
-- Check command for the merge gate: `make check`. Formatter: `make format`.
-- Sensitive paths, which always get the full review: `sampler/`,
-  `collector/`, `common/`, `Makefile`, `deploy/`,
-  `.github/`, `.claude/`, `AGENTS.md`, and `docs/loomflow.md`.
+- Check command for the merge gate: `make check` (`.kaizen-checks`). Formatter:
+  `make format`.
+- Sensitive paths (use `deep` depth per KaizenFlow): `sampler/`, `collector/`,
+  `common/`, `Makefile`, `deploy/`, `.github/`, `.claude/`, and `AGENTS.md`.
