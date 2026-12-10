@@ -1,5 +1,6 @@
 #pragma once
 
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <filesystem>
@@ -23,7 +24,7 @@ inline int RuntimeThreadCount(bool p_warm_up)
     std::jthread warmup(
         [tid = &warmup_tid]
         {
-          *tid = ::gettid();
+          *tid = static_cast<pid_t>(::syscall(SYS_gettid));
         });
   }
   // A joined thread can remain in /proc until the kernel finishes its exit.
