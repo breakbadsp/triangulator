@@ -27,7 +27,7 @@ Select cases from the paths the change touches. This is the only source of this 
 
 | Path | Cases |
 | --- | --- |
-| `dashboard/`, `collector/dashboard.html` | UI, replay, help, and target-selection cases, such as QA-005, QA-007, QA-061 to QA-063, QA-082 to QA-100 |
+| `dashboard/` | UI, replay, help, and target-selection cases, such as QA-005, QA-007, QA-061 to QA-063, QA-082 to QA-100 |
 | `sampler/` | Sampler cases, such as QA-030 and QA-060 |
 | `collector/` (not the dashboard) | Collector and API cases, such as QA-058 and QA-078 |
 | `scripts/`, `deploy/` | Install, upgrade, and script cases, such as QA-001, QA-006, QA-065, QA-067 to QA-070 |
@@ -36,4 +36,3 @@ Select cases from the paths the change touches. This is the only source of this 
 - A case whose code the change does not touch is "Excluded (out of scope)". Record it in the run record with the reason. Never mark it PASSED. Never drop it silently.
 - A known failure outside the scope keeps its FAILED row and old record. List it as a known issue. Do not measure it again.
 - Run each check once. Retry a failed case once at most. Do not confirm a passing case again. Stop at the first blocker.
-- Branch `feature/react-dashboard`: the React rewrite is UI only. Exclude QA-060 (sampler CPU budget) as a known issue. It has failed since source 384352f. The recovery rule is in `sampler/budget.hpp`. It is not user-serious. Its FAILED row stays unchanged.

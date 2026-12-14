@@ -32,6 +32,19 @@ class BuildOptionsTests(unittest.TestCase):
             (tools / name).symlink_to(shutil.which(name))
         return tools
 
+    def test_default_cxxflags_preserve_warnings_and_werror(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.prepare(directory)
+            result = self.run_make(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            options = (Path(directory) / "build/build_options").read_text().split()
+            for flag in ("-Wall", "-Wextra", "-Werror", "-Wconversion", "-Wshadow"):
+                self.assertIn(
+                    flag,
+                    options,
+                    f"Makefile default CXXFLAGS must keep {flag} enabled.",
+                )
+
     def test_required_thread_library_preserves_custom_libraries(self):
         for libraries in ("", "-lm"):
             with self.subTest(libraries=libraries), tempfile.TemporaryDirectory() as directory:
