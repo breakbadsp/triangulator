@@ -5,59 +5,21 @@ disable-model-invocation: true
 license: MIT
 metadata:
   upstream: https://github.com/cursor/plugins/blob/99b609a72323b70204eab407c622f436e858e112/pstack/skills/architect/SKILL.md
-  adaptation: Self-contained workflow with repository model, delegation, and shipping rules.
+  adaptation: Consolidated workflow and design red flags without duplicated reference prompts.
 ---
 
 # Architect
 
-Settle the shape of the code before implementation. Start with caller usage.
-Derive types and module boundaries from that usage.
+Settle the shape of the code before implementation. Start with caller usage, then derive types and module boundaries.
 
-## Phase A: Ground the problem
-
-Read the relevant callers, implementation, tests, and design constraints.
-Trace the data flow and identify who owns each state. Use source history when
-the reason for an existing boundary affects the new design.
-
-Skip this phase only for new code with no surrounding system to integrate.
-
-## Phase B: Sketch
-
-Compare at least two different structures. A change to a name or parameter
-order is not a different structure. Keep each sketch small.
-
-Use [the candidate prompt](references/runner-prompt.md) for each sketch.
-Follow the repository model and delegation rules. Use independent agents
-when delegation is available and authorized. Otherwise, compare the sketches
-in the current session. Do not require a particular provider or model.
-
-Screen each candidate with [the design checks](references/design-red-flags.md).
-Choose the structure that hides the required complexity behind the smallest
-useful interface. Record why an alternative lost.
-
-## Phase C: Agree
-
-Continue to implementation unless the user requested a design checkpoint.
-When the user asks for design only, stop after the sketch.
-
-Use [the rationale template](references/rationale-template.md) only for
-decisions that code cannot show. Keep a small decision in the PR description
-or a short comment. Do not create a separate document without a need.
-
-## Phase D: Implement
-
-Implement against the selected usage and types. Use temporary stubs only in
-the sketch or where the repository permits them. Do not ship stubs.
-
-If implementation repeatedly needs casts, extra flags, or caller knowledge
-of internal stages, check the design again. Repeated workarounds indicate a
-wrong structure. Return to Phase A with the new evidence, then revise the
-sketch. Do not add layers to preserve a failed design.
-
-## Verification and delivery
-
-Run the relevant behavior checks against the working implementation. Follow
-the repository check and PR workflow. This skill does not authorize a merge
-or other external action.
-
-Report the chosen structure, the tradeoff, and the verification result.
+1. **Ground:** read relevant callers, implementation, tests, constraints, and git history where existing boundaries matter. Trace data flow and state ownership. Skip only for greenfield code with no integration.
+2. **Sketch:** compare at least two structurally different designs (not mere renames). Start each with 2–3 caller examples, choose data structures before logic, and trace retries or partial failures. Follow repository delegation rules; compare locally when not delegating. Screen every candidate against these red flags:
+   - **Shallow module / pass-through method:** large public surface hiding little policy, or forwarding layers adding no abstraction.
+   - **Information leakage:** public re-exports of wire, storage, or framework details instead of parsing at the boundary.
+   - **Temporal decomposition:** splitting load/validate/transform/save across modules instead of grouping around owned domain knowledge.
+   - **Split ownership:** multiple writers or copies of the same state.
+   - **Two ways to do one task:** keep one path and delete legacy callers in the same change.
+   - **Importable internals:** hide internal helpers so outside imports fail the build.
+   - **Hand-synced lists:** derive repeated lists from one source or fail the build on drift.
+3. **Agree:** continue to implementation unless the user asked for a design-only checkpoint. Record rationale in the PR description or a short comment; add a separate doc only for decisions code cannot show.
+4. **Implement & verify:** ship no temporary stubs. If implementation repeatedly needs casts, extra flags, or caller knowledge of internal stages, return to step 1 instead of layering workarounds. Run behavior checks, follow repository PR rules (never merge without authorization), and report the chosen structure, tradeoff, and verification result.

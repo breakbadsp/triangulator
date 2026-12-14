@@ -100,22 +100,6 @@ process_patterns = ["worker-*"]
   process, stale data, and a capacity limit. Do not show an endless loader
   for a configured name with no running process.
 
-### Acceptance before implementation is complete
-
-- Verify that adding one name needs only one configuration list entry.
-- Start two processes with the same selected name after sampler startup.
-  Both must appear within the documented discovery delay without a reload.
-- Verify exact and glob matches, overlapping rules, exits, restarts, and
-  PID reuse. Verify discovery when the sampler starts with no matches.
-- Verify valid edits, atomic file replacement, invalid edits, `SIGHUP`, and
-  restart persistence. Target-only edits must preserve unchanged sessions.
-- Verify limits and allocation behavior during discovery and process churn.
-  Existing instances must continue when capacity is exhausted.
-- Verify enabled local controls with a remote browser, disabled remote
-  sampler controls, rejected direct remote API mutations, and mixed hosts.
-- Add contextual help and manual QA cases with the implementation. Leave
-  unexecuted cases `NOT_RUN`. Run the required checks and overhead tests.
-
 ### Implementation decisions
 
 - Globs use whole-name `*` and `?` and ignore ASCII case, so `T3*` matches
