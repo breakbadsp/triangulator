@@ -43,10 +43,8 @@ exception first (see [Multi-target design](docs/multi-target-design.md)):
 
 ## Frontend and dashboard
 
-Manual-only local skills (read only when needed):
-- `.agents/skills/typescript-best-practices/SKILL.md` (TypeScript/TSX)
-- `.agents/skills/architect/SKILL.md` (substantial frontend design/redesign)
-- `.agents/skills/visual-parity/SKILL.md` (UI migration parity)
+Manual-only local skill (read before editing `.ts`/`.tsx` files):
+- `.agents/skills/typescript-best-practices/SKILL.md`
 
 Follow [source help rules](docs/contextual-help-design.md) for dashboard help.
 Dashboard help topics and manual QA cases are product/test material and stay
