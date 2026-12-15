@@ -22,6 +22,8 @@ export interface ChartSeries<P> {
   color: string;
   get: (point: P) => number | null | undefined;
   format?: (value: unknown) => string;
+  /** Optional per-series severity thresholds for multi-series hover readouts. */
+  thresholds?: SeverityThresholds;
 }
 const NO_MARKERS: readonly number[] = [];
 const PAD = { l: 52, r: 14, t: 10, b: 22 };
@@ -227,12 +229,16 @@ export function TimeChart<P extends { t: number }>({
           sum += value || 0;
           cy = y(sum);
         } else if (isNum(value)) cy = y(value);
-        const level =
-          thresholds && index === 0
-            ? evaluateSeverity(value, thresholds)
-            : null;
+        const seriesThresholds =
+          item.thresholds ?? (thresholds && index === 0 ? thresholds : null);
+        const level = seriesThresholds
+          ? evaluateSeverity(value, seriesThresholds)
+          : null;
         const dotColor =
-          severityStroke && level && level !== "neutral" && level !== "good"
+          (severityStroke || !!item.thresholds) &&
+          level &&
+          level !== "neutral" &&
+          level !== "good"
             ? `var(--${level})`
             : item.color;
         if (cy !== null && (!stacked || value))

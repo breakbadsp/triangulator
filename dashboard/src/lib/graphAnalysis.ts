@@ -144,6 +144,20 @@ export const GRAPH_THRESHOLDS = {
     critical: 50,
     basis: "I/O PSI some ≥ 10% warns of tasks stalled waiting on storage",
   },
+  memoryPressureFull: {
+    direction: "above",
+    serious: 2,
+    critical: 10,
+    basis:
+      "Memory PSI full ≥ 2% means all tasks stalled on reclaim or swap at once",
+  },
+  ioPressureFull: {
+    direction: "above",
+    serious: 5,
+    critical: 20,
+    basis:
+      "I/O PSI full ≥ 5% means all non-idle tasks stalled on storage at once",
+  },
   majorFaults: {
     direction: "above",
     warning: 0.01,
@@ -400,6 +414,122 @@ export function computeStats<P extends { t: number }>(
   };
 }
 
+/**
+ * Evaluate multi-series stats where each series may have its own severity
+ * thresholds (e.g., combined PSI CPU/Memory/I/O, or some+full PSI).
+ */
+export function computeMultiSeriesStats<P extends { t: number }>(
+  points: readonly P[],
+  series: readonly {
+    readonly get: (point: P) => number | null | undefined;
+    readonly thresholds?: SeverityThresholds;
+  }[],
+): SeriesStats {
+  const perPointMax: { t: number; v: number; sev: GraphSeverity }[] = [];
+  const hasAnyThreshold = series.some((item) => !!item.thresholds);
+  for (const point of points) {
+    let bestVal: number | null = null;
+    let rowSev: GraphSeverity = "neutral";
+    for (const item of series) {
+      const value = item.get(point);
+      if (!isNum(value)) continue;
+      if (bestVal === null || value > bestVal) bestVal = value;
+      if (item.thresholds) {
+        const level = evaluateSeverity(value, item.thresholds);
+        if (SEVERITY_RANK[level] > SEVERITY_RANK[rowSev]) rowSev = level;
+      }
+    }
+    if (bestVal !== null)
+      perPointMax.push({ t: point.t, v: bestVal, sev: rowSev });
+  }
+  if (!perPointMax.length)
+    return {
+      count: 0,
+      latest: null,
+      min: null,
+      mean: null,
+      p95: null,
+      max: null,
+      peakAt: null,
+      breachCount: 0,
+      breachPct: null,
+      worst: "neutral",
+      latestLevel: "neutral",
+    };
+  let sum = 0;
+  let min = Infinity;
+  let max = -Infinity;
+  let peakAt: number | null = null;
+  let peakSevRank = -1;
+  let peakSevVal = -Infinity;
+  let breachCount = 0;
+  let worst: GraphSeverity = hasAnyThreshold ? "good" : "neutral";
+  for (const sample of perPointMax) {
+    sum += sample.v;
+    if (sample.v < min) min = sample.v;
+    if (sample.v > max) max = sample.v;
+    const rank = SEVERITY_RANK[sample.sev];
+    if (rank >= SEVERITY_RANK.warning) breachCount++;
+    if (rank > SEVERITY_RANK[worst]) worst = sample.sev;
+    if (rank > peakSevRank || (rank === peakSevRank && sample.v > peakSevVal)) {
+      peakSevRank = rank;
+      peakSevVal = sample.v;
+      peakAt = sample.t;
+    }
+  }
+  const sorted = perPointMax.map((sample) => sample.v).sort((a, b) => a - b);
+  const p95Index = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil(sorted.length * 0.95) - 1),
+  );
+  const latestSample = perPointMax.at(-1);
+  return {
+    count: perPointMax.length,
+    latest: latestSample?.v ?? null,
+    min,
+    mean: sum / perPointMax.length,
+    p95: sorted[p95Index] ?? null,
+    max,
+    peakAt,
+    breachCount,
+    breachPct: hasAnyThreshold
+      ? (100 * breachCount) / perPointMax.length
+      : null,
+    worst,
+    latestLevel: latestSample?.sev ?? "neutral",
+  };
+}
+
+/**
+ * Compute an explicit Y-axis range for memory-zoom charts (including negative
+ * downward stack offsets) so lines never fall outside the SVG plot.
+ */
+export function memoryZoomTrend(
+  points: readonly { v: number | null }[],
+  isOffset: boolean,
+): { min: number; max: number; base: number | null } | null {
+  const values = points.map((point) => point.v).filter(isNum);
+  if (!values.length) return null;
+  let low = Math.min(...values);
+  let high = Math.max(...values);
+  if (isOffset) {
+    low = Math.min(low, 0);
+    high = Math.max(high, 0);
+  }
+  if (low === high) {
+    const pad = Math.max(4096, Math.abs(low) * 0.1);
+    return {
+      min: isOffset ? low - pad : Math.max(0, low - pad),
+      max: high + pad,
+      base: isOffset ? 0 : null,
+    };
+  }
+  const pad = (high - low) * 0.1;
+  const min = isOffset ? low - pad : Math.max(0, low - pad);
+  const max = high + pad;
+  return { min, max, base: isOffset ? 0 : null };
+}
+
 /** Formatters with explicit units for small sparklines and axes. */
 export const formatRate = (value: unknown) =>
   isNum(value) ? `${num(value, value < 10 && value > 0 ? 1 : 0)}/s` : "—";
@@ -451,13 +581,17 @@ export type GraphDescriptor =
       readonly nice?: (value: number) => number;
       readonly minMax?: number;
       readonly thresholds?: SeverityThresholds;
+      readonly thresholdNote?: string;
       readonly severityStroke?: boolean;
       readonly stacked?: boolean;
       readonly filterPid?: number | null;
+      /** Optional aggregate accessor for stats/severity (e.g. rx + tx bytes). */
+      readonly statsGet?: (point: ResourcePoint) => number | null | undefined;
       readonly series: readonly {
         readonly label: string;
         readonly color: string;
         readonly get: (point: ResourcePoint) => number | null | undefined;
+        readonly thresholds?: SeverityThresholds;
         readonly primary?: boolean;
       }[];
     }
@@ -471,8 +605,13 @@ export type GraphDescriptor =
       readonly nice?: (value: number) => number;
       readonly minMax?: number;
       readonly thresholds?: SeverityThresholds;
+      readonly thresholdNote?: string;
       readonly severityStroke?: boolean;
       readonly stacked?: boolean;
+      /** False for metrics that require consecutive live ticks (e.g. thread churn). */
+      readonly replayable?: boolean;
+      /** Optional aggregate accessor for stats/severity (e.g. born + died). */
+      readonly statsGet?: (point: Point) => number | null | undefined;
       readonly overlay?: {
         readonly label: string;
         readonly color: string;
@@ -482,6 +621,7 @@ export type GraphDescriptor =
         readonly label: string;
         readonly color: string;
         readonly get: (point: Point) => number | null | undefined;
+        readonly thresholds?: SeverityThresholds;
         readonly primary?: boolean;
       }[];
     }
@@ -491,6 +631,7 @@ export type GraphDescriptor =
       readonly title: string;
       readonly subtitle: string;
       readonly yUnit: string;
+      readonly offset: boolean;
       readonly format: (value: unknown) => string;
       readonly color: string;
       readonly points: readonly { t: number; v: number | null }[];
@@ -533,12 +674,14 @@ export function resourceTileDescriptor(
             label: "CPU some",
             color: "var(--s-running)",
             get: (point) => point[`${scope}_cpu_some_pct`],
+            thresholds: GRAPH_THRESHOLDS.cpuPressureSome,
             primary: true,
           },
           {
             label: "CPU full",
             color: "var(--series-2)",
             get: (point) => point[`${scope}_cpu_full_pct`],
+            thresholds: GRAPH_THRESHOLDS.cpuPressureSome,
           },
         ],
       };
@@ -552,6 +695,8 @@ export function resourceTileDescriptor(
         format: pct,
         minMax: 5,
         thresholds: GRAPH_THRESHOLDS.memoryPressureSome,
+        thresholdNote:
+          "Memory PSI some ≥ 5% warns of reclaim/swap stalls; full ≥ 2% is serious (all tasks stalled).",
         severityStroke: true,
         filterPid: pid,
         series: [
@@ -559,12 +704,14 @@ export function resourceTileDescriptor(
             label: "Memory some",
             color: "var(--s-futex)",
             get: (point) => point[`${scope}_memory_some_pct`],
+            thresholds: GRAPH_THRESHOLDS.memoryPressureSome,
             primary: true,
           },
           {
             label: "Memory full",
             color: "var(--critical)",
             get: (point) => point[`${scope}_memory_full_pct`],
+            thresholds: GRAPH_THRESHOLDS.memoryPressureFull,
           },
         ],
       };
@@ -578,6 +725,8 @@ export function resourceTileDescriptor(
         format: pct,
         minMax: 5,
         thresholds: GRAPH_THRESHOLDS.ioPressureSome,
+        thresholdNote:
+          "I/O PSI some ≥ 10% warns of storage stalls; full ≥ 5% is serious (all non-idle tasks stalled).",
         severityStroke: true,
         filterPid: pid,
         series: [
@@ -585,12 +734,14 @@ export function resourceTileDescriptor(
             label: "I/O some",
             color: "var(--s-poll)",
             get: (point) => point[`${scope}_io_some_pct`],
+            thresholds: GRAPH_THRESHOLDS.ioPressureSome,
             primary: true,
           },
           {
             label: "I/O full",
             color: "var(--critical)",
             get: (point) => point[`${scope}_io_full_pct`],
+            thresholds: GRAPH_THRESHOLDS.ioPressureFull,
           },
         ],
       };
@@ -677,17 +828,23 @@ export function resourceTileDescriptor(
         minMax: 1024,
         thresholds: GRAPH_THRESHOLDS.socketQueueBytes,
         filterPid: pid,
+        statsGet: (point) =>
+          isNum(point.rx_queue_bytes) || isNum(point.tx_queue_bytes)
+            ? (point.rx_queue_bytes ?? 0) + (point.tx_queue_bytes ?? 0)
+            : null,
         series: [
           {
             label: "Receive queue",
             color: "var(--series-1)",
             get: (point) => point.rx_queue_bytes,
+            thresholds: GRAPH_THRESHOLDS.socketQueueBytes,
             primary: true,
           },
           {
             label: "Send queue",
             color: "var(--series-2)",
             get: (point) => point.tx_queue_bytes,
+            thresholds: GRAPH_THRESHOLDS.socketQueueBytes,
           },
         ],
       };
@@ -765,24 +922,28 @@ export function resourceTileDescriptor(
         yUnit: "%",
         format: pct,
         minMax: 5,
-        thresholds: GRAPH_THRESHOLDS.ioPressureSome,
+        thresholdNote:
+          "Per-resource PSI some thresholds: CPU ≥ 20%, Memory ≥ 5%, I/O ≥ 10%.",
         filterPid: pid,
         series: [
           {
             label: "CPU some",
             color: "var(--s-running)",
             get: (point) => point[`${scope}_cpu_some_pct`],
+            thresholds: GRAPH_THRESHOLDS.cpuPressureSome,
             primary: true,
           },
           {
             label: "Memory some",
             color: "var(--s-futex)",
             get: (point) => point[`${scope}_memory_some_pct`],
+            thresholds: GRAPH_THRESHOLDS.memoryPressureSome,
           },
           {
             label: "I/O some",
             color: "var(--s-poll)",
             get: (point) => point[`${scope}_io_some_pct`],
+            thresholds: GRAPH_THRESHOLDS.ioPressureSome,
           },
         ],
       };
@@ -889,12 +1050,13 @@ export function summaryTileDescriptor(
         id: "sum-churn",
         title: "Thread churn",
         subtitle:
-          "Threads observed starting or exiting per sample (lower bound).",
+          "Threads observed starting or exiting per sample (lower bound, live buffer only).",
         yUnit: "threads",
         format: formatCount,
         minMax: 5,
         thresholds: GRAPH_THRESHOLDS.threadChurnPerSample,
-        severityStroke: true,
+        replayable: false,
+        statsGet: (point) => point.born + point.died,
         series: [
           {
             label: "Started",
@@ -1035,24 +1197,28 @@ export function pressureChartDescriptor(
     yUnit: "%",
     format: pct,
     minMax: 5,
-    thresholds: GRAPH_THRESHOLDS.ioPressureSome,
+    thresholdNote:
+      "Per-resource PSI some thresholds: CPU ≥ 20%, Memory ≥ 5%, I/O ≥ 10%.",
     filterPid: r.pid ?? null,
     series: [
       {
         label: "CPU some",
         color: "var(--s-running)",
         get: (point) => point[`${scope}_cpu_some_pct`],
+        thresholds: GRAPH_THRESHOLDS.cpuPressureSome,
         primary: true,
       },
       {
         label: "Memory some",
         color: "var(--s-futex)",
         get: (point) => point[`${scope}_memory_some_pct`],
+        thresholds: GRAPH_THRESHOLDS.memoryPressureSome,
       },
       {
         label: "I/O some",
         color: "var(--s-poll)",
         get: (point) => point[`${scope}_io_some_pct`],
+        thresholds: GRAPH_THRESHOLDS.ioPressureSome,
       },
     ],
   };
@@ -1080,6 +1246,7 @@ export function memoryZoomDescriptor(
       ? "Boundary offset relative to the first available memory-map sample."
       : "Resident anonymous memory from recent memory-map samples.",
     yUnit: offset ? "offset" : "bytes",
+    offset,
     format: (value) =>
       isNum(value) ? (offset ? signed(value) : memoryBytes(value)) : "—",
     color,

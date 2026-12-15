@@ -62,3 +62,35 @@ test("axis-mode Sparkline appends explicit unit for unitless counts", () => {
   );
   expect(yTicks).toEqual(["50 FDs", "0"]);
 });
+
+test("axis-mode Sparkline positions samples by timestamp within [from, to], not uniformly by index", () => {
+  // 2 minutes of data at the end of a 24 h window (from=0, to=86400).
+  const { container } = render(
+    <Sparkline
+      values={[10, 40]}
+      times={[86280, 86400]}
+      from={0}
+      to={86400}
+      color="var(--series-1)"
+      yFormat={pct}
+      unit="%"
+    />,
+  );
+  const polyPoints = container
+    .querySelector("polyline")
+    ?.getAttribute("points")
+    ?.split(" ");
+  const firstX = Number(polyPoints?.[0]?.split(",")[0]);
+  const lastX = Number(polyPoints?.[1]?.split(",")[0]);
+  expect(firstX).toBeGreaterThan(99);
+  expect(lastX).toBe(100);
+  // Wash polygon must also start at firstX, not at x=0.
+  const washStart = Number(
+    container
+      .querySelector("polygon")
+      ?.getAttribute("points")
+      ?.split(" ")[0]
+      ?.split(",")[0],
+  );
+  expect(washStart).toBeCloseTo(firstX, 1);
+});

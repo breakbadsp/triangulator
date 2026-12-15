@@ -3,13 +3,17 @@ import { ApiError, getJson } from "../api/client";
 import { parseReplay, type ReplayBounds } from "../api/replay";
 import type { ResourceHistory } from "../api/types";
 import { asResourcePoints, type ResourcePoint } from "../lib/assess/memory";
+import { niceBytes } from "../lib/chart";
 import { date, duration, isNum, num } from "../lib/format";
 import {
   SEVERITY_LABELS,
+  computeMultiSeriesStats,
   computeStats,
   evaluateSeverity,
+  memoryZoomTrend,
   replaySnapshotToPoint,
   sampleReplayTimes,
+  worstSeverity,
   type GraphDescriptor,
   type GraphSeverity,
 } from "../lib/graphAnalysis";
@@ -131,11 +135,13 @@ function GraphInspectorInner({
 }: Omit<GraphInspectorProps, "descriptor"> & { descriptor: GraphDescriptor }) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const hasRecordings = bounds?.first != null && bounds.last != null;
+  const replayable =
+    descriptor.kind === "process" ? descriptor.replayable !== false : false;
   const defaultRange =
     descriptor.kind === "resource"
       ? 3600
       : descriptor.kind === "process"
-        ? recorded && hasRecordings
+        ? recorded && hasRecordings && replayable
           ? 3600
           : 900
         : 900;
@@ -225,10 +231,11 @@ function GraphInspectorInner({
     };
   }, [descriptor.kind, request]);
 
-  // Fetch sampled /api/replay history when inspecting a process descriptor beyond live buffer.
+  // Fetch sampled /api/replay history when inspecting a replayable process descriptor beyond live buffer.
   const bufferStart = series.points[0]?.t ?? Infinity;
   const needsReplay =
     descriptor.kind === "process" &&
+    replayable &&
     hasRecordings &&
     (recorded || request.start < bufferStart - 15 || series.points.length < 2);
 
@@ -399,21 +406,43 @@ function GraphInspectorInner({
         statusNote = processState.note;
       }
     } else {
-      statusNote = `${String(processPoints.length)} live samples in this tab (${duration(windowEnd - windowStart)} window).${hasRecordings ? " Select 1 h+ or a custom range to query collector recordings." : ""}`;
+      statusNote = !replayable
+        ? `${String(processPoints.length)} live samples in this tab (${duration(windowEnd - windowStart)} window). Computed from consecutive live ticks (up to 15 min); sparse recordings cannot measure per-second churn.`
+        : `${String(processPoints.length)} live samples in this tab (${duration(windowEnd - windowStart)} window).${hasRecordings ? " Select 1 h+ or a custom range to query collector recordings." : ""}`;
     }
   } else {
     statusNote = `${String(memoryZoomPoints.length)} memory-map samples kept in this tab (up to 15 min).`;
   }
 
-  // Compute performance-engineering statistics on the primary series.
+  // Compute performance-engineering statistics across primary, aggregate, or per-series thresholds.
+  const hasSeriesThresholds =
+    descriptor.kind !== "memory-zoom" &&
+    descriptor.series.some((item) => !!item.thresholds);
+  const hasAnyThresholds = !!descriptor.thresholds || hasSeriesThresholds;
   const stats = useMemo(() => {
     if (descriptor.kind === "resource") {
+      if (descriptor.statsGet)
+        return computeStats(
+          resourcePoints,
+          descriptor.statsGet,
+          descriptor.thresholds,
+        );
+      if (descriptor.series.some((item) => !!item.thresholds))
+        return computeMultiSeriesStats(resourcePoints, descriptor.series);
       const primary =
         descriptor.series.find((s) => s.primary) ?? descriptor.series[0];
       if (!primary) return computeStats([], () => null);
       return computeStats(resourcePoints, primary.get, descriptor.thresholds);
     }
     if (descriptor.kind === "process") {
+      if (descriptor.statsGet)
+        return computeStats(
+          processPoints,
+          descriptor.statsGet,
+          descriptor.thresholds,
+        );
+      if (descriptor.series.some((item) => !!item.thresholds))
+        return computeMultiSeriesStats(processPoints, descriptor.series);
       if (descriptor.stacked) {
         const sumOf = (point: Point) => {
           let total = 0;
@@ -441,6 +470,14 @@ function GraphInspectorInner({
     );
   }, [descriptor, resourcePoints, processPoints, memoryZoomPoints]);
 
+  const zoomTrend = useMemo(
+    () =>
+      descriptor.kind === "memory-zoom"
+        ? memoryZoomTrend(memoryZoomPoints, descriptor.offset)
+        : null,
+    [descriptor, memoryZoomPoints],
+  );
+
   const badgeSeverity: GraphSeverity =
     stats.worst !== "neutral" && stats.worst !== "good"
       ? stats.worst
@@ -461,11 +498,22 @@ function GraphInspectorInner({
         .slice(0, 200)
         .map((point) => {
           const vals = descriptor.series.map((s) => s.get(point));
-          const primaryVal = vals[0];
+          const severity = descriptor.statsGet
+            ? evaluateSeverity(
+                descriptor.statsGet(point),
+                descriptor.thresholds,
+              )
+            : descriptor.series.some((s) => !!s.thresholds)
+              ? worstSeverity(
+                  descriptor.series.map((s, idx) =>
+                    evaluateSeverity(vals[idx], s.thresholds),
+                  ),
+                )
+              : evaluateSeverity(vals[0], descriptor.thresholds);
           return {
             t: point.t,
             values: vals.map((val) => descriptor.format(val)),
-            severity: evaluateSeverity(primaryVal, descriptor.thresholds),
+            severity,
           };
         });
     }
@@ -475,11 +523,22 @@ function GraphInspectorInner({
         .slice(0, 200)
         .map((point) => {
           const vals = descriptor.series.map((s) => s.get(point));
-          const primaryVal = vals[0];
+          const severity = descriptor.statsGet
+            ? evaluateSeverity(
+                descriptor.statsGet(point),
+                descriptor.thresholds,
+              )
+            : descriptor.series.some((s) => !!s.thresholds)
+              ? worstSeverity(
+                  descriptor.series.map((s, idx) =>
+                    evaluateSeverity(vals[idx], s.thresholds),
+                  ),
+                )
+              : evaluateSeverity(vals[0], descriptor.thresholds);
           return {
             t: point.t,
             values: vals.map((val) => descriptor.format(val)),
-            severity: evaluateSeverity(primaryVal, descriptor.thresholds),
+            severity,
           };
         });
     }
@@ -492,6 +551,11 @@ function GraphInspectorInner({
         severity: evaluateSeverity(point.v, descriptor.thresholds),
       }));
   }, [descriptor, resourcePoints, processPoints, memoryZoomPoints]);
+
+  const thresholdBasis =
+    (descriptor.kind !== "memory-zoom"
+      ? descriptor.thresholdNote
+      : undefined) ?? descriptor.thresholds?.basis;
 
   const seriesHeaders =
     descriptor.kind === "memory-zoom"
@@ -541,7 +605,9 @@ function GraphInspectorInner({
                   ? RESOURCE_PRESETS
                   : [
                       ...PROCESS_LIVE_PRESETS,
-                      ...(hasRecordings ? PROCESS_REPLAY_PRESETS : []),
+                      ...(hasRecordings && replayable
+                        ? PROCESS_REPLAY_PRESETS
+                        : []),
                     ]
                 ).map(([seconds, label]) => (
                   <button
@@ -556,47 +622,51 @@ function GraphInspectorInner({
                   </button>
                 ))}
               </div>
-              <div className="nav-group">
-                <button
-                  type="button"
-                  aria-label="Pan earlier"
-                  onClick={() => {
-                    pan(-1);
-                  }}
-                >
-                  ◀ Earlier
-                </button>
-                <button
-                  type="button"
-                  aria-label="Pan later"
-                  onClick={() => {
-                    pan(1);
-                  }}
-                >
-                  Later ▶
-                </button>
-              </div>
-              <input
-                type="datetime-local"
-                step="1"
-                aria-label="Analysis start time"
-                value={fromInput}
-                onChange={(event) => {
-                  setFromInput(event.target.value);
-                }}
-              />
-              <input
-                type="datetime-local"
-                step="1"
-                aria-label="Analysis end time"
-                value={toInput}
-                onChange={(event) => {
-                  setToInput(event.target.value);
-                }}
-              />
-              <button type="button" onClick={loadCustom}>
-                Load
-              </button>
+              {(descriptor.kind === "resource" || replayable) && (
+                <>
+                  <div className="nav-group">
+                    <button
+                      type="button"
+                      aria-label="Pan earlier"
+                      onClick={() => {
+                        pan(-1);
+                      }}
+                    >
+                      ◀ Earlier
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Pan later"
+                      onClick={() => {
+                        pan(1);
+                      }}
+                    >
+                      Later ▶
+                    </button>
+                  </div>
+                  <input
+                    type="datetime-local"
+                    step="1"
+                    aria-label="Analysis start time"
+                    value={fromInput}
+                    onChange={(event) => {
+                      setFromInput(event.target.value);
+                    }}
+                  />
+                  <input
+                    type="datetime-local"
+                    step="1"
+                    aria-label="Analysis end time"
+                    value={toInput}
+                    onChange={(event) => {
+                      setToInput(event.target.value);
+                    }}
+                  />
+                  <button type="button" onClick={loadCustom}>
+                    Load
+                  </button>
+                </>
+              )}
               {zoomStack.length > 0 && (
                 <button type="button" onClick={resetZoom}>
                   Reset zoom
@@ -673,7 +743,7 @@ function GraphInspectorInner({
                 </button>
               )}
             </div>
-            {descriptor.thresholds && (
+            {hasAnyThresholds && (
               <div className="inspector-stat">
                 <div className="k">Above threshold</div>
                 <div className="v">
@@ -763,6 +833,8 @@ function GraphInspectorInner({
                   },
                 ]}
                 format={descriptor.format}
+                nice={niceBytes}
+                trend={zoomTrend}
                 yUnit={descriptor.yUnit}
                 thresholds={descriptor.thresholds}
                 height={280}
@@ -819,9 +891,9 @@ function GraphInspectorInner({
               )}
             </div>
 
-            {descriptor.thresholds?.basis && (
+            {thresholdBasis && (
               <p className="inspector-threshold-note">
-                <strong>Severity basis:</strong> {descriptor.thresholds.basis}
+                <strong>Severity basis:</strong> {thresholdBasis}
               </p>
             )}
           </div>
@@ -865,7 +937,7 @@ function GraphInspectorInner({
                         {label}
                       </th>
                     ))}
-                    {descriptor.thresholds && <th>Severity</th>}
+                    {hasAnyThresholds && <th>Severity</th>}
                     {canJumpToTimeline && <th />}
                   </tr>
                 </thead>
@@ -878,7 +950,7 @@ function GraphInspectorInner({
                           {val}
                         </td>
                       ))}
-                      {descriptor.thresholds && (
+                      {hasAnyThresholds && (
                         <td>
                           <span
                             className="sev-badge"
@@ -910,7 +982,7 @@ function GraphInspectorInner({
                         colSpan={
                           seriesHeaders.length +
                           1 +
-                          (descriptor.thresholds ? 1 : 0) +
+                          (hasAnyThresholds ? 1 : 0) +
                           (canJumpToTimeline ? 1 : 0)
                         }
                       >

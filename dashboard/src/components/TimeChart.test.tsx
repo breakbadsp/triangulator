@@ -255,3 +255,46 @@ test("dragging on the chart calls onZoomRange and clicking calls onSelectTime", 
   fireEvent.pointerUp(hit, { clientX: 320 });
   expect(onSelectTime).toHaveBeenCalledWith(200);
 });
+
+test("per-series thresholds evaluate each series independently in hover readouts", () => {
+  const { container } = render(
+    <TimeChart
+      topic="pressure"
+      points={[
+        { t: 0, cpu: 15, io: 60 },
+        { t: 10, cpu: 15, io: 60 },
+      ]}
+      series={[
+        {
+          label: "CPU some",
+          color: "blue",
+          get: (p) => p.cpu,
+          thresholds: {
+            direction: "above",
+            warning: 20,
+            serious: 40,
+            critical: 70,
+          },
+        },
+        {
+          label: "I/O some",
+          color: "green",
+          get: (p) => p.io,
+          thresholds: {
+            direction: "above",
+            warning: 10,
+            serious: 25,
+            critical: 50,
+          },
+        },
+      ]}
+    />,
+  );
+  const hit = container.querySelector("rect.chart-hit") as SVGRectElement;
+  fireEvent.pointerMove(hit, { clientX: 60, clientY: 40 });
+  wait();
+  const rows = readings();
+  // 15% CPU is healthy (< 20%), while 60% I/O is Critical (>= 50%).
+  expect(rows[0]).toBe("15.0CPU some");
+  expect(rows[1]).toBe("60.0 (Critical)I/O some");
+});

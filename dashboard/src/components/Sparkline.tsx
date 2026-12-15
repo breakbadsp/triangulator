@@ -155,23 +155,42 @@ export const Sparkline = memo(function Sparkline({
   );
   const strokeRef = stops ? `url(#${gradientId})` : baseColor;
 
+  const t0 = from ?? times?.[0];
+  const t1 = to ?? times?.at(-1);
+  const hasTime = isNum(t0) && isNum(t1) && t1 >= t0;
+  const useTimeX =
+    withAxes &&
+    hasTime &&
+    t1 > t0 &&
+    times !== undefined &&
+    times.length === values.length;
+
   let marks: ReactNode = null;
   if (numbers.length >= 2) {
     const step = width / (values.length - 1);
     const yAt = (value: number) =>
       plotH - 2 - ((value - floor) / (top - floor || 1)) * (plotH - 4);
-    const points = values
-      .map((value, index) =>
-        isNum(value)
-          ? `${(index * step).toFixed(1)},${yAt(value).toFixed(1)}`
-          : null,
-      )
-      .filter(Boolean)
+    const xAt = (index: number) => {
+      if (useTimeX) {
+        const ts = times[index];
+        if (isNum(ts))
+          return Math.max(0, Math.min(width, ((ts - t0) / (t1 - t0)) * width));
+      }
+      return index * step;
+    };
+    const plotted: { x: number; y: number }[] = [];
+    values.forEach((value, index) => {
+      if (isNum(value)) plotted.push({ x: xAt(index), y: yAt(value) });
+    });
+    const points = plotted
+      .map((pt) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
       .join(" ");
+    const firstX = useTimeX ? (plotted[0]?.x ?? 0) : 0;
+    const lastX = useTimeX ? (plotted.at(-1)?.x ?? width) : width;
     marks = (
       <>
         <polygon
-          points={`0,${String(plotH)} ${points} ${String(width)},${String(plotH)}`}
+          points={`${firstX.toFixed(1)},${String(plotH)} ${points} ${lastX.toFixed(1)},${String(plotH)}`}
           fill={strokeRef}
           fillOpacity={0.14}
         />
@@ -281,9 +300,6 @@ export const Sparkline = memo(function Sparkline({
 
   if (!withAxes) return svg;
 
-  const t0 = from ?? times?.[0];
-  const t1 = to ?? times?.at(-1);
-  const hasTime = isNum(t0) && isNum(t1) && t1 >= t0;
   const span = hasTime ? t1 - t0 : 0;
   const topLabel = yFormat(top);
   const bottomLabel = yFormat(floor);

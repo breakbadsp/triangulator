@@ -351,6 +351,12 @@ function Tiles({
   );
 }
 
+const PRESSURE_THRESHOLDS = {
+  cpu: GRAPH_THRESHOLDS.cpuPressureSome,
+  memory: GRAPH_THRESHOLDS.memoryPressureSome,
+  io: GRAPH_THRESHOLDS.ioPressureSome,
+} as const;
+
 const PRESSURE_COLUMNS = [
   ["cgroup", "some", "Cgroup some"],
   ["cgroup", "full", "Cgroup full"],
@@ -383,10 +389,10 @@ function Pressure({
           label: label + " some",
           color,
           get: (point: ResourcePoint) => point[`${shown}_${key}_some_pct`],
+          thresholds: PRESSURE_THRESHOLDS[key],
         }))}
         format={pct}
         yUnit="%"
-        thresholds={GRAPH_THRESHOLDS.ioPressureSome}
         height={170}
         minMax={5}
         from={now - range}
@@ -658,6 +664,7 @@ function Queues({
           label,
           color,
           get: (point: ResourcePoint) => point[column],
+          thresholds: GRAPH_THRESHOLDS.socketQueueBytes,
         }))}
         format={bytes}
         yUnit="bytes"

@@ -2,6 +2,7 @@ import { expect, test } from "vitest";
 import { asResourcePoints } from "./assess/memory";
 import {
   GRAPH_THRESHOLDS,
+  computeMultiSeriesStats,
   computeStats,
   evaluateSeverity,
   fdThresholds,
@@ -9,6 +10,7 @@ import {
   latestSeverity,
   loadSeverity,
   memoryLimitThresholds,
+  memoryZoomTrend,
   peakSeverity,
   pressureChartSeverity,
   replaySnapshotToPoint,
@@ -215,4 +217,45 @@ test("descriptors and tile metadata cover all summary and resource tiles", () =>
   const dropDesc = resourceTileDescriptor("Network drops", r, "cgroup");
   if (dropDesc.kind === "resource" && rp[0])
     expect(dropDesc.series[0]?.get(rp[0])).toBe(2);
+});
+
+test("memoryZoomTrend covers negative downward offsets with base 0", () => {
+  const range = memoryZoomTrend(
+    [{ v: 0 }, { v: -65536 }, { v: -131072 }],
+    true,
+  );
+  expect(range).not.toBeNull();
+  expect(range?.min).toBeLessThan(-131072);
+  expect(range?.max).toBeGreaterThan(0);
+  expect(range?.base).toBe(0);
+});
+
+test("computeMultiSeriesStats evaluates each PSI series against its own threshold", () => {
+  const pts = [
+    { t: 10, cpu: 15, mem: 0, io: 0 },
+    { t: 20, cpu: 0, mem: 25, io: 0 },
+  ];
+  const series = [
+    {
+      get: (p: (typeof pts)[number]) => p.cpu,
+      thresholds: GRAPH_THRESHOLDS.cpuPressureSome,
+    },
+    {
+      get: (p: (typeof pts)[number]) => p.mem,
+      thresholds: GRAPH_THRESHOLDS.memoryPressureSome,
+    },
+    {
+      get: (p: (typeof pts)[number]) => p.io,
+      thresholds: GRAPH_THRESHOLDS.ioPressureSome,
+    },
+  ];
+  // First point (15% CPU) is healthy; second point (25% mem) is serious.
+  const onlyCpu = computeMultiSeriesStats(pts.slice(0, 1), series);
+  expect(onlyCpu.worst).toBe("good");
+  expect(onlyCpu.breachCount).toBe(0);
+
+  const both = computeMultiSeriesStats(pts, series);
+  expect(both.worst).toBe("serious");
+  expect(both.breachCount).toBe(1);
+  expect(both.peakAt).toBe(20);
 });

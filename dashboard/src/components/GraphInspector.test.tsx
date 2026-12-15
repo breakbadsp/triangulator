@@ -1,8 +1,12 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
+  memoryZoomDescriptor,
+  pressureChartDescriptor,
   processLoadDescriptor,
+  queuesChartDescriptor,
   resourceTileDescriptor,
+  summaryTileDescriptor,
 } from "../lib/graphAnalysis";
 import { emptySeries, type Point, type Series } from "../lib/series";
 import { GraphInspector } from "./GraphInspector";
@@ -242,4 +246,215 @@ test("recorded mode caps historical resource queries at observation now", async 
   await flush();
   const req = requests.find((u) => u.pathname === "/api/resources");
   expect(Number(req?.searchParams.get("end"))).toBe(3000);
+});
+
+test("negative memory-zoom offsets (Main stack start) render inside the SVG plot with signed ticks", () => {
+  const descriptor = memoryZoomDescriptor(
+    "Main stack start ↓",
+    "var(--k-stack)",
+    true,
+    [
+      { t: 100, value: 0 },
+      { t: 110, value: -65536 },
+      { t: 120, value: -131072 },
+    ],
+  );
+  const { container } = render(
+    <GraphInspector
+      descriptor={descriptor}
+      now={120}
+      recorded={false}
+      series={emptySeries}
+      onClose={() => undefined}
+    />,
+  );
+  const yLabels = [
+    ...container.querySelectorAll("#inspector-chart .axis-label"),
+  ]
+    .slice(0, 3)
+    .map((node) => node.textContent);
+  expect(yLabels[0]).toContain("−");
+  const polyPoints = container
+    .querySelector("#inspector-chart polyline")
+    ?.getAttribute("points")
+    ?.split(" ");
+  expect(polyPoints?.length).toBe(3);
+  for (const pair of polyPoints ?? []) {
+    const py = Number(pair.split(",")[1]);
+    expect(py).toBeGreaterThanOrEqual(10);
+    expect(py).toBeLessThanOrEqual(258);
+  }
+});
+
+test("combined PSI inspector uses per-resource thresholds without misclassifying CPU or missing I/O", async () => {
+  fetchMock.mockImplementationOnce(
+    async () =>
+      await Promise.resolve(
+        Response.json({
+          rows: [
+            {
+              ts: 4000,
+              pid: 7,
+              elapsed_s: 5,
+              rss_bytes: 100,
+              cgroup_cpu_some_pct: 15,
+              cgroup_memory_some_pct: 0,
+              cgroup_io_some_pct: 0,
+            },
+            {
+              ts: 4500,
+              pid: 7,
+              elapsed_s: 5,
+              rss_bytes: 100,
+              cgroup_cpu_some_pct: 0,
+              cgroup_memory_some_pct: 0,
+              cgroup_io_some_pct: 60,
+            },
+          ],
+          bucket_s: 5,
+          truncated: false,
+          read_error: false,
+        }),
+      ),
+  );
+  const onInspectTimeline = vi.fn();
+  const descriptor = pressureChartDescriptor(
+    {
+      available: true,
+      pid: 7,
+      pressure: { cgroup: { cpu: { some: { pct: 15 } } } },
+    },
+    "cgroup",
+  );
+  render(
+    <GraphInspector
+      descriptor={descriptor}
+      now={5000}
+      recorded={false}
+      series={emptySeries}
+      bounds={{ first: 1000, last: 5000, interval_s: 5 }}
+      onInspectTimeline={onInspectTimeline}
+      onClose={() => undefined}
+    />,
+  );
+  await flush();
+  const dialog = screen.getByRole("dialog", {
+    name: "Analyze Pressure stalls (PSI)",
+  });
+  expect(dialog.textContent).toContain("Critical");
+  // Only the 60% I/O sample breached (50.0% of 2 samples); 15% CPU did not.
+  expect(dialog.textContent).toContain("50.0%");
+  fireEvent.click(
+    screen.getByRole("button", { name: /Inspect peak on Timeline/ }),
+  );
+  expect(onInspectTimeline).toHaveBeenCalledWith(4500);
+});
+
+test("thread churn inspector aggregates born + died and never fabricates zero replay data", async () => {
+  const pts: Point[] = [
+    {
+      t: 9800,
+      cpu: 10,
+      rd: 0,
+      sw: 0,
+      rb: 0,
+      wb: 0,
+      mf: 0,
+      n: 30,
+      busy: 0,
+      active: 1,
+      s: { running: 1 },
+      born: 0,
+      died: 0,
+      rss: null,
+      vm: null,
+    },
+    {
+      t: 9850,
+      cpu: 10,
+      rd: 0,
+      sw: 0,
+      rb: 0,
+      wb: 0,
+      mf: 0,
+      n: 5,
+      busy: 0,
+      active: 1,
+      s: { running: 1 },
+      born: 0,
+      died: 25,
+      rss: null,
+      vm: null,
+    },
+  ];
+  render(
+    <GraphInspector
+      descriptor={summaryTileDescriptor("churn")}
+      now={9900}
+      recorded={false}
+      series={{ ...emptySeries, session: "s1", points: pts, lastTick: 9850 }}
+      bounds={{ first: 1000, last: 9900, interval_s: 10 }}
+      onClose={() => undefined}
+    />,
+  );
+  await flush();
+  expect(requests.some((u) => u.pathname === "/api/replay")).toBe(false);
+  expect(screen.queryByRole("button", { name: "1 h" })).toBeNull();
+  const dialog = screen.getByRole("dialog", { name: "Analyze Thread churn" });
+  expect(dialog.textContent).toContain("Serious");
+  expect(dialog.textContent).toContain("25");
+});
+
+test("socket queues inspector evaluates send queue backpressure for peak, severity, and Timeline jump", async () => {
+  fetchMock.mockImplementationOnce(
+    async () =>
+      await Promise.resolve(
+        Response.json({
+          rows: [
+            {
+              ts: 4100,
+              pid: 7,
+              elapsed_s: 5,
+              rss_bytes: 100,
+              rx_queue_bytes: 0,
+              tx_queue_bytes: 0,
+            },
+            {
+              ts: 4600,
+              pid: 7,
+              elapsed_s: 5,
+              rss_bytes: 100,
+              rx_queue_bytes: 0,
+              tx_queue_bytes: 20 * 1024 * 1024,
+            },
+          ],
+          bucket_s: 5,
+          truncated: false,
+          read_error: false,
+        }),
+      ),
+  );
+  const onInspectTimeline = vi.fn();
+  render(
+    <GraphInspector
+      descriptor={queuesChartDescriptor({ available: true, pid: 7 })}
+      now={5000}
+      recorded={false}
+      series={emptySeries}
+      bounds={{ first: 1000, last: 5000, interval_s: 5 }}
+      onInspectTimeline={onInspectTimeline}
+      onClose={() => undefined}
+    />,
+  );
+  await flush();
+  const dialog = screen.getByRole("dialog", {
+    name: "Analyze Bytes waiting in sockets",
+  });
+  expect(dialog.textContent).toContain("Critical");
+  expect(dialog.textContent).toContain("20.0 MB");
+  expect(dialog.textContent).toContain("50.0%");
+  fireEvent.click(
+    screen.getByRole("button", { name: /Inspect peak on Timeline/ }),
+  );
+  expect(onInspectTimeline).toHaveBeenCalledWith(4600);
 });
