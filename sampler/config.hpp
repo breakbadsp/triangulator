@@ -4,11 +4,13 @@
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <expected>
 #include <format>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../common/target_wire.hpp"
@@ -231,11 +233,35 @@ ParseStringArray(std::string_view p_key, std::string_view p_items)
   return {};
 }
 
+// Accepted keys. The seen-key array used to be a literal, raised by hand
+// each time a key was added (5189ff1f, 028c8769, 98497441, a0fe15dc,
+// fcaffc6c). A missed bump rejects a valid file as too many keys, so the
+// list is the capacity. target_process and target_pid still take a slot
+// before the parser rejects them.
+inline constexpr auto kConfigKeys = std::to_array<std::string_view>({
+    "process_names",
+    "process_patterns",
+    "critical_names",
+    "rate_hz",
+    "cpu_budget_pct",
+    "critical_extra_budget_pct",
+    "collector",
+    "status_fallback",
+    "resource_interval_s",
+    "max_targets",
+    "memory_interval_s",
+});
+inline constexpr auto kRejectedConfigKeys = std::to_array<std::string_view>({
+    "target_process",
+    "target_pid",
+});
+
 [[nodiscard]] inline std::expected<Config, std::string> ParseConfig(
     std::string_view p_contents)
 {
   Config config;
-  std::array<std::string_view, 14> keys{};
+  std::array<std::string_view, kConfigKeys.size() + kRejectedConfigKeys.size()>
+      keys{};
   std::size_t key_count = 0;
   // A multi-line array: its key and the item text read so far.
   std::string_view array_key;
