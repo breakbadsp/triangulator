@@ -258,4 +258,19 @@ test("computeMultiSeriesStats evaluates each PSI series against its own threshol
   expect(both.worst).toBe("serious");
   expect(both.breachCount).toBe(1);
   expect(both.peakAt).toBe(20);
+  expect(both.worstAt).toBe(20);
+
+  // Higher-value healthy CPU (18% at t=100) vs lower-value warning Memory (6% at t=200):
+  // max and peakAt must stay paired on t=100 while worstAt points to t=200.
+  const mixed = computeMultiSeriesStats(
+    [
+      { t: 100, cpu: 18, mem: 0, io: 0 },
+      { t: 200, cpu: 0, mem: 6, io: 0 },
+    ],
+    series,
+  );
+  expect(mixed.max).toBe(18);
+  expect(mixed.peakAt).toBe(100);
+  expect(mixed.worst).toBe("warning");
+  expect(mixed.worstAt).toBe(200);
 });

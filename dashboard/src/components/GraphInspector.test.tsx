@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { HELP_DELAY } from "../help/createHelpTimer";
 import {
   memoryZoomDescriptor,
   pressureChartDescriptor,
@@ -403,6 +404,23 @@ test("thread churn inspector aggregates born + died and never fabricates zero re
   const dialog = screen.getByRole("dialog", { name: "Analyze Thread churn" });
   expect(dialog.textContent).toContain("Serious");
   expect(dialog.textContent).toContain("25");
+  // Hovering the exit-only churn sample flags Exited as (Serious).
+  vi.useFakeTimers();
+  try {
+    const hit = dialog.querySelector(
+      "#inspector-chart rect.chart-hit",
+    ) as SVGRectElement;
+    fireEvent.pointerMove(hit, { clientX: 580, clientY: 80 });
+    act(() => {
+      vi.advanceTimersByTime(HELP_DELAY);
+    });
+    const readings = [...document.querySelectorAll(".help-reading")].map(
+      (node) => node.textContent,
+    );
+    expect(readings).toContain("25 (Serious)Exited");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("socket queues inspector evaluates send queue backpressure for peak, severity, and Timeline jump", async () => {

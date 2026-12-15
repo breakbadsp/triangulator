@@ -754,6 +754,19 @@ function GraphInspectorInner({
                 <div className="s">
                   {`${String(stats.breachCount)} of ${String(stats.count)} samples`}
                 </div>
+                {canJumpToTimeline &&
+                  stats.worstAt !== null &&
+                  stats.worstAt !== stats.peakAt && (
+                    <button
+                      type="button"
+                      className="jump-link"
+                      onClick={() => {
+                        if (stats.worstAt !== null) jumpTo(stats.worstAt);
+                      }}
+                    >
+                      Inspect worst on Timeline →
+                    </button>
+                  )}
               </div>
             )}
           </div>

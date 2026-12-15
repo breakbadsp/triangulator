@@ -344,6 +344,7 @@ export interface SeriesStats {
   readonly p95: number | null;
   readonly max: number | null;
   readonly peakAt: number | null;
+  readonly worstAt: number | null;
   readonly breachCount: number;
   readonly breachPct: number | null;
   readonly worst: GraphSeverity;
@@ -369,6 +370,7 @@ export function computeStats<P extends { t: number }>(
       p95: null,
       max: null,
       peakAt: null,
+      worstAt: null,
       breachCount: 0,
       breachPct: null,
       worst: "neutral",
@@ -378,6 +380,9 @@ export function computeStats<P extends { t: number }>(
   let min = Infinity;
   let max = -Infinity;
   let peakAt: number | null = null;
+  let worstAt: number | null = null;
+  let worstRank = -1;
+  let worstVal = -Infinity;
   let breachCount = 0;
   let worst: GraphSeverity = thresholds ? "good" : "neutral";
   for (const sample of samples) {
@@ -389,8 +394,17 @@ export function computeStats<P extends { t: number }>(
     }
     if (thresholds) {
       const level = evaluateSeverity(sample.v, thresholds);
-      if (SEVERITY_RANK[level] >= SEVERITY_RANK.warning) breachCount++;
-      if (SEVERITY_RANK[level] > SEVERITY_RANK[worst]) worst = level;
+      const rank = SEVERITY_RANK[level];
+      if (rank >= SEVERITY_RANK.warning) breachCount++;
+      if (rank > SEVERITY_RANK[worst]) worst = level;
+      if (
+        rank >= SEVERITY_RANK.warning &&
+        (rank > worstRank || (rank === worstRank && sample.v > worstVal))
+      ) {
+        worstRank = rank;
+        worstVal = sample.v;
+        worstAt = sample.t;
+      }
     }
   }
   const sorted = samples.map((sample) => sample.v).sort((a, b) => a - b);
@@ -407,6 +421,7 @@ export function computeStats<P extends { t: number }>(
     p95: sorted[p95Index] ?? null,
     max,
     peakAt,
+    worstAt,
     breachCount,
     breachPct: thresholds ? (100 * breachCount) / samples.length : null,
     worst,
@@ -417,6 +432,8 @@ export function computeStats<P extends { t: number }>(
 /**
  * Evaluate multi-series stats where each series may have its own severity
  * thresholds (e.g., combined PSI CPU/Memory/I/O, or some+full PSI).
+ * `max` and `peakAt` always refer to the same sample; `worstAt` tracks the
+ * highest-severity breaching sample when distinct.
  */
 export function computeMultiSeriesStats<P extends { t: number }>(
   points: readonly P[],
@@ -425,24 +442,37 @@ export function computeMultiSeriesStats<P extends { t: number }>(
     readonly thresholds?: SeverityThresholds;
   }[],
 ): SeriesStats {
-  const perPointMax: { t: number; v: number; sev: GraphSeverity }[] = [];
+  const perPoint: {
+    t: number;
+    v: number;
+    sev: GraphSeverity;
+    sevVal: number;
+  }[] = [];
   const hasAnyThreshold = series.some((item) => !!item.thresholds);
   for (const point of points) {
     let bestVal: number | null = null;
     let rowSev: GraphSeverity = "neutral";
+    let rowSevVal = -Infinity;
     for (const item of series) {
       const value = item.get(point);
       if (!isNum(value)) continue;
       if (bestVal === null || value > bestVal) bestVal = value;
       if (item.thresholds) {
         const level = evaluateSeverity(value, item.thresholds);
-        if (SEVERITY_RANK[level] > SEVERITY_RANK[rowSev]) rowSev = level;
+        const rank = SEVERITY_RANK[level];
+        if (
+          rank > SEVERITY_RANK[rowSev] ||
+          (rank === SEVERITY_RANK[rowSev] && value > rowSevVal)
+        ) {
+          rowSev = level;
+          rowSevVal = value;
+        }
       }
     }
     if (bestVal !== null)
-      perPointMax.push({ t: point.t, v: bestVal, sev: rowSev });
+      perPoint.push({ t: point.t, v: bestVal, sev: rowSev, sevVal: rowSevVal });
   }
-  if (!perPointMax.length)
+  if (!perPoint.length)
     return {
       count: 0,
       latest: null,
@@ -451,6 +481,7 @@ export function computeMultiSeriesStats<P extends { t: number }>(
       p95: null,
       max: null,
       peakAt: null,
+      worstAt: null,
       breachCount: 0,
       breachPct: null,
       worst: "neutral",
@@ -460,41 +491,47 @@ export function computeMultiSeriesStats<P extends { t: number }>(
   let min = Infinity;
   let max = -Infinity;
   let peakAt: number | null = null;
-  let peakSevRank = -1;
-  let peakSevVal = -Infinity;
+  let worstAt: number | null = null;
+  let worstRank = -1;
+  let worstVal = -Infinity;
   let breachCount = 0;
   let worst: GraphSeverity = hasAnyThreshold ? "good" : "neutral";
-  for (const sample of perPointMax) {
+  for (const sample of perPoint) {
     sum += sample.v;
     if (sample.v < min) min = sample.v;
-    if (sample.v > max) max = sample.v;
+    if (sample.v > max) {
+      max = sample.v;
+      peakAt = sample.t;
+    }
     const rank = SEVERITY_RANK[sample.sev];
     if (rank >= SEVERITY_RANK.warning) breachCount++;
     if (rank > SEVERITY_RANK[worst]) worst = sample.sev;
-    if (rank > peakSevRank || (rank === peakSevRank && sample.v > peakSevVal)) {
-      peakSevRank = rank;
-      peakSevVal = sample.v;
-      peakAt = sample.t;
+    if (
+      rank >= SEVERITY_RANK.warning &&
+      (rank > worstRank || (rank === worstRank && sample.sevVal > worstVal))
+    ) {
+      worstRank = rank;
+      worstVal = sample.sevVal;
+      worstAt = sample.t;
     }
   }
-  const sorted = perPointMax.map((sample) => sample.v).sort((a, b) => a - b);
+  const sorted = perPoint.map((sample) => sample.v).sort((a, b) => a - b);
   const p95Index = Math.min(
     sorted.length - 1,
     Math.max(0, Math.ceil(sorted.length * 0.95) - 1),
   );
-  const latestSample = perPointMax.at(-1);
+  const latestSample = perPoint.at(-1);
   return {
-    count: perPointMax.length,
+    count: perPoint.length,
     latest: latestSample?.v ?? null,
     min,
-    mean: sum / perPointMax.length,
+    mean: sum / perPoint.length,
     p95: sorted[p95Index] ?? null,
     max,
     peakAt,
+    worstAt,
     breachCount,
-    breachPct: hasAnyThreshold
-      ? (100 * breachCount) / perPointMax.length
-      : null,
+    breachPct: hasAnyThreshold ? (100 * breachCount) / perPoint.length : null,
     worst,
     latestLevel: latestSample?.sev ?? "neutral",
   };
@@ -1062,12 +1099,14 @@ export function summaryTileDescriptor(
             label: "Started",
             color: "var(--series-1)",
             get: (point) => point.born,
+            thresholds: GRAPH_THRESHOLDS.threadChurnPerSample,
             primary: true,
           },
           {
             label: "Exited",
             color: "var(--series-2)",
             get: (point) => point.died,
+            thresholds: GRAPH_THRESHOLDS.threadChurnPerSample,
           },
         ],
       };
