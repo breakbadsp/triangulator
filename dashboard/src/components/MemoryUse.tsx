@@ -4,6 +4,11 @@ import type { ResourcePoint } from "../lib/assess/memory";
 import { axisBytes } from "../lib/chart";
 import { duration, isNum, memoryBytes, pct, signed } from "../lib/format";
 import {
+  memoryLimitThresholds,
+  memoryUseDescriptor,
+  type GraphDescriptor,
+} from "../lib/graphAnalysis";
+import {
   ARROWS,
   CHANGE_WINDOWS,
   autoSpan,
@@ -41,6 +46,8 @@ export function MemoryUse({
   range,
   onRange,
   recorded,
+  addressSpaceLimit,
+  onInspectGraph,
 }: {
   resources: Resources | undefined;
   /** Stored samples of the selected range: the charts and the verdict. */
@@ -53,6 +60,8 @@ export function MemoryUse({
   range: ResourceRange;
   onRange: (seconds: ResourceRange) => void;
   recorded: boolean;
+  addressSpaceLimit?: number | null | undefined;
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
   const trend = useMemo(() => classifyMemory(rangePoints), [rangePoints]);
   const restarts = useMemo(() => restartTimes(rangePoints), [rangePoints]);
@@ -100,6 +109,11 @@ export function MemoryUse({
     hostFree !== null && hostTotal !== null
       ? `${memoryBytes(hostFree)} of ${memoryBytes(hostTotal)}`
       : null;
+  const rssThresholds = memoryLimitThresholds(
+    resources?.cgroup_limits?.memory?.max,
+    "Cgroup memory.max",
+  );
+  const vmThresholds = memoryLimitThresholds(addressSpaceLimit, "RLIMIT_AS");
 
   return (
     <div id="overview-memory" className="card overview-memory">
@@ -142,6 +156,15 @@ export function MemoryUse({
         format={signed}
         pill={risingInEveryWindow(changes.rss)}
         recorded={recorded}
+        onInspect={
+          onInspectGraph
+            ? () => {
+                onInspectGraph(
+                  memoryUseDescriptor("rss", resources, addressSpaceLimit),
+                );
+              }
+            : undefined
+        }
       >
         <TimeChart
           id="chart-rss"
@@ -152,6 +175,9 @@ export function MemoryUse({
           ]}
           markers={restarts}
           format={axisBytes}
+          yUnit="bytes"
+          thresholds={rssThresholds}
+          severityStroke={!!rssThresholds}
           height={120}
           from={from}
           to={to}
@@ -171,6 +197,15 @@ export function MemoryUse({
         format={signed}
         pill={false}
         recorded={recorded}
+        onInspect={
+          onInspectGraph
+            ? () => {
+                onInspectGraph(
+                  memoryUseDescriptor("vm", resources, addressSpaceLimit),
+                );
+              }
+            : undefined
+        }
       >
         <TimeChart
           id="chart-vm"
@@ -181,6 +216,9 @@ export function MemoryUse({
           ]}
           markers={restarts}
           format={axisBytes}
+          yUnit="bytes"
+          thresholds={vmThresholds}
+          severityStroke={!!vmThresholds}
           height={86}
           from={from}
           to={to}
@@ -266,6 +304,7 @@ function Panel({
   format,
   pill,
   recorded,
+  onInspect,
   children,
 }: {
   id: string;
@@ -278,6 +317,7 @@ function Panel({
   format: (delta: number) => string;
   pill: boolean;
   recorded: boolean;
+  onInspect?: () => void;
   children?: ReactNode;
 }) {
   return (
@@ -295,6 +335,17 @@ function Panel({
         )}
         {!recorded && pill && (
           <span className="mem-pill">Rising in every window</span>
+        )}
+        {onInspect && (
+          <button
+            type="button"
+            className="graph-inspect-btn"
+            style={{ marginLeft: "auto" }}
+            aria-label={`Analyze ${name} history`}
+            onClick={onInspect}
+          >
+            Analyze ↗
+          </button>
         )}
       </div>
       <ul className="mem-chips" id={`${id}-changes`} hidden={recorded}>

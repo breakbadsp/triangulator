@@ -1,4 +1,5 @@
 import {
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -9,6 +10,12 @@ import { Help, type Readout } from "../help/Help";
 import type { HelpTopicId } from "../help/topics";
 import { gapLimit, niceMax, segments } from "../lib/chart";
 import { clock, isNum, num } from "../lib/format";
+import {
+  SEVERITY_LABELS,
+  evaluateSeverity,
+  formatAxisTime,
+  type SeverityThresholds,
+} from "../lib/graphAnalysis";
 
 export interface ChartSeries<P> {
   label: string;
@@ -18,6 +25,39 @@ export interface ChartSeries<P> {
 }
 const NO_MARKERS: readonly number[] = [];
 const PAD = { l: 52, r: 14, t: 10, b: 22 };
+
+interface ThresholdEntry {
+  readonly key: "warning" | "serious" | "critical";
+  readonly short: string;
+  readonly value: number;
+  readonly color: string;
+}
+
+function orderedThresholds(thresholds: SeverityThresholds): ThresholdEntry[] {
+  const items: ThresholdEntry[] = [];
+  if (isNum(thresholds.warning))
+    items.push({
+      key: "warning",
+      short: "warn",
+      value: thresholds.warning,
+      color: "var(--warning)",
+    });
+  if (isNum(thresholds.serious))
+    items.push({
+      key: "serious",
+      short: "serious",
+      value: thresholds.serious,
+      color: "var(--serious)",
+    });
+  if (isNum(thresholds.critical))
+    items.push({
+      key: "critical",
+      short: "crit",
+      value: thresholds.critical,
+      color: "var(--critical)",
+    });
+  return items.sort((a, b) => a.value - b.value);
+}
 
 /**
  * A time-series chart drawn at the host's pixel width. Stacked charts fill
@@ -36,6 +76,16 @@ interface TimeChartProps<P extends { t: number }> {
   /** Times drawn as dashed vertical lines, such as process restarts. */
   markers?: readonly number[];
   format?: (value: unknown) => string;
+  /** Unit displayed next to the Y-axis top tick (e.g. "cores", "threads", "%"). */
+  yUnit?: string;
+  /** Severity thresholds drawn as subtle bands/lines and optional gradient stroke. */
+  thresholds?: SeverityThresholds;
+  /** Color a single-series line dynamically by severity thresholds. */
+  severityStroke?: boolean;
+  /** Dragging across the plot selects [from, to] to zoom in. */
+  onZoomRange?: (from: number, to: number) => void;
+  /** Clicking a sample on the plot selects its timestamp (e.g. jump to Timeline). */
+  onSelectTime?: (timestamp: number) => void;
   height?: number;
   minMax?: number;
   nice?: (value: number) => number;
@@ -61,6 +111,11 @@ export function TimeChart<P extends { t: number }>({
   overlay = null,
   markers = NO_MARKERS,
   format = num,
+  yUnit,
+  thresholds,
+  severityStroke = false,
+  onZoomRange,
+  onSelectTime,
   height = 160,
   minMax = 0,
   nice = niceMax,
@@ -71,12 +126,17 @@ export function TimeChart<P extends { t: number }>({
   empty = "Collecting data…",
 }: TimeChartProps<P>) {
   const host = useRef<HTMLDivElement>(null);
+  const gradientId = useId();
   const [width, setWidth] = useState(600);
   // The hovered sample's time, not the pointer's x: a live update moves the
   // axis, and the readout must stay on the sample the reader chose.
   const [hover, setHover] = useState<{
     at: number;
     point: { x: number; y: number } | null;
+  } | null>(null);
+  const [brush, setBrush] = useState<{
+    startX: number;
+    currentX: number;
   } | null>(null);
   useLayoutEffect(() => {
     const element = host.current;
@@ -104,6 +164,10 @@ export function TimeChart<P extends { t: number }>({
             overlay,
             markers,
             format,
+            yUnit,
+            thresholds,
+            severityStroke,
+            gradientId,
             width,
             height,
             minMax,
@@ -121,6 +185,10 @@ export function TimeChart<P extends { t: number }>({
       overlay,
       markers,
       format,
+      yUnit,
+      thresholds,
+      severityStroke,
+      gradientId,
       width,
       height,
       minMax,
@@ -140,9 +208,14 @@ export function TimeChart<P extends { t: number }>({
     );
   } else {
     const { marks, plotW, plotH, t0, t1, x, y, nearest } = scene;
+    const clampPlotX = (px: number) =>
+      Math.max(PAD.l, Math.min(PAD.l + plotW, px));
+    const timeAtX = (px: number) =>
+      t0 + ((clampPlotX(px) - PAD.l) / plotW) * (t1 - t0);
+
     // Hover layer: a crosshair at the nearest sample, a dot for each series.
     let hoverMarks: ReactNode = null;
-    if (hover) {
+    if (hover && !brush) {
       const point = nearest(hover.at),
         cx = x(point.t);
       const dots: ReactNode[] = [];
@@ -154,6 +227,14 @@ export function TimeChart<P extends { t: number }>({
           sum += value || 0;
           cy = y(sum);
         } else if (isNum(value)) cy = y(value);
+        const level =
+          thresholds && index === 0
+            ? evaluateSeverity(value, thresholds)
+            : null;
+        const dotColor =
+          severityStroke && level && level !== "neutral" && level !== "good"
+            ? `var(--${level})`
+            : item.color;
         if (cy !== null && (!stacked || value))
           dots.push(
             <circle
@@ -161,14 +242,20 @@ export function TimeChart<P extends { t: number }>({
               cx={cx}
               cy={cy}
               r={4}
-              fill={item.color}
+              fill={dotColor}
               stroke="var(--surface)"
               strokeWidth={2}
             />,
           );
+        const formatted = (item.format ?? format)(value);
+        const sevSuffix =
+          level &&
+          (level === "warning" || level === "serious" || level === "critical")
+            ? ` (${SEVERITY_LABELS[level]})`
+            : "";
         return {
-          color: item.color,
-          value: (item.format ?? format)(value),
+          color: dotColor,
+          value: formatted + sevSuffix,
           label: item.label,
         };
       });
@@ -213,12 +300,38 @@ export function TimeChart<P extends { t: number }>({
       if (hover.point)
         readout = {
           key: `${id ?? topic}|${String(point.t)}`,
-          title: clock(point.t),
+          title:
+            t1 - t0 >= 18 * 3600
+              ? formatAxisTime(point.t, t1 - t0)
+              : clock(point.t),
           rows: shown,
           stamp: point.t,
           point: hover.point,
         };
     }
+
+    let brushMarks: ReactNode = null;
+    if (brush) {
+      const bx0 = Math.min(brush.startX, brush.currentX);
+      const bx1 = Math.max(brush.startX, brush.currentX);
+      const bw = Math.max(1, bx1 - bx0);
+      brushMarks = (
+        <g className="chart-brush">
+          <rect
+            x={bx0}
+            y={PAD.t}
+            width={bw}
+            height={plotH}
+            fill="var(--accent)"
+            fillOpacity={0.16}
+            stroke="var(--accent)"
+            strokeWidth={1}
+          />
+        </g>
+      );
+    }
+
+    const interactive = !!(onZoomRange || onSelectTime);
     body = (
       <svg
         width={width}
@@ -227,27 +340,76 @@ export function TimeChart<P extends { t: number }>({
       >
         {marks}
         {hoverMarks}
+        {brushMarks}
         <rect
+          className="chart-hit"
           x={PAD.l}
           y={0}
           width={plotW}
           height={height}
           fill="transparent"
+          style={
+            interactive
+              ? { cursor: onZoomRange ? "crosshair" : "pointer" }
+              : undefined
+          }
+          onPointerDown={(event) => {
+            if (!interactive || event.button !== 0) return;
+            const box =
+              event.currentTarget.ownerSVGElement?.getBoundingClientRect();
+            const px = clampPlotX(event.clientX - (box?.left ?? 0));
+            setBrush({ startX: px, currentX: px });
+            setHover(null);
+            if (typeof event.currentTarget.setPointerCapture === "function") {
+              try {
+                event.currentTarget.setPointerCapture(event.pointerId);
+              } catch {
+                /* jsdom does not track pointer capture */
+              }
+            }
+          }}
           onPointerMove={(event) => {
             const box =
               event.currentTarget.ownerSVGElement?.getBoundingClientRect();
-            // Touch and drags move the crosshair but open no card.
             const px = event.clientX - (box?.left ?? 0);
+            if (brush) {
+              setBrush({
+                startX: brush.startX,
+                currentX: clampPlotX(px),
+              });
+              return;
+            }
+            // Touch and drags move the crosshair but open no card.
             setHover({
-              at: nearest(t0 + ((px - PAD.l) / plotW) * (t1 - t0)).t,
+              at: nearest(timeAtX(px)).t,
               point:
                 event.buttons || event.pointerType === "touch"
                   ? null
                   : { x: event.clientX, y: event.clientY },
             });
           }}
+          onPointerUp={(event) => {
+            if (!brush) return;
+            const box =
+              event.currentTarget.ownerSVGElement?.getBoundingClientRect();
+            const endX = clampPlotX(event.clientX - (box?.left ?? 0));
+            const dx = Math.abs(endX - brush.startX);
+            const startX = brush.startX;
+            setBrush(null);
+            if (dx >= 8 && onZoomRange) {
+              const a = timeAtX(Math.min(startX, endX));
+              const b = timeAtX(Math.max(startX, endX));
+              if (b > a) onZoomRange(a, b);
+            } else if (dx < 8 && onSelectTime) {
+              onSelectTime(nearest(timeAtX(endX)).t);
+            }
+          }}
+          onPointerCancel={() => {
+            setBrush(null);
+          }}
           onPointerLeave={() => {
             setHover(null);
+            if (!brush) setBrush(null);
           }}
         />
       </svg>
@@ -284,6 +446,10 @@ function buildScene<P extends { t: number }>({
   overlay,
   markers,
   format,
+  yUnit,
+  thresholds,
+  severityStroke,
+  gradientId,
   width,
   height,
   minMax,
@@ -300,6 +466,10 @@ function buildScene<P extends { t: number }>({
   overlay: ChartSeries<P> | null;
   markers: readonly number[];
   format: (value: unknown) => string;
+  yUnit: string | undefined;
+  thresholds: SeverityThresholds | undefined;
+  severityStroke: boolean;
+  gradientId: string;
   width: number;
   height: number;
   minMax: number;
@@ -313,6 +483,7 @@ function buildScene<P extends { t: number }>({
     plotH = height - PAD.t - (timeLabels ? PAD.b : 4);
   const t0 = from ?? points[0]?.t ?? 0,
     t1 = to ?? points.at(-1)?.t ?? 0;
+  const span = Math.max(0, t1 - t0);
   const x = (t: number) =>
     PAD.l + (t1 > t0 ? (t - t0) / (t1 - t0) : 0.5) * plotW;
   let max = minMax;
@@ -342,6 +513,125 @@ function buildScene<P extends { t: number }>({
     y = (value: number) =>
       PAD.t + (1 - (value - floor) / (top - floor || 1)) * plotH;
   const marks: ReactNode[] = [];
+
+  // Optional vertical gradient for threshold-driven single-series severity coloring.
+  const useGradient =
+    !stacked && severityStroke && !!thresholds && series.length === 1;
+  if (useGradient && series[0]) {
+    const baseColor = series[0].color;
+    const entries = orderedThresholds(thresholds);
+    const spanY = top - floor || 1;
+    const pctAt = (value: number) =>
+      `${Math.max(0, Math.min(100, ((value - floor) / spanY) * 100)).toFixed(2)}%`;
+    const stops: { offset: string; color: string }[] = [];
+    if (thresholds.direction === "above") {
+      let current = baseColor;
+      stops.push({ offset: "0%", color: current });
+      for (const entry of entries) {
+        if (entry.value <= floor) {
+          current = entry.color;
+          stops[0] = { offset: "0%", color: current };
+          continue;
+        }
+        if (entry.value >= top) break;
+        const p = pctAt(entry.value);
+        stops.push({ offset: p, color: current });
+        current = entry.color;
+        stops.push({ offset: p, color: current });
+      }
+      stops.push({ offset: "100%", color: current });
+    } else {
+      const lowest = entries.find((entry) => floor <= entry.value);
+      let current = lowest ? lowest.color : baseColor;
+      stops.push({ offset: "0%", color: current });
+      for (let index = 0; index < entries.length; index++) {
+        const entry = entries[index];
+        if (!entry || entry.value <= floor) continue;
+        if (entry.value >= top) break;
+        const p = pctAt(entry.value);
+        const nextColor = entries[index + 1]?.color ?? baseColor;
+        stops.push({ offset: p, color: entry.color });
+        stops.push({ offset: p, color: nextColor });
+        current = nextColor;
+      }
+      stops.push({ offset: "100%", color: current });
+    }
+    marks.push(
+      <defs key="severity-defs">
+        <linearGradient
+          id={gradientId}
+          x1="0"
+          y1={PAD.t + plotH}
+          x2="0"
+          y2={PAD.t}
+          gradientUnits="userSpaceOnUse"
+        >
+          {stops.map((stop, index) => (
+            <stop
+              key={`${String(index)}-${stop.offset}`}
+              offset={stop.offset}
+              stopColor={stop.color}
+            />
+          ))}
+        </linearGradient>
+      </defs>,
+    );
+  }
+
+  // Subtle translucent severity bands & dashed threshold lines.
+  if (thresholds && thresholds.direction === "above") {
+    const entries = orderedThresholds(thresholds);
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index];
+      if (!entry || entry.value >= top) continue;
+      const bandLo = Math.max(floor, entry.value);
+      const bandHi = Math.min(top, entries[index + 1]?.value ?? top);
+      if (bandHi > bandLo) {
+        const yTop = y(bandHi);
+        const yBot = y(bandLo);
+        marks.push(
+          <rect
+            key={`sev-band-${entry.key}`}
+            className="severity-band"
+            x={PAD.l}
+            y={yTop}
+            width={plotW}
+            height={Math.max(0, yBot - yTop)}
+            fill={entry.color}
+            fillOpacity={0.07}
+          />,
+        );
+      }
+      if (entry.value > floor && entry.value <= top) {
+        const py = y(entry.value);
+        marks.push(
+          <line
+            key={`sev-line-${entry.key}`}
+            className="threshold-line"
+            x1={PAD.l}
+            x2={width - PAD.r}
+            y1={py}
+            y2={py}
+            stroke={entry.color}
+            strokeWidth={1}
+            strokeDasharray="4 3"
+            strokeOpacity={0.75}
+          />,
+          <text
+            key={`sev-lbl-${entry.key}`}
+            x={width - PAD.r - 4}
+            y={Math.max(PAD.t + 10, py - 3)}
+            textAnchor="end"
+            className="threshold-label"
+            fill={entry.color}
+          >
+            {`${entry.short} ${format(entry.value)}`}
+          </text>,
+        );
+      }
+    }
+  }
+
   for (const fraction of [0, 0.5, 1]) {
     const level = floor + (top - floor) * fraction,
       py = y(level);
@@ -366,6 +656,13 @@ function buildScene<P extends { t: number }>({
       </text>,
     );
   }
+  if (yUnit) {
+    marks.push(
+      <text key="y-unit" x={PAD.l + 4} y={PAD.t + 10} className="axis-unit">
+        {yUnit}
+      </text>,
+    );
+  }
   if (timeLabels)
     for (const [t, anchor] of [
       [t0, "start"],
@@ -380,7 +677,7 @@ function buildScene<P extends { t: number }>({
           textAnchor={anchor}
           className="axis-label"
         >
-          {clock(t)}
+          {formatAxisTime(t, span)}
         </text>,
       );
   if (isNum(trend?.base))
@@ -471,6 +768,8 @@ function buildScene<P extends { t: number }>({
       });
   } else {
     series.forEach((item, band) => {
+      const stroke =
+        useGradient && band === 0 ? `url(#${gradientId})` : item.color;
       runs.forEach((segment, index) => {
         let run: P[] = [],
           part = 0;
@@ -485,7 +784,7 @@ function buildScene<P extends { t: number }>({
                 <polygon
                   key={`wash${key}`}
                   points={`${String(x(first.t))},${String(y(floor))} ${points} ${String(x(last.t))},${String(y(floor))}`}
-                  fill={item.color}
+                  fill={stroke}
                   fillOpacity={0.12}
                 />,
               );
@@ -494,7 +793,7 @@ function buildScene<P extends { t: number }>({
                 key={`line${key}`}
                 points={points}
                 fill="none"
-                stroke={item.color}
+                stroke={stroke}
                 strokeWidth={2}
                 strokeLinejoin="round"
                 strokeLinecap="round"
@@ -507,7 +806,7 @@ function buildScene<P extends { t: number }>({
                 cx={x(first.t)}
                 cy={y(item.get(first) ?? 0)}
                 r={2.5}
-                fill={item.color}
+                fill={stroke}
               />,
             );
           run = [];

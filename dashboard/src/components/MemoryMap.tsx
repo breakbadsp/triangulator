@@ -19,7 +19,14 @@ import {
   type ResourcePoint,
 } from "../lib/assess/memory";
 import { wantsFold, type Finding } from "../lib/findings";
+import { isNum, memoryBytes, signed } from "../lib/format";
 import {
+  formatCompactTime,
+  memoryZoomDescriptor,
+  type GraphDescriptor,
+} from "../lib/graphAnalysis";
+import {
+  boundaryPoints,
   displaySpan,
   hex,
   kindColor,
@@ -72,6 +79,7 @@ export function MemoryMap({
   series,
   resourcePoints,
   scope,
+  onInspectGraph,
 }: {
   view: LiveResponse | undefined;
   mode?: ViewMode;
@@ -81,6 +89,7 @@ export function MemoryMap({
   series: Series;
   resourcePoints: readonly ResourcePoint[];
   scope: PressureScope;
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
   const context = useContext(ViewIdentityContext);
   const [regionsOpen, setRegionsOpen] = useState(false);
@@ -184,6 +193,7 @@ export function MemoryMap({
                 dispatch={dispatch}
                 regionsOpen={regionsOpen}
                 onRegionsOpen={setRegionsOpen}
+                onInspectGraph={onInspectGraph}
               />
             )}
           </Fold>
@@ -348,6 +358,7 @@ function MemoryZoomArea({
   dispatch,
   regionsOpen,
   onRegionsOpen,
+  onInspectGraph,
 }: {
   m: MemorySummary;
   now: number;
@@ -356,6 +367,7 @@ function MemoryZoomArea({
   dispatch: (action: MemoryAction) => void;
   regionsOpen: boolean;
   onRegionsOpen: (open: boolean) => void;
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
   const stamp = m.updated ?? now;
   return (
@@ -376,6 +388,7 @@ function MemoryZoomArea({
         stamp={stamp}
         regionsOpen={regionsOpen}
         onRegionsOpen={onRegionsOpen}
+        onInspectGraph={onInspectGraph}
       />
     </div>
   );
@@ -547,6 +560,7 @@ function Zoom({
   stamp,
   regionsOpen,
   onRegionsOpen,
+  onInspectGraph,
 }: {
   m: MemorySummary;
   memory: MemoryState;
@@ -554,6 +568,7 @@ function Zoom({
   stamp: number;
   regionsOpen: boolean;
   onRegionsOpen: (open: boolean) => void;
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
   const hold = useHolding();
   const grid = useReadout(),
@@ -585,6 +600,23 @@ function Zoom({
           : null,
       displayLo: display?.lo ?? 0n,
       charts: memoryCharts(memory.history, model.complete),
+      chartSeries: {
+        "Heap mapping end ↑": {
+          offset: true,
+          points: boundaryPoints(memory.history, "heapEnd"),
+        },
+        "Main stack start ↓": {
+          offset: true,
+          points: boundaryPoints(memory.history, "stackStart"),
+        },
+        "Resident anonymous": {
+          offset: false,
+          points: memory.history.map((point) => ({
+            t: point.t,
+            value: point.anon,
+          })),
+        },
+      } as const,
       members: row ? memoryRegionRows(row) : [],
     },
     hold.holding && !!row,
@@ -700,9 +732,31 @@ function Zoom({
 
           <p className="mem-hint">Cells show mappings, not resident pages.</p>
           <div id="memory-charts" className="mem-charts">
-            {shown.charts.map((chart) => (
-              <ZoomChart key={chart.title} chart={chart} />
-            ))}
+            {shown.charts.map((chart) => {
+              const info = shown.chartSeries[chart.title];
+              return (
+                <ZoomChart
+                  key={chart.title}
+                  chart={chart}
+                  points={info.points}
+                  offset={info.offset}
+                  onInspect={
+                    onInspectGraph && !("empty" in chart)
+                      ? () => {
+                          onInspectGraph(
+                            memoryZoomDescriptor(
+                              chart.title,
+                              chart.color,
+                              info.offset,
+                              info.points,
+                            ),
+                          );
+                        }
+                      : undefined
+                  }
+                />
+              );
+            })}
           </div>
           <p className="mem-hint">
             Boundary offsets start at the first available sample. History covers
@@ -777,12 +831,42 @@ function Zoom({
 
 const CHART_WIDTH = 300,
   CHART_HEIGHT = 84;
-function ZoomChart({ chart }: { chart: MemoryChart }) {
+function ZoomChart({
+  chart,
+  points,
+  offset,
+  onInspect,
+}: {
+  chart: MemoryChart;
+  points: readonly { t: number; value: number | null }[];
+  offset: boolean;
+  onInspect?: () => void;
+}) {
+  const valid = points.filter((point): point is { t: number; value: number } =>
+    isNum(point.value),
+  );
+  const lo = valid.length ? Math.min(...valid.map((p) => p.value)) : null;
+  const hi = valid.length ? Math.max(...valid.map((p) => p.value)) : null;
+  const t0 = valid[0]?.t;
+  const t1 = valid.at(-1)?.t;
+  const fmt = offset ? signed : memoryBytes;
+  const hasSpan = isNum(t0) && isNum(t1) && t1 >= t0;
   return (
     <div className="mem-chart">
       <div className="cap">
-        <h3>{chart.title}</h3>
-
+        <div className="cap-row">
+          <h3>{chart.title}</h3>
+          {onInspect && (
+            <button
+              type="button"
+              className="graph-inspect-btn"
+              aria-label={`Analyze ${chart.title}`}
+              onClick={onInspect}
+            >
+              Analyze ↗
+            </button>
+          )}
+        </div>
         <span>{chart.trend}</span>
       </div>
       {"empty" in chart ? (
@@ -791,25 +875,55 @@ function ZoomChart({ chart }: { chart: MemoryChart }) {
         </div>
       ) : (
         <>
-          <svg
-            viewBox={`0 0 ${String(CHART_WIDTH)} ${String(CHART_HEIGHT)}`}
-            preserveAspectRatio="none"
-            role="img"
-            aria-label={`${chart.title}: ${chart.range}`}
-          >
-            {chart.lines.map((line) => (
-              <polyline
-                key={line.points}
-                points={line.points}
-                fill="none"
-                stroke={chart.color}
-                strokeWidth={line.dot ? 5 : 2}
+          <div className="mem-chart-body">
+            <div className="mem-chart-y" aria-hidden="true">
+              <span>{hi !== null ? fmt(hi) : ""}</span>
+              <span>{lo !== null ? fmt(lo) : ""}</span>
+            </div>
+            <svg
+              viewBox={`0 0 ${String(CHART_WIDTH)} ${String(CHART_HEIGHT)}`}
+              preserveAspectRatio="none"
+              role="img"
+              aria-label={`${chart.title}: ${chart.range}`}
+            >
+              <line
+                x1={0}
+                x2={CHART_WIDTH}
+                y1={10}
+                y2={10}
+                stroke="var(--grid)"
+                strokeWidth={1}
                 vectorEffect="non-scaling-stroke"
-                strokeLinejoin="round"
-                strokeLinecap="round"
               />
-            ))}
-          </svg>
+              <line
+                x1={0}
+                x2={CHART_WIDTH}
+                y1={CHART_HEIGHT - 10}
+                y2={CHART_HEIGHT - 10}
+                stroke="var(--axis)"
+                strokeWidth={1}
+                vectorEffect="non-scaling-stroke"
+              />
+              {chart.lines.map((line) => (
+                <polyline
+                  key={line.points}
+                  points={line.points}
+                  fill="none"
+                  stroke={chart.color}
+                  strokeWidth={line.dot ? 5 : 2}
+                  vectorEffect="non-scaling-stroke"
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                />
+              ))}
+            </svg>
+          </div>
+          {hasSpan && (
+            <div className="mem-chart-x" aria-hidden="true">
+              <span>{formatCompactTime(t0, t1 - t0)}</span>
+              <span>{formatCompactTime(t1, t1 - t0)}</span>
+            </div>
+          )}
           <div className="range">{chart.range}</div>
         </>
       )}
