@@ -9,6 +9,7 @@ import { Help, HelpEnabled } from "../help/Help";
 import { type HelpTopicId } from "../help/topics";
 import { watchLine } from "../lib/assess/watch";
 import { bytes, clock, date, num, pct, perSec } from "../lib/format";
+import { GRAPH_THRESHOLDS } from "../lib/graphAnalysis";
 import type { Series } from "../lib/series";
 import type { SelectedThread } from "../lib/threadView";
 import {
@@ -131,6 +132,12 @@ function History({
       fromValue = localInput(end - seconds * 1000),
       toValue = localInput(end);
     updateRange({ range: seconds, from: fromValue, to: toValue });
+    load(fromValue, toValue);
+  }
+  function zoomTo(fromSec: number, toSec: number) {
+    const fromValue = localInput(fromSec * 1000);
+    const toValue = localInput(toSec * 1000);
+    updateRange({ range: 0, from: fromValue, to: toValue });
     load(fromValue, toValue);
   }
   // Each opened thread loads once, with the range the reader chose last.
@@ -300,6 +307,10 @@ function History({
                 },
               ]}
               format={pct}
+              yUnit="%"
+              thresholds={GRAPH_THRESHOLDS.threadCpu}
+              severityStroke
+              onZoomRange={zoomTo}
               height={130}
               minMax={5}
               empty={empty}
@@ -317,6 +328,10 @@ function History({
                 },
               ]}
               format={pct}
+              yUnit="%"
+              thresholds={GRAPH_THRESHOLDS.threadRunDelay}
+              severityStroke
+              onZoomRange={zoomTo}
               height={100}
               minMax={1}
               empty={empty}
@@ -330,6 +345,8 @@ function History({
               format={(value) =>
                 (typeof value === "number" ? value.toFixed(0) : "") + "%"
               }
+              yUnit="% time"
+              onZoomRange={zoomTo}
               height={120}
               empty={empty}
               series={STATES.map((state) => ({
@@ -364,6 +381,8 @@ function History({
                 },
               ]}
               format={perSec}
+              yUnit="B/s"
+              onZoomRange={zoomTo}
               height={110}
               minMax={1}
               empty={empty}
@@ -657,6 +676,9 @@ export function ThreadDrawer({
                   },
                 ]}
                 format={pct}
+                yUnit="%"
+                thresholds={GRAPH_THRESHOLDS.threadCpu}
+                severityStroke
                 height={120}
                 minMax={5}
               />

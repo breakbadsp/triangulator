@@ -17,6 +17,14 @@ import {
   VERDICTS,
   type Finding,
 } from "../lib/findings";
+import {
+  SEVERITY_LABELS,
+  loadSeverity,
+  processLoadDescriptor,
+  summaryTileDescriptor,
+  summaryTileMeta,
+  type GraphDescriptor,
+} from "../lib/graphAnalysis";
 import { windowPoints, type Point, type Series } from "../lib/series";
 import { loadFacts, profile, summaryTiles } from "../lib/summary";
 import { viewTargetName } from "../lib/target";
@@ -75,6 +83,7 @@ export function Summary({
   memoryLayout = null,
   memoryHistory = [],
   watchRules = null,
+  onInspectGraph,
   children,
 }: {
   view: LiveResponse | undefined;
@@ -98,6 +107,8 @@ export function Summary({
   onWindow: (seconds: ChartWindow) => void;
   /** A finding row opens its thread or filters the thread table. */
   onFindingAction?: (action: NonNullable<Finding["action"]>) => void;
+  /** Opens a graph in the deep-dive historical analyzer. */
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
   children?: ReactNode;
 }) {
   const threads = view?.threads ?? [];
@@ -128,6 +139,8 @@ export function Summary({
       points.some((point) => point.s.kernel),
   );
   const facts = loadFacts(threads, series, mode.kind !== "recorded");
+  const loadSev = loadSeverity(points);
+  const tileTimes = points.map((point) => point.t);
   return (
     <section id="overview" className="block overview">
       <div className="section-head">
@@ -184,14 +197,72 @@ export function Summary({
 
       <div id="tiles" className="tiles">
         {view &&
-          summaryTiles(threads, points, all).map((tile) => (
-            <div key={tile.label} className="card tile">
-              <div className="label">{tile.label}</div>
-              <div className="value">{tile.value}</div>
-              <div className="sub">{tile.sub}</div>
-              <Sparkline values={tile.values} color="var(--series-1)" />
-            </div>
-          ))}
+          summaryTiles(threads, points, all).map((tile) => {
+            const meta = summaryTileMeta(tile.topic, points);
+            const open = onInspectGraph
+              ? () => {
+                  onInspectGraph(summaryTileDescriptor(tile.topic));
+                }
+              : undefined;
+            return (
+              <div
+                key={tile.label}
+                className={`card tile${open ? " clickable-tile" : ""}`}
+                data-severity={meta.severity}
+                {...(open
+                  ? {
+                      role: "button",
+                      tabIndex: 0,
+                      "aria-label": `${tile.label}: ${tile.value}. Open historical graph analyzer.`,
+                      onClick: open,
+                      onKeyDown: (event: {
+                        key: string;
+                        preventDefault: () => void;
+                      }) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          open();
+                        }
+                      },
+                    }
+                  : {})}
+              >
+                <div className="label">{tile.label}</div>
+                <div className="value">{tile.value}</div>
+                <div className="sub">{tile.sub}</div>
+                <Sparkline
+                  values={tile.values}
+                  times={tileTimes}
+                  from={from}
+                  to={last?.t}
+                  yFormat={meta.format}
+                  nice={meta.nice}
+                  min={meta.minMax}
+                  unit={meta.unit}
+                  thresholds={meta.thresholds}
+                  severity={meta.severity}
+                  color="var(--series-1)"
+                />
+                {(open ||
+                  (meta.severity !== "neutral" &&
+                    meta.severity !== "good")) && (
+                  <div className="tile-foot">
+                    {meta.severity !== "neutral" && (
+                      <span
+                        className="tile-sev-dot"
+                        data-severity={meta.severity}
+                      >
+                        {SEVERITY_LABELS[meta.severity]}
+                      </span>
+                    )}
+                    {open && (
+                      <span className="tile-foot-action">Analyze ↗</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
       </div>
 
       {/* Load and memory use share the selected time window. */}
@@ -205,6 +276,25 @@ export function Summary({
                 Running, waiting for CPU, or blocked in kernel. 1.00 is one core
                 of demand.
               </p>
+            </div>
+            <div className="card-head-actions">
+              {loadSev !== "neutral" && (
+                <span className="sev-badge" data-severity={loadSev}>
+                  {SEVERITY_LABELS[loadSev]}
+                </span>
+              )}
+              {onInspectGraph && (
+                <button
+                  type="button"
+                  className="graph-inspect-btn"
+                  aria-label="Analyze Process load history"
+                  onClick={() => {
+                    onInspectGraph(processLoadDescriptor());
+                  }}
+                >
+                  Analyze history ↗
+                </button>
+              )}
             </div>
           </div>
           <div className="hero-row">
@@ -251,6 +341,7 @@ export function Summary({
                 get: (point) => point.l1,
               }}
               format={loadFormat}
+              yUnit="cores"
               height={210}
               minMax={0.05}
               from={from}
@@ -294,6 +385,8 @@ export function Summary({
           range={resourceRange}
           onRange={onResourceRange}
           recorded={mode.kind === "recorded"}
+          addressSpaceLimit={view?.memory?.values?.address_space_limit_bytes}
+          onInspectGraph={onInspectGraph}
         />
       </div>
       {children}

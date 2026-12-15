@@ -6,6 +6,7 @@ import { ErrorBanner } from "./components/ErrorBanner";
 import { SectionTabs } from "./components/SectionTabs";
 import { TopBar } from "./components/TopBar";
 import { FleetPage } from "./components/FleetPage";
+import { GraphInspector } from "./components/GraphInspector";
 import { MemoryMap } from "./components/MemoryMap";
 import { Monitor } from "./components/Monitor";
 import { ProcessExit, ProcessInfo } from "./components/ProcessCards";
@@ -24,6 +25,7 @@ import { initialMemory } from "./lib/memoryView";
 import { exitReason } from "./lib/exit";
 import { date } from "./lib/format";
 import type { Finding } from "./lib/findings";
+import type { GraphDescriptor } from "./lib/graphAnalysis";
 import { initialThreadView, threadView } from "./lib/threadView";
 import type { Series } from "./lib/series";
 import { usePoll } from "./hooks/usePoll";
@@ -73,6 +75,9 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
   const session = view?.health.session;
   const context = display.scope;
   const [pressureScope, setPressureScope] = useState<PressureScope>("cgroup");
+  const [inspectedGraph, setInspectedGraph] = useState<GraphDescriptor | null>(
+    null,
+  );
   const past = usePastAssessments({
     bounds: display.bounds,
     recorded: mode.kind === "recorded",
@@ -202,6 +207,7 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
             memoryLayout={memory.layout}
             memoryHistory={memory.history}
             watchRules={observation?.watchRules ?? null}
+            onInspectGraph={setInspectedGraph}
           >
             {view && (
               <>
@@ -234,6 +240,7 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
             threadView={threads}
             dispatch={dispatch}
             onOpen={openThread}
+            onInspectGraph={setInspectedGraph}
           />
           <Resources
             view={view}
@@ -243,6 +250,7 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
             onRange={setResourceRange}
             scope={pressureScope}
             onScope={setPressureScope}
+            onInspectGraph={setInspectedGraph}
           />
           <MemoryMap
             mode={mode}
@@ -253,6 +261,7 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
             series={series}
             resourcePoints={resourcePoints}
             scope={pressureScope}
+            onInspectGraph={setInspectedGraph}
           />
           <Monitor view={view} now={now} context={context} mode={mode} />
           <WatchRules
@@ -271,6 +280,21 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
           selected={selected}
           now={now}
           onClose={closeThread}
+        />
+        <GraphInspector
+          descriptor={inspectedGraph}
+          now={now}
+          recorded={mode.kind === "recorded"}
+          series={series}
+          bounds={display.bounds}
+          onInspectTimeline={(at) => {
+            void display.inspect(at).then((opened) => {
+              if (opened) closeThread();
+            });
+          }}
+          onClose={() => {
+            setInspectedGraph(null);
+          }}
         />
       </HelpGuideProvider>
     </ViewIdentityContext>

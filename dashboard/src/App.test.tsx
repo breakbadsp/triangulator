@@ -1010,3 +1010,121 @@ test("dashboard has one source button per section and none on labels or controls
   expect(guide?.textContent).toContain("/proc/PID/task/TID/stat");
   expect(guide?.textContent).toContain("/proc/PID/status");
 });
+
+test("clicking a widget tile opens the historical GraphInspector and can jump to Timeline", async () => {
+  history.replaceState(null, "", "/?target=host%2Fworker");
+  const now = Math.floor(Date.now() / 1000);
+  const peakAt = now - 300;
+  const view = resourceLive({
+    resources: {
+      available: true,
+      session: "s",
+      pid: 42,
+      updated: now,
+      pressure: {
+        cgroup: { cpu: { some: { pct: 25 } } },
+      },
+      fds: { open: 920, soft_limit: 1000 },
+    },
+  });
+  const recordedFrame: LiveResponse = {
+    ...view,
+    recorded_at: peakAt,
+    health: { ...view.health, session: "hist-s", last_seen: peakAt },
+    threads: [
+      {
+        tid: 42,
+        name: "peak-worker",
+        state: "running",
+        cpu_pct: 95,
+        last_sample: peakAt,
+      },
+    ],
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>().mockImplementation((input) => {
+      const url = typeof input === "string" ? input : "";
+      if (url.startsWith("/api/targets"))
+        return Promise.resolve(Response.json(targets));
+      if (url.startsWith("/api/resources"))
+        return Promise.resolve(
+          Response.json({
+            rows: [
+              {
+                ts: now - 600,
+                pid: 42,
+                elapsed_s: 10,
+                rss_bytes: 1024,
+                fd_open: 200,
+                cgroup_cpu_some_pct: 5,
+              },
+              {
+                ts: peakAt,
+                pid: 42,
+                elapsed_s: 10,
+                rss_bytes: 1024,
+                fd_open: 950,
+                cgroup_cpu_some_pct: 42,
+              },
+              {
+                ts: now - 10,
+                pid: 42,
+                elapsed_s: 10,
+                rss_bytes: 1024,
+                fd_open: 920,
+                cgroup_cpu_some_pct: 25,
+              },
+            ],
+            bucket_s: 10,
+            truncated: false,
+            read_error: false,
+          }),
+        );
+      if (url.startsWith("/api/replay")) {
+        const parsed = new URL(url, "http://test");
+        return Promise.resolve(
+          Response.json({
+            first: now - 3600,
+            last: now,
+            interval_s: 10,
+            ...(parsed.searchParams.has("at")
+              ? { snapshot: recordedFrame }
+              : {}),
+          }),
+        );
+      }
+      return Promise.resolve(Response.json(view));
+    }),
+  );
+  render(<App />);
+  const fdTile = await screen.findByRole("button", {
+    name: /^Open files: 920\./,
+  });
+  expect(fdTile.getAttribute("data-severity")).toBe("critical");
+  // Widget graph shows Y ticks with unit and X timestamps.
+  expect(fdTile.querySelector(".spark-y")?.textContent).toContain("FDs");
+  expect(fdTile.querySelectorAll(".spark-x span")).toHaveLength(2);
+
+  fireEvent.click(fdTile);
+  const dialog = await screen.findByRole("dialog", {
+    name: "Analyze Open file descriptors",
+  });
+  await waitFor(() => {
+    expect(dialog.textContent).toContain("950");
+    expect(dialog.textContent).toContain("Critical");
+  });
+
+  // Jump from peak directly into Timeline recorded view.
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: /Inspect peak on Timeline/ }),
+  );
+  await waitFor(() => {
+    expect(
+      screen.queryByRole("dialog", { name: /Analyze Open file/ }),
+    ).toBeNull();
+    expect(document.getElementById("target-meta")?.textContent).toContain(
+      "Historical",
+    );
+  });
+});

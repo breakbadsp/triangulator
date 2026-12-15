@@ -10,6 +10,7 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-152 | NOT_RUN | - | - | - |
 | QA-147 | NOT_RUN | - | - | - |
 | QA-146 | NOT_RUN | - | - | - |
 | QA-145 | NOT_RUN | - | - | - |
@@ -940,3 +941,10 @@
 - Driver: judged
 - Test: Monitor a process whose threads change between futex, poll, socket, pipe, and timer waits while their Linux state stays S. Compare the graph with the thread table and `ps -L -o tid,stat,wchan:32,comm -p PID`. Repeat with an unfamiliar or hidden wait channel and with a saved recording.
 - Expected: The graph shows separate wait categories and changes when threads move between them. It does not combine all S samples into one sleeping band. Unknown waits show as Other, and hidden wait channels show as No access. Earlier categories stay in the legend with a current count of zero.
+
+## QA-152: Graph axes with units, severity color coding, and historical deep-dive analyzer
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Open a monitored target with active workload and stored resource/replay history. Inspect the Summary tiles, Process load, Memory use (RSS/VmSize), Thread activity, Resources tiles, Pressure stalls, Socket queues, Memory map zoom charts, and Thread drawer charts. Trigger a warning/serious/critical condition (for example high CPU/memory/I/O PSI, high open FDs relative to `RLIMIT_NOFILE`, major page faults, or saturated thread CPU). Click a small widget tile and a full-size chart's "Analyze history" button to open the deep-dive analyzer. Switch between presets (15 min, 1 h, 6 h, 24 h, 7 d), pan earlier/later, enter a custom From/To range, drag horizontally across the chart to zoom in, reset zoom, expand the sample table, and click "Inspect peak on Timeline" (or click a sample point and jump to Timeline). Return to Live and verify Timeline scrubbing, Previous/Next, and Past assessments still work.
+- Expected: Every small widget graph and full-size chart shows clear Y-axis values with units and X-axis timestamps (including dates for multi-day spans). Metrics with severity thresholds highlight warning, serious, and critical regions with severity-colored strokes, threshold bands/lines, and card/tile severity indicators aligned with the Assessment findings. Opening the deep-dive analyzer from any graph displays Latest, Min, Mean, p95, Peak (with timestamp), and Above-threshold statistics, loads stored resource history or sampled recordings for historical ranges, supports brush-to-zoom and panning, and jumps to the corresponding recorded moment on the Timeline without breaking Live/Historical transitions. In recorded mode, historical graph queries never read past the selected recording timestamp.

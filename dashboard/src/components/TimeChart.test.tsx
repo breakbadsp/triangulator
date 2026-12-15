@@ -194,3 +194,107 @@ test("a trend chart scales around its range and marks the newest value", () => {
     "22.5",
   ]);
 });
+
+test("yUnit, severity bands, and gradient render without altering axis-label ticks", () => {
+  const { container } = render(
+    <TimeChart
+      topic="pressure"
+      points={[
+        { t: 0, v: 10 },
+        { t: 10, v: 45 },
+      ]}
+      series={[{ label: "CPU", color: "var(--series-1)", get: (p) => p.v }]}
+      yUnit="%"
+      thresholds={{ direction: "above", warning: 20, serious: 40 }}
+      severityStroke
+    />,
+  );
+  expect(container.querySelector(".axis-unit")?.textContent).toBe("%");
+  expect(container.querySelector("linearGradient")).not.toBeNull();
+  expect(container.querySelectorAll(".severity-band").length).toBeGreaterThan(
+    0,
+  );
+  expect(container.querySelectorAll(".threshold-line").length).toBe(2);
+  expect(
+    [...container.querySelectorAll(".threshold-label")].map(
+      (n) => n.textContent,
+    ),
+  ).toEqual(["warn 20.0", "serious 40.0"]);
+});
+
+test("dragging on the chart calls onZoomRange and clicking calls onSelectTime", () => {
+  const onZoomRange = vi.fn();
+  const onSelectTime = vi.fn();
+  const { container } = render(
+    <TimeChart
+      topic="load"
+      points={[
+        { t: 100, v: 1 },
+        { t: 200, v: 2 },
+        { t: 300, v: 3 },
+      ]}
+      series={[{ label: "V", color: "red", get: (p) => p.v }]}
+      onZoomRange={onZoomRange}
+      onSelectTime={onSelectTime}
+    />,
+  );
+  const hit = container.querySelector("rect.chart-hit") as SVGRectElement;
+  // Drag across plot (plot starts at x=52, width=534).
+  fireEvent.pointerDown(hit, { clientX: 100, button: 0 });
+  fireEvent.pointerMove(hit, { clientX: 300, buttons: 1 });
+  expect(container.querySelector(".chart-brush")).not.toBeNull();
+  fireEvent.pointerUp(hit, { clientX: 300 });
+  expect(onZoomRange).toHaveBeenCalledTimes(1);
+  const [from, to] = onZoomRange.mock.calls[0] as [number, number];
+  expect(from).toBeGreaterThan(100);
+  expect(to).toBeGreaterThan(from);
+  expect(to).toBeLessThan(300);
+
+  // Short click without drag selects nearest sample timestamp.
+  fireEvent.pointerDown(hit, { clientX: 319, button: 0 });
+  fireEvent.pointerUp(hit, { clientX: 320 });
+  expect(onSelectTime).toHaveBeenCalledWith(200);
+});
+
+test("per-series thresholds evaluate each series independently in hover readouts", () => {
+  const { container } = render(
+    <TimeChart
+      topic="pressure"
+      points={[
+        { t: 0, cpu: 15, io: 60 },
+        { t: 10, cpu: 15, io: 60 },
+      ]}
+      series={[
+        {
+          label: "CPU some",
+          color: "blue",
+          get: (p) => p.cpu,
+          thresholds: {
+            direction: "above",
+            warning: 20,
+            serious: 40,
+            critical: 70,
+          },
+        },
+        {
+          label: "I/O some",
+          color: "green",
+          get: (p) => p.io,
+          thresholds: {
+            direction: "above",
+            warning: 10,
+            serious: 25,
+            critical: 50,
+          },
+        },
+      ]}
+    />,
+  );
+  const hit = container.querySelector("rect.chart-hit") as SVGRectElement;
+  fireEvent.pointerMove(hit, { clientX: 60, clientY: 40 });
+  wait();
+  const rows = readings();
+  // 15% CPU is healthy (< 20%), while 60% I/O is Critical (>= 50%).
+  expect(rows[0]).toBe("15.0CPU some");
+  expect(rows[1]).toBe("60.0 (Critical)I/O some");
+});
