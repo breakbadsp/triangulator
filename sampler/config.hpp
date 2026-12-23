@@ -4,11 +4,13 @@
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <expected>
 #include <format>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../common/target_wire.hpp"
@@ -231,11 +233,32 @@ ParseStringArray(std::string_view p_key, std::string_view p_items)
   return {};
 }
 
+// ParseConfig rejects a key that is in neither list, so the lists bound the
+// number of distinct keys it can see. A new key needs an entry here to work.
+inline constexpr auto kConfigKeys = std::to_array<std::string_view>({
+    "process_names",
+    "process_patterns",
+    "critical_names",
+    "rate_hz",
+    "cpu_budget_pct",
+    "critical_extra_budget_pct",
+    "collector",
+    "status_fallback",
+    "resource_interval_s",
+    "max_targets",
+    "memory_interval_s",
+});
+inline constexpr auto kRejectedConfigKeys = std::to_array<std::string_view>({
+    "target_process",
+    "target_pid",
+});
+
 [[nodiscard]] inline std::expected<Config, std::string> ParseConfig(
     std::string_view p_contents)
 {
   Config config;
-  std::array<std::string_view, 14> keys{};
+  std::array<std::string_view, kConfigKeys.size() + kRejectedConfigKeys.size()>
+      keys{};
   std::size_t key_count = 0;
   // A multi-line array: its key and the item text read so far.
   std::string_view array_key;
@@ -324,9 +347,11 @@ ParseStringArray(std::string_view p_key, std::string_view p_items)
     {
       return std::unexpected("duplicate or empty configuration key");
     }
-    if (key_count == keys.size())
+    if (std::ranges::find(kConfigKeys, key) == kConfigKeys.end() &&
+        std::ranges::find(kRejectedConfigKeys, key) ==
+            kRejectedConfigKeys.end())
     {
-      return std::unexpected("too many configuration keys");
+      return std::unexpected(std::format("unknown configuration key: {}", key));
     }
     keys[key_count++] = key;
     if (key == "process_names" || key == "process_patterns" ||
