@@ -1,4 +1,10 @@
-import { useRef, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  useContext,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import type {
   LiveResponse,
   PressureScope,
@@ -13,6 +19,16 @@ import { assessResources, hasCgroup, stall } from "../lib/assess/resources";
 import { wantsFold } from "../lib/findings";
 import { ago, bytes, isNum, num, pct } from "../lib/format";
 import {
+  GRAPH_THRESHOLDS,
+  SEVERITY_LABELS,
+  pressureChartDescriptor,
+  pressureChartSeverity,
+  queuesChartDescriptor,
+  resourceTileDescriptor,
+  resourceTileMeta,
+  type GraphDescriptor,
+} from "../lib/graphAnalysis";
+import {
   PRESSURE_SERIES,
   fillLevel,
   fullestSockets,
@@ -23,7 +39,8 @@ import {
   socketCells,
 } from "../lib/resourceView";
 import { Fold } from "./Fold";
-import { Sparkline } from "./Sparkline";
+import { ResourceGraphTile } from "./GraphTile";
+import { GraphTime, useResourceGraph } from "../hooks/graphTime";
 import { TimeChart } from "./TimeChart";
 import "./resources.css";
 
@@ -57,6 +74,7 @@ export function Resources({
   onRange,
   scope,
   onScope,
+  onInspectGraph,
 }: {
   view: LiveResponse | undefined;
   now: number;
@@ -66,7 +84,9 @@ export function Resources({
   onRange: (range: ResourceRange) => void;
   scope: PressureScope;
   onScope: (scope: PressureScope) => void;
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
+  const time = useContext(GraphTime);
   const [busyOnly, setBusyOnly] = useState(true);
   const r = view?.resources;
   // A sample of an earlier process can arrive before the first sample of
@@ -108,7 +128,11 @@ export function Resources({
               key={seconds}
               type="button"
               data-res-range={seconds}
-              aria-pressed={range === seconds}
+              aria-pressed={
+                time
+                  ? time.range.end - time.range.start === seconds
+                  : range === seconds
+              }
               onClick={() => {
                 onRange(seconds);
               }}
@@ -129,7 +153,11 @@ export function Resources({
           id="resources-content"
           key={`${String(view?.health.session)}|${String(view?.health.pid)}`}
         >
-          <Tiles observation={observation} scope={scope} />
+          <Tiles
+            observation={observation}
+            scope={scope}
+            onInspectGraph={onInspectGraph}
+          />
           <div className="grid g-2-1" style={{ marginTop: 14 }}>
             <div className="card">
               <div className="card-head">
@@ -142,19 +170,47 @@ export function Resources({
                   </p>
                 </div>
 
-                <select
-                  id="pressure-scope"
-                  aria-label="Pressure scope"
-                  value={scopeOf(observation.r, scope)}
-                  onChange={(event) => {
-                    onScope(event.target.value === "host" ? "host" : "cgroup");
-                  }}
-                >
-                  <option value="cgroup" disabled={!hasCgroup(observation.r)}>
-                    Target&apos;s cgroup
-                  </option>
-                  <option value="host">Whole host</option>
-                </select>
+                <div className="card-head-actions">
+                  {(() => {
+                    const sev = pressureChartSeverity(observation.r, scope);
+                    return (
+                      sev !== "neutral" && (
+                        <span className="sev-badge" data-severity={sev}>
+                          {SEVERITY_LABELS[sev]}
+                        </span>
+                      )
+                    );
+                  })()}
+                  <select
+                    id="pressure-scope"
+                    aria-label="Pressure scope"
+                    value={scopeOf(observation.r, scope)}
+                    onChange={(event) => {
+                      onScope(
+                        event.target.value === "host" ? "host" : "cgroup",
+                      );
+                    }}
+                  >
+                    <option value="cgroup" disabled={!hasCgroup(observation.r)}>
+                      Target&apos;s cgroup
+                    </option>
+                    <option value="host">Whole host</option>
+                  </select>
+                  {onInspectGraph && (
+                    <button
+                      type="button"
+                      className="graph-inspect-btn"
+                      aria-label="Analyze Pressure stalls history"
+                      onClick={() => {
+                        onInspectGraph(
+                          pressureChartDescriptor(observation.r, scope),
+                        );
+                      }}
+                    >
+                      Analyze history ↗
+                    </button>
+                  )}
+                </div>
               </div>
               <Pressure observation={observation} scope={scope} range={range} />
             </div>
@@ -183,6 +239,20 @@ export function Resources({
                     network.
                   </p>
                 </div>
+                {onInspectGraph && (
+                  <div className="card-head-actions">
+                    <button
+                      type="button"
+                      className="graph-inspect-btn"
+                      aria-label="Analyze socket queues history"
+                      onClick={() => {
+                        onInspectGraph(queuesChartDescriptor(observation.r));
+                      }}
+                    >
+                      Analyze history ↗
+                    </button>
+                  </div>
+                )}
               </div>
               <Queues observation={observation} range={range} />
             </div>
@@ -215,28 +285,39 @@ export function Resources({
 function Tiles({
   observation,
   scope,
+  onInspectGraph,
 }: {
   observation: ResourceReading;
   scope: PressureScope;
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
   const { holding, handlers } = useHolding();
   const { r, points } = useHeld(observation, holding);
+
   return (
     <div id="resource-tiles" className="tiles resource-tiles" {...handlers}>
-      {resourceTiles(r, points, scope).map(([label, value, sub, values]) => (
-        <div key={label} className="card tile">
-          <div className="label">{label}</div>
-          <div className="value">{value}</div>
-          <div className="sub">{sub}</div>
-          <Sparkline
-            values={values.map((item) => item ?? null)}
-            color="var(--series-1)"
+      {resourceTiles(r, points, scope).map(([label, value, sub, values]) => {
+        const meta = resourceTileMeta(label, r, values, scope);
+        return (
+          <ResourceGraphTile
+            key={label}
+            tile={{ label, value, sub, values }}
+            meta={meta}
+            descriptor={resourceTileDescriptor(label, r, scope)}
+            onInspect={onInspectGraph}
+            points={points}
           />
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
+
+const PRESSURE_THRESHOLDS = {
+  cpu: GRAPH_THRESHOLDS.cpuPressureSome,
+  memory: GRAPH_THRESHOLDS.memoryPressureSome,
+  io: GRAPH_THRESHOLDS.ioPressureSome,
+} as const;
 
 const PRESSURE_COLUMNS = [
   ["cgroup", "some", "Cgroup some"],
@@ -257,25 +338,30 @@ function Pressure({
   const { r, points, now } = useHeld(observation, holding);
   const { readout, show, clear } = useReadout();
   const shown = scopeOf(r, scope);
+  const desc = pressureChartDescriptor(r, scope);
+  const graph = useResourceGraph(desc.id, desc.title, points);
   return (
     <div {...handlers}>
       {/* A range or scope change starts a new chart, without a readout. */}
       <TimeChart
         key={`${String(range)}|${shown}`}
         id="chart-pressure"
-        topic="pressure"
-        points={points}
         connectNulls
+        topic="pressure"
+        graph={graph}
+        points={graph.points}
         series={PRESSURE_SERIES.map(([key, label, color]) => ({
           label: label + " some",
           color,
           get: (point: ResourcePoint) => point[`${shown}_${key}_some_pct`],
+          thresholds: PRESSURE_THRESHOLDS[key],
         }))}
         format={pct}
+        yUnit="%"
         height={170}
         minMax={5}
-        from={now - range}
-        to={now}
+        from={graph.clock ? undefined : now - range}
+        to={graph.clock ? undefined : now}
         empty={EMPTY_HISTORY}
       />
       <div id="pressure-legend" className="legend">
@@ -532,23 +618,29 @@ function Queues({
   const kinds = r.sockets || {},
     states = kinds.tcp_states || {};
   const all = ["tcp", "udp", "unix"] as const;
+  const desc = queuesChartDescriptor(r);
+  const graph = useResourceGraph(desc.id, desc.title, points);
   return (
     <div {...handlers}>
       <TimeChart
         key={range}
         id="chart-queues"
         topic="queues"
-        points={points}
+        graph={graph}
+        points={graph.points}
         series={QUEUE_SERIES.map(([, column, label, color]) => ({
           label,
           color,
           get: (point: ResourcePoint) => point[column],
+          thresholds: GRAPH_THRESHOLDS.socketQueueBytes,
         }))}
         format={bytes}
+        yUnit="bytes"
+        thresholds={GRAPH_THRESHOLDS.socketQueueBytes}
         height={150}
         minMax={1024}
-        from={now - range}
-        to={now}
+        from={graph.clock ? undefined : now - range}
+        to={graph.clock ? undefined : now}
         empty={EMPTY_HISTORY}
       />
       <div id="queues-legend" className="legend">

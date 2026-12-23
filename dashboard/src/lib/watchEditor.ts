@@ -389,6 +389,11 @@ export function watchEditor(
         },
       };
     }
+    case "edit":
+    case "add":
+    case "remove":
+    case "discard":
+      break;
   }
   // Draft edits: only while no request is in flight.
   if (state.kind !== "ready" || state.op) return state;

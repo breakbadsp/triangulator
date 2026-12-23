@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="#quick-start">Start</a> ·
+  <a href="#two-host-setup">Two hosts</a> ·
   <a href="#dashboard-tour">Tour</a> ·
   <a href="#how-it-works">Architecture</a> ·
   <a href="#time-travel">Replay</a> ·
@@ -50,7 +51,7 @@ Use Linux and run as the monitored process user.
 Source builds need a C++23 compiler with `std::expected` and `std::format`, Make,
 SQLite development files, and static C/C++ runtime libraries.
 Target control needs Python 3.11+. Building the collector needs Node.js 24+ and npm.
-Prefer binaries? See [release packages](#release-packages).
+Prefer binaries, or a separate production host? See [Two-host setup](#two-host-setup).
 
 ```sh
 git clone https://github.com/breakbadsp/triangulator.git
@@ -87,6 +88,140 @@ Each matching process is a target. Its ID is the process name, then
 `orders-api.2` for a second instance. Keep at least one name or pattern. See
 [multiple-target configuration](sampler/README.md#multiple-targets) and
 [per-target collector settings](collector/README.md#per-target-settings).
+
+## Two-host setup
+
+Run the sampler on the production host, where the monitored processes run.
+Run the collector, the dashboard, and the optional `tri-scout` on a separate
+monitoring host. The sampler sends UDP datagrams to port 9400 on the
+monitoring host. The dashboard stays on loopback on the monitoring host.
+
+| Host | Programs | Package |
+| --- | --- | --- |
+| Production host | `triangulator-sampler` only | `triangulator-sampler-VERSION-LABEL.tar.gz` |
+| Monitoring host | `triangulator-collector` (includes the dashboard), optional `tri-scout` | `triangulator-collector-VERSION-LABEL.tar.gz` |
+
+The binaries are static and have no runtime dependencies. The production host
+needs no compiler, Node.js, SQLite, or open port.
+
+### 1. Get the packages
+
+Download the matching sampler and collector archives and their `.sha256` files
+from [Releases](https://github.com/breakbadsp/triangulator/releases). Choose
+`el8` or `el9` for the platform. A release can be older than `master`. To get
+the latest code, build the packages on a build machine with the
+[Quick start](#quick-start) tools:
+
+```sh
+make sqlite-amalgamation
+make release SQLITE_SOURCE=build/sqlite/sqlite3.c
+scripts/package.sh "$(git describe --tags --always)" "$(uname -m)"
+```
+
+`scripts/package.sh` writes both archives and their `.sha256` files to `dist/`.
+Copy the sampler archive to the production host and the collector archive to
+the monitoring host.
+
+### 2. Monitoring host: collector
+
+Install and start the collector first. Older collectors reject the target
+announcements of newer samplers.
+
+```sh
+sha256sum -c triangulator-collector-VERSION-LABEL.tar.gz.sha256
+tar -xzf triangulator-collector-VERSION-LABEL.tar.gz -C ~
+~/triangulator/scripts/start.sh
+```
+
+`start.sh` creates `~/triangulator/config/collector.toml` for one host
+(loopback UDP only). Set these keys for a remote sampler:
+
+```toml
+udp_host = "0.0.0.0"             # or the monitoring host's own IP address
+udp_port = 9400
+sampler_ip = "PRODUCTION_HOST_IP" # several hosts: sampler_ips = ["IP1", "IP2"]
+clock_ticks = 100                 # `getconf CLK_TCK` on the production host
+http_host = "127.0.0.1"           # keep the dashboard on loopback
+http_port = 9401
+```
+
+Use `sampler_ip` or `sampler_ips`, not both. Then apply the change:
+
+```sh
+~/triangulator/scripts/restart.sh collector
+```
+
+`restart.sh` checks the configuration first. If the check fails, the old
+collector continues to run. Allow inbound UDP port 9400 only from the
+production host. For example, with firewalld:
+
+```sh
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="PRODUCTION_HOST_IP" port port="9400" protocol="udp" accept'
+sudo firewall-cmd --reload
+```
+
+### 3. Production host: sampler
+
+Log in as the user that runs the monitored processes. The sampler needs no
+root access.
+
+```sh
+sha256sum -c triangulator-sampler-VERSION-LABEL.tar.gz.sha256
+tar -xzf triangulator-sampler-VERSION-LABEL.tar.gz -C ~
+~/triangulator/scripts/start.sh
+```
+
+`start.sh` creates `~/triangulator/config/sampler.toml` and starts the
+sampler. Set the collector address and the processes to monitor:
+
+```toml
+collector = "MONITORING_HOST_IP:9400"   # numeric IPv4 or [IPv6]; no host names
+process_names = ["orders-api", "billing"]
+```
+
+The sampler reloads the file when you save it. A restart is not necessary.
+Run one sampler on each production host.
+
+### 4. Open the dashboard and verify
+
+From your workstation, open an SSH tunnel to the monitoring host:
+
+```sh
+ssh -L 9401:127.0.0.1:9401 USER@MONITORING_HOST
+```
+
+Open <http://127.0.0.1:9401>. **Targets** shows one tile for each monitored
+process, with the production host name. On the monitoring host,
+`curl -s http://127.0.0.1:9401/api/targets` lists the same targets and the
+count of rejected datagrams. If no target appears, examine
+`~/triangulator/logs/sampler.log` on the production host and
+`~/triangulator/logs/collector.log` on the monitoring host, and examine the
+`sampler_ip` and firewall settings.
+
+**Add target** and **Remove** work only with a sampler on the collector host.
+For a remote sampler, edit `process_names` on the production host.
+
+### 5. Optional: run as user services
+
+Each package includes a systemd user unit in `~/triangulator/services/`. On the
+production host, use `sampler`. On the monitoring host, use `collector`:
+
+```sh
+app=sampler   # or collector
+~/triangulator/scripts/stop.sh "$app"
+mkdir -p ~/.config/systemd/user ~/triangulator/logs
+cp ~/triangulator/services/triangulator-$app.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now triangulator-$app
+sudo loginctl enable-linger "$USER"   # start at boot without a login
+```
+
+To add `tri-scout` on the monitoring host, see [Ask an AI agent](#ask-an-ai-agent).
+To run both programs on one host, extract both archives in `~` and run
+`~/triangulator/scripts/start.sh`. [Service files](deploy/).
+
+**Limits:** [Alert delivery](alerting/README.md) is not connected. UDP and HTTP have no authentication;
+use loopback HTTP, the SSH tunnel, and a firewall rule for UDP port 9400.
 
 ## How it works
 
@@ -312,8 +447,8 @@ recorded execution result.
 | PASSED | 9 | - |
 | FAILED | 2 | QA-108, QA-119 |
 | BLOCKED | 16 | QA-126, QA-127, QA-128, QA-129, QA-130, QA-131, QA-132, QA-133, QA-102, QA-104, QA-105, QA-109, QA-111, QA-112, QA-113, QA-118 |
-| NOT_RUN | 110 | QA-147, QA-146, QA-145, QA-143, QA-142, QA-141, QA-123, QA-124, QA-125, QA-134, QA-136, QA-137, QA-138, QA-139, QA-140, QA-001, QA-002, QA-003, QA-004, QA-005, QA-006, QA-007, QA-008, QA-009, QA-010, QA-011, QA-012, QA-013, QA-014, QA-015, QA-016, QA-017, QA-018, QA-019, QA-020, QA-021, QA-022, QA-023, QA-024, QA-025, QA-026, QA-028, QA-029, QA-030, QA-031, QA-032, QA-033, QA-034, QA-035, QA-036, QA-037, QA-038, QA-039, QA-045, QA-046, QA-047, QA-048, QA-049, QA-050, QA-051, QA-052, QA-053, QA-054, QA-055, QA-056, QA-057, QA-058, QA-059, QA-060, QA-061, QA-062, QA-063, QA-064, QA-065, QA-067, QA-068, QA-069, QA-070, QA-071, QA-072, QA-073, QA-074, QA-075, QA-076, QA-077, QA-078, QA-079, QA-080, QA-081, QA-082, QA-083, QA-084, QA-085, QA-086, QA-087, QA-088, QA-089, QA-090, QA-091, QA-092, QA-093, QA-094, QA-095, QA-096, QA-098, QA-099, QA-100, QA-107, QA-121, QA-122 |
-| **Total** | **137** | |
+| NOT_RUN | 112 | QA-153, QA-152, QA-147, QA-146, QA-145, QA-143, QA-142, QA-141, QA-123, QA-124, QA-125, QA-134, QA-136, QA-137, QA-138, QA-139, QA-140, QA-001, QA-002, QA-003, QA-004, QA-005, QA-006, QA-007, QA-008, QA-009, QA-010, QA-011, QA-012, QA-013, QA-014, QA-015, QA-016, QA-017, QA-018, QA-019, QA-020, QA-021, QA-022, QA-023, QA-024, QA-025, QA-026, QA-028, QA-029, QA-030, QA-031, QA-032, QA-033, QA-034, QA-035, QA-036, QA-037, QA-038, QA-039, QA-045, QA-046, QA-047, QA-048, QA-049, QA-050, QA-051, QA-052, QA-053, QA-054, QA-055, QA-056, QA-057, QA-058, QA-059, QA-060, QA-061, QA-062, QA-063, QA-064, QA-065, QA-067, QA-068, QA-069, QA-070, QA-071, QA-072, QA-073, QA-074, QA-075, QA-076, QA-077, QA-078, QA-079, QA-080, QA-081, QA-082, QA-083, QA-084, QA-085, QA-086, QA-087, QA-088, QA-089, QA-090, QA-091, QA-092, QA-093, QA-094, QA-095, QA-096, QA-098, QA-099, QA-100, QA-107, QA-121, QA-122 |
+| **Total** | **139** | |
 <!-- qa-summary:end -->
 
 [All case results](docs/qa/test-cases.md#current-results) ·
@@ -328,18 +463,5 @@ recorded execution result.
 - [Sampler](sampler/README.md), [collector](collector/README.md), and [configuration](config/).
 - [HTTP server animation](docs/dashboard-http-animation.html) and [wire format animation](docs/wire-format-overview.html).
 - [Bug lab](bug-lab/README.md), [manual QA](docs/manual-qa.md), [test cases](docs/qa/test-cases.md), and [planned work](TODO.md).
-
-## Release packages
-
-- Download matching sampler and collector archives and their `.sha256` files from [Releases](https://github.com/breakbadsp/triangulator/releases).
-- Choose `el8` or `el9` for the target platform. Install the sampler on the monitored host and the collector on the monitoring host.
-- Check each archive with `sha256sum -c ARCHIVE.sha256`, then extract with `tar -xzf ARCHIVE -C ~`.
-- On one host, run `~/triangulator/scripts/start.sh`, then set `process_names` in `~/triangulator/config/sampler.toml`.
-- For separate hosts, set the sampler's collector address and the collector's allowed sampler address in their active configuration. Set `clock_ticks` from `getconf CLK_TCK` on the sampler host.
-- Keep HTTP on loopback. For remote access, use `ssh -L 9401:127.0.0.1:9401 USER@COLLECTOR_HOST` and open <http://127.0.0.1:9401>.
-- Service examples: [deploy](deploy/).
-
-**Limits:** [Alert delivery](alerting/README.md) is not connected. UDP and HTTP have no authentication;
-use loopback HTTP and the SSH tunnel above.
 
 [MIT license](LICENSE)

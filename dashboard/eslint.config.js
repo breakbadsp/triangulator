@@ -42,6 +42,10 @@ export default tseslint.config(
       },
     },
     plugins: { "react-hooks": reactHooks },
-    rules: reactHooks.configs.recommended.rules,
+    rules: {
+      ...reactHooks.configs.recommended.rules,
+      "no-console": "error",
+      "@typescript-eslint/switch-exhaustiveness-check": "error",
+    },
   },
 );

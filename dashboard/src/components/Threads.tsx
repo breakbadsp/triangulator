@@ -1,3 +1,4 @@
+import { useProcessGraph } from "../hooks/graphTime";
 import { useContext } from "react";
 import { ViewIdentityContext } from "../hooks/viewIdentityContext";
 import { useState, type Dispatch, type MouseEvent } from "react";
@@ -7,6 +8,12 @@ import type { HelpTopicId } from "../help/topics";
 import { useReadout } from "../hooks/useReadout";
 import { useHeld, useHolding } from "../hooks/useHeld";
 import { num, pct } from "../lib/format";
+import {
+  SEVERITY_LABELS,
+  threadStatesDescriptor,
+  threadStatesSeverity,
+  type GraphDescriptor,
+} from "../lib/graphAnalysis";
 import { windowPoints, type Point, type Series } from "../lib/series";
 import {
   threadRows,
@@ -372,6 +379,7 @@ export function Threads({
   threadView,
   dispatch,
   onOpen,
+  onInspectGraph,
 }: {
   view: LiveResponse | undefined;
   recorded?: boolean;
@@ -380,11 +388,15 @@ export function Threads({
   threadView: ThreadView;
   dispatch: Dispatch<ThreadAction>;
   onOpen: (thread: Thread, session: Series["session"]) => void;
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
   const threads = view?.threads ?? [];
   const { points, from } = windowPoints(series, windowSecs);
-  const now = points.at(-1);
+  const desc = threadStatesDescriptor(stateLabels, stateColor);
+  const graph = useProcessGraph(desc.id, desc.title, series.points);
+  const now = (graph.clock ? graph.points : points).at(-1);
   const stamp = series.lastTick;
+  const statesSev = threadStatesSeverity(points);
   // Live panels hold still under the pointer, so clicks and readouts land.
   const wchanHold = useHolding();
   const familyHold = useHolding();
@@ -422,7 +434,7 @@ export function Threads({
         </div>
       </div>
       <div className="grid g-2-1" style={{ marginTop: 14 }}>
-        <div className="card" hidden={recorded}>
+        <div className="card" hidden={recorded && !graph.fixed}>
           <div className="card-head">
             <div>
               <h3>What the threads are doing</h3>
@@ -432,15 +444,38 @@ export function Threads({
                 moment.
               </p>
             </div>
+            <div className="card-head-actions">
+              {statesSev !== "neutral" && (
+                <span className="sev-badge" data-severity={statesSev}>
+                  {SEVERITY_LABELS[statesSev]}
+                </span>
+              )}
+              {onInspectGraph && (
+                <button
+                  type="button"
+                  className="graph-inspect-btn"
+                  aria-label="Analyze thread activity history"
+                  onClick={() => {
+                    onInspectGraph(
+                      threadStatesDescriptor(stateLabels, stateColor),
+                    );
+                  }}
+                >
+                  Analyze history ↗
+                </button>
+              )}
+            </div>
           </div>
           <TimeChart
             id="chart-states"
             topic="states"
-            points={points}
+            graph={graph}
+            points={graph.clock ? graph.points : points}
             stacked
             format={(value) => num(value, 0)}
+            yUnit="threads"
             height={200}
-            from={from}
+            from={graph.clock ? undefined : from}
             series={STATES.map((state) => ({
               label: String(stateLabels[state]),
               color: stateColor(state),

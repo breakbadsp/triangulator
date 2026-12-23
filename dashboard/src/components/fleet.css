@@ -60,7 +60,7 @@
   min-height: 104px;
   min-width: 0;
   padding: 12px 14px;
-  border-radius: 16px;
+  border-radius: 12px;
   border: 1px solid var(--line);
   color: inherit;
   text-decoration: none;
@@ -76,7 +76,7 @@
   position: absolute;
   inset: -1px auto -1px -1px;
   width: 5px;
-  border-radius: 16px 0 0 16px;
+  border-radius: 12px 0 0 12px;
   background: var(--lvl);
 }
 /* Findings card: below the tile on hover or keyboard focus, after a short delay so a pointer that crosses the grid does not flash it. */
@@ -181,7 +181,7 @@
   content: "";
   position: absolute;
   inset: 0;
-  border-radius: 16px;
+  border-radius: 12px;
 }
 .fleet-toolbar {
   margin: -8px 0 18px;
@@ -234,7 +234,7 @@
   text-align: center;
   color: var(--muted);
   border: 1px dashed var(--line);
-  border-radius: 16px;
+  border-radius: 12px;
 }
 @media (prefers-reduced-motion: reduce) {
   .fleet-tile {
@@ -344,7 +344,7 @@
   gap: 6px;
   min-height: 104px;
   border: 1.5px dashed var(--line);
-  border-radius: 16px;
+  border-radius: 12px;
   background: transparent;
   color: var(--muted);
   font-weight: 600;
@@ -369,7 +369,7 @@
   width: min(440px, calc(100vw - 32px));
   padding: 24px 26px;
   border: 1px solid var(--line);
-  border-radius: 16px;
+  border-radius: 12px;
   background: var(--surface);
   color: var(--ink);
   box-shadow: 0 24px 64px -24px rgba(0, 0, 0, 0.6);
