@@ -1,9 +1,8 @@
 """Every key ParseConfig accepts must fit in the seen-key array.
 
-The array used to be a hand-counted literal (5, then 6, 7, 8, 12, 14 in
-5189ff1f, 028c8769, 98497441, a0fe15dc, and fcaffc6c). A missed bump
-rejects a valid file as "too many configuration keys". The length is now
-kConfigKeys plus the removed keys that still occupy a slot.
+The array used to be a hand-counted literal, and a missed bump rejected a valid
+file. ParseConfig now rejects a key that kConfigKeys does not list, so the list
+cannot fall behind the parser.
 """
 
 import re

@@ -233,11 +233,8 @@ ParseStringArray(std::string_view p_key, std::string_view p_items)
   return {};
 }
 
-// Accepted keys. The seen-key array used to be a literal, raised by hand
-// each time a key was added (5189ff1f, 028c8769, 98497441, a0fe15dc,
-// fcaffc6c). A missed bump rejects a valid file as too many keys, so the
-// list is the capacity. target_process and target_pid still take a slot
-// before the parser rejects them.
+// ParseConfig rejects a key that is in neither list, so the lists bound the
+// number of distinct keys it can see. A new key needs an entry here to work.
 inline constexpr auto kConfigKeys = std::to_array<std::string_view>({
     "process_names",
     "process_patterns",
@@ -350,9 +347,11 @@ inline constexpr auto kRejectedConfigKeys = std::to_array<std::string_view>({
     {
       return std::unexpected("duplicate or empty configuration key");
     }
-    if (key_count == keys.size())
+    if (std::ranges::find(kConfigKeys, key) == kConfigKeys.end() &&
+        std::ranges::find(kRejectedConfigKeys, key) ==
+            kRejectedConfigKeys.end())
     {
-      return std::unexpected("too many configuration keys");
+      return std::unexpected(std::format("unknown configuration key: {}", key));
     }
     keys[key_count++] = key;
     if (key == "process_names" || key == "process_patterns" ||
