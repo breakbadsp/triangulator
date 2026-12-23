@@ -6,6 +6,8 @@ import { ErrorBanner } from "./components/ErrorBanner";
 import { SectionTabs } from "./components/SectionTabs";
 import { TopBar } from "./components/TopBar";
 import { FleetPage } from "./components/FleetPage";
+import { GraphTime, useGraphTime } from "./hooks/graphTime";
+import { GraphToolbar } from "./components/GraphControls";
 import { GraphInspector } from "./components/GraphInspector";
 import { MemoryMap } from "./components/MemoryMap";
 import { Monitor } from "./components/Monitor";
@@ -119,6 +121,30 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
     const thread = view?.threads.find((item) => item.tid === tid);
     if (thread) openThread(thread, session);
   }, [view, selected, openThread, session]);
+  const graphs = useGraphTime({
+    now,
+    span: windowSecs,
+    latestResource: view?.resources?.updated,
+    inspect: (at) => {
+      void display.inspect(at).then((opened) => {
+        if (opened) closeThread();
+      });
+    },
+    buffer: series.points,
+    replay: display.bounds?.first != null,
+    recorded: mode.kind === "recorded",
+    resume: () => {
+      closeThread();
+      display.live();
+    },
+  });
+  function resourceWindow(seconds: ResourceRange) {
+    setResourceRange(seconds);
+    if (seconds === 900) {
+      setWindowSecs(seconds);
+      graphs.preset();
+    } else graphs.preset(seconds);
+  }
   function findingAction(action: NonNullable<Finding["action"]>) {
     if (action.tid) {
       const thread = view?.threads.find((item) => item.tid === action.tid);
@@ -142,160 +168,166 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
       }}
     >
       <HelpGuideProvider>
-        <header className="topbar">
-          <TopBar
-            page={page}
-            targets={targets.data?.targets ?? []}
-            live={view}
-            mode={mode}
-            now={now}
-            onLive={() => {
-              closeThread();
-              display.live();
-            }}
-          />
-          <SectionTabs
-            onSelect={(id) => {
-              if (id === "collector-settings") openSettings();
-            }}
-          />
-        </header>
-        <ErrorBanner
-          health={view?.health}
-          error={
-            mode.kind === "live" ? (live.error ?? targets.error) : undefined
-          }
-        />
-        <main aria-label="Dashboard">
-          {released && (
-            <div className="card">
-              No longer monitored. Showing the last published data. Exit reports
-              and recordings remain available when captured.
-            </div>
-          )}
-
-          <div id="exited" className="card" hidden={!display.state.final}>
-            <p id="exited-text">
-              {display.state.final &&
-                `${display.state.final.view.process?.command || "Target process"} (PID ${String(display.state.final.view.health.pid)}) stopped reporting at ${date(display.state.final.now)}: ${display.state.final.mode.kind === "final" && display.state.final.mode.exit ? `it ended (${exitReason(display.state.final.mode.exit)[0]}).` : "it exited or is no longer the target."} Showing its final view${display.state.final.series.points.length > 1 ? " and the trends this tab kept before then." : ". This tab has no earlier trends; thread history and recordings remain available."}${display.unsaved ? " The view is too large to keep across a reload." : ""}${display.state.latest?.view.health.pid && display.state.latest.view.health.session !== display.state.final.view.health.session && !display.state.latest.view.health.target_absent ? ` A new process (PID ${String(display.state.latest.view.health.pid)}) is being monitored.` : ""}`}
-            </p>
-            <button
-              id="exited-live"
-              type="button"
-              onClick={() => {
+        <GraphTime value={graphs}>
+          <header className="topbar">
+            <TopBar
+              page={page}
+              targets={targets.data?.targets ?? []}
+              live={view}
+              mode={mode}
+              now={now}
+              onLive={() => {
                 closeThread();
-                display.dismiss();
+                graphs.live();
               }}
-            >
-              Show live
-            </button>
-          </div>
-
-          <Summary
-            view={view}
-            mode={mode}
-            series={series}
-            now={now}
-            windowSecs={windowSecs}
-            onWindow={setWindowSecs}
-            onFindingAction={findingAction}
-            resourcePoints={resourcePoints}
-            dayPoints={display.dayResources}
-            resourceRange={resourceRange}
-            onResourceRange={setResourceRange}
-            pressureScope={pressureScope}
-            memoryLayout={memory.layout}
-            memoryHistory={memory.history}
-            watchRules={observation?.watchRules ?? null}
-            onInspectGraph={setInspectedGraph}
-          >
-            {view && (
-              <>
-                <ProcessInfo view={view} now={now} />
-                <ProcessExit view={view} now={now} />
-              </>
+            />
+            <SectionTabs
+              onSelect={(id) => {
+                if (id === "collector-settings") openSettings();
+              }}
+            />
+            <GraphToolbar />
+          </header>
+          <ErrorBanner
+            health={view?.health}
+            error={
+              mode.kind === "live" ? (live.error ?? targets.error) : undefined
+            }
+          />
+          <main aria-label="Dashboard">
+            {released && (
+              <div className="card">
+                No longer monitored. Showing the last published data. Exit
+                reports and recordings remain available when captured.
+              </div>
             )}
-          </Summary>
-          <Timeline
+
+            <div id="exited" className="card" hidden={!display.state.final}>
+              <p id="exited-text">
+                {display.state.final &&
+                  `${display.state.final.view.process?.command || "Target process"} (PID ${String(display.state.final.view.health.pid)}) stopped reporting at ${date(display.state.final.now)}: ${display.state.final.mode.kind === "final" && display.state.final.mode.exit ? `it ended (${exitReason(display.state.final.mode.exit)[0]}).` : "it exited or is no longer the target."} Showing its final view${display.state.final.series.points.length > 1 ? " and the trends this tab kept before then." : ". This tab has no earlier trends; thread history and recordings remain available."}${display.unsaved ? " The view is too large to keep across a reload." : ""}${display.state.latest?.view.health.pid && display.state.latest.view.health.session !== display.state.final.view.health.session && !display.state.latest.view.health.target_absent ? ` A new process (PID ${String(display.state.latest.view.health.pid)}) is being monitored.` : ""}`}
+              </p>
+              <button
+                id="exited-live"
+                type="button"
+                onClick={() => {
+                  closeThread();
+                  display.dismiss();
+                }}
+              >
+                Show live
+              </button>
+            </div>
+
+            <Summary
+              view={view}
+              mode={mode}
+              series={series}
+              now={now}
+              windowSecs={windowSecs}
+              onWindow={(seconds) => {
+                setWindowSecs(seconds);
+                graphs.preset();
+              }}
+              onFindingAction={findingAction}
+              resourcePoints={resourcePoints}
+              dayPoints={display.dayResources}
+              resourceRange={resourceRange}
+              onResourceRange={resourceWindow}
+              pressureScope={pressureScope}
+              memoryLayout={memory.layout}
+              memoryHistory={memory.history}
+              watchRules={observation?.watchRules ?? null}
+              onInspectGraph={setInspectedGraph}
+            >
+              {view && (
+                <>
+                  <ProcessInfo view={view} now={now} />
+                  <ProcessExit view={view} now={now} />
+                </>
+              )}
+            </Summary>
+            <Timeline
+              bounds={display.bounds}
+              observation={observation}
+              latestAt={display.state.latest?.view.health.last_seen ?? 0}
+              note={display.note}
+              onInspect={(at, direction) => {
+                void display.inspect(at, direction).then((selected) => {
+                  if (selected) closeThread();
+                });
+              }}
+              onLive={() => {
+                closeThread();
+                graphs.live();
+              }}
+              past={past}
+            />
+            <Threads
+              view={view}
+              recorded={mode.kind === "recorded"}
+              series={series}
+              windowSecs={windowSecs}
+              threadView={threads}
+              dispatch={dispatch}
+              onOpen={openThread}
+              onInspectGraph={setInspectedGraph}
+            />
+            <Resources
+              view={view}
+              now={now}
+              points={resourcePoints}
+              range={resourceRange}
+              onRange={resourceWindow}
+              scope={pressureScope}
+              onScope={setPressureScope}
+              onInspectGraph={setInspectedGraph}
+            />
+            <MemoryMap
+              mode={mode}
+              view={view}
+              now={now}
+              memory={memory}
+              dispatch={display.memory}
+              series={series}
+              resourcePoints={resourcePoints}
+              scope={pressureScope}
+              onInspectGraph={setInspectedGraph}
+            />
+            <Monitor view={view} now={now} context={context} mode={mode} />
+            <WatchRules
+              threads={display.state.latest?.view.threads ?? []}
+              recorded={mode.kind === "recorded"}
+              opened={settingsOpened}
+              onChanged={() => void watchRules.refresh()}
+            />
+            <PageHelp />
+          </main>
+          <ThreadDrawer
+            context={context}
+            recorded={mode.kind === "recorded"}
+            view={view}
+            series={series}
+            selected={selected}
+            now={now}
+            onClose={closeThread}
+          />
+          <GraphInspector
+            descriptor={inspectedGraph}
+            now={now}
+            recorded={mode.kind === "recorded"}
+            series={series}
             bounds={display.bounds}
-            observation={observation}
-            latestAt={display.state.latest?.view.health.last_seen ?? 0}
-            note={display.note}
-            onInspect={(at, direction) => {
-              void display.inspect(at, direction).then((selected) => {
-                if (selected) closeThread();
+            onInspectTimeline={(at) => {
+              void display.inspect(at).then((opened) => {
+                if (opened) closeThread();
               });
             }}
-            onLive={() => {
-              closeThread();
-              display.live();
+            onClose={() => {
+              setInspectedGraph(null);
             }}
-            past={past}
           />
-          <Threads
-            view={view}
-            recorded={mode.kind === "recorded"}
-            series={series}
-            windowSecs={windowSecs}
-            threadView={threads}
-            dispatch={dispatch}
-            onOpen={openThread}
-            onInspectGraph={setInspectedGraph}
-          />
-          <Resources
-            view={view}
-            now={now}
-            points={resourcePoints}
-            range={resourceRange}
-            onRange={setResourceRange}
-            scope={pressureScope}
-            onScope={setPressureScope}
-            onInspectGraph={setInspectedGraph}
-          />
-          <MemoryMap
-            mode={mode}
-            view={view}
-            now={now}
-            memory={memory}
-            dispatch={display.memory}
-            series={series}
-            resourcePoints={resourcePoints}
-            scope={pressureScope}
-            onInspectGraph={setInspectedGraph}
-          />
-          <Monitor view={view} now={now} context={context} mode={mode} />
-          <WatchRules
-            threads={display.state.latest?.view.threads ?? []}
-            recorded={mode.kind === "recorded"}
-            opened={settingsOpened}
-            onChanged={() => void watchRules.refresh()}
-          />
-          <PageHelp />
-        </main>
-        <ThreadDrawer
-          context={context}
-          recorded={mode.kind === "recorded"}
-          view={view}
-          series={series}
-          selected={selected}
-          now={now}
-          onClose={closeThread}
-        />
-        <GraphInspector
-          descriptor={inspectedGraph}
-          now={now}
-          recorded={mode.kind === "recorded"}
-          series={series}
-          bounds={display.bounds}
-          onInspectTimeline={(at) => {
-            void display.inspect(at).then((opened) => {
-              if (opened) closeThread();
-            });
-          }}
-          onClose={() => {
-            setInspectedGraph(null);
-          }}
-        />
+        </GraphTime>
       </HelpGuideProvider>
     </ViewIdentityContext>
   );

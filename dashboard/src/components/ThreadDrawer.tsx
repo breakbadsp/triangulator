@@ -1,7 +1,15 @@
+import {
+  GraphTime,
+  useGraph,
+  useGraphTime,
+  withinRange,
+  useLocalPoints,
+} from "../hooks/graphTime";
+import type { ComponentProps } from "react";
 import { GuideContext } from "../help/guideContext";
 import { ViewIdentityContext } from "../hooks/viewIdentityContext";
 import { useContext } from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useMemo } from "react";
 import { ApiError, getJson } from "../api/client";
 import type { HistoryResponse, HistoryRow, LiveResponse } from "../api/types";
 import { useReadout } from "../hooks/useReadout";
@@ -52,12 +60,11 @@ interface HistoryPoint {
 }
 type HistoryResult =
   | {
-      seq: number;
       rows: readonly HistoryRow[];
       points: readonly HistoryPoint[];
       note: string;
     }
-  | { seq: number; error: string };
+  | { error: string };
 
 function historyPoints(rows: readonly HistoryRow[]): HistoryPoint[] {
   return rows.map((item) => {
@@ -77,6 +84,101 @@ function historyPoints(rows: readonly HistoryRow[]): HistoryPoint[] {
   });
 }
 
+function useHistoryData(request: HistoryRequest | null) {
+  const [result, setResult] = useState<
+    (HistoryResult & { request: HistoryRequest }) | null
+  >(null);
+  useEffect(() => {
+    if (!request) return;
+    const controller = new AbortController();
+    const start = new Date(request.from).getTime() / 1000,
+      end = Math.min(
+        new Date(request.to).getTime() / 1000,
+        request.cutoff ?? Infinity,
+      );
+    const query = new URLSearchParams({
+      session: request.session,
+      tid: String(request.tid),
+      start: String(start),
+      end: String(end),
+    });
+    getJson<HistoryResponse>(`/api/history?${String(query)}`, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const rows = data.rows.filter((row) => row.ts <= end);
+        setResult({
+          request,
+          rows,
+          points: historyPoints(rows),
+          note: data.truncated
+            ? "First 2,000 summaries shown; narrow the range."
+            : `${String(rows.length)} summaries from ${request.from.replace("T", " ")} to ${localInput(end * 1000).replace("T", " ")}.`,
+        });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        setResult({
+          request,
+          error:
+            error instanceof ApiError || !(error instanceof Error)
+              ? "Unable to load history: check the time range."
+              : error.message,
+        });
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [request]);
+  return result && request && result.request === request ? result : null;
+}
+
+function HistoryGraph({
+  request,
+  title,
+  ...props
+}: ComponentProps<typeof TimeChart<HistoryPoint>> & {
+  title: string;
+  request: HistoryRequest | null;
+}) {
+  const id =
+    (props.id ?? title) +
+    "-" +
+    String(request?.session) +
+    "-" +
+    String(request?.tid);
+  const graph = useGraph(id, title);
+  const fixed = graph.fixed;
+  const session = request?.session,
+    tid = request?.tid,
+    cutoff = request?.cutoff ?? null;
+  const pinned = useMemo(
+    () =>
+      fixed && session && tid !== undefined
+        ? {
+            session,
+            tid,
+            cutoff,
+            seq: fixed.start,
+            from: localInput(fixed.start * 1000),
+            to: localInput(fixed.end * 1000),
+          }
+        : null,
+    [fixed, session, tid, cutoff],
+  );
+  const data = useHistoryData(pinned);
+  const points = fixed
+    ? data && "points" in data
+      ? withinRange(data.points, fixed)
+      : []
+    : props.points;
+  const note =
+    fixed && !data
+      ? "Loading…"
+      : data && "error" in data
+        ? data.error
+        : "5s summaries";
+  return <TimeChart {...props} graph={{ ...graph, note }} points={points} />;
+}
 function History({
   selected,
   now,
@@ -90,7 +192,7 @@ function History({
     recorded: { range: 3600, from: "", to: "" },
   });
   const [request, setRequest] = useState<HistoryRequest | null>(null);
-  const [result, setResult] = useState<HistoryResult | null>(null);
+
   const [opened, setOpened] = useState<string | null>(null);
   const observation = useContext(ViewIdentityContext);
   const mode = observation.recorded ? "recorded" : "live";
@@ -146,52 +248,36 @@ function History({
     if (key) applyRange(range);
     else {
       setRequest(null);
-      setResult(null);
     }
   }
-  useEffect(() => {
-    if (!request) return;
-    const controller = new AbortController();
-    const start = new Date(request.from).getTime() / 1000,
-      end = Math.min(
-        new Date(request.to).getTime() / 1000,
-        request.cutoff ?? Infinity,
-      );
-    const query = new URLSearchParams({
-      session: request.session,
-      tid: String(request.tid),
-      start: String(start),
-      end: String(end),
-    });
-    getJson<HistoryResponse>(`/api/history?${String(query)}`, controller.signal)
-      .then((data) => {
-        if (controller.signal.aborted) return;
-        const rows = data.rows.filter((row) => row.ts <= end);
-        setResult({
-          seq: request.seq,
-          rows,
-          points: historyPoints(rows),
-          note: data.truncated
-            ? "First 2,000 summaries shown; narrow the range."
-            : `${String(rows.length)} summaries from ${request.from.replace("T", " ")} to ${localInput(end * 1000).replace("T", " ")}.`,
-        });
-      })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        setResult({
-          seq: request.seq,
-          error:
-            error instanceof ApiError || !(error instanceof Error)
-              ? "Unable to load history: check the time range."
-              : error.message,
-        });
-      });
-    return () => {
-      controller.abort();
-    };
-  }, [request]);
-  const current =
-    result && request && result.seq === request.seq ? result : null;
+  const current = useHistoryData(request);
+  const local = useGraphTime({
+    now,
+    span: range,
+    buffer: [],
+    recorded: observation.recorded,
+    replay: false,
+    resume: () => undefined,
+  });
+  const interval = request
+    ? {
+        start: new Date(request.from).getTime() / 1000,
+        end: Math.min(now, new Date(request.to).getTime() / 1000),
+      }
+    : local.range;
+  const clock = {
+    ...local,
+    linked: null,
+    range: interval,
+    zoom: (id: string | null, a: number, b: number) => {
+      if (id) local.zoom(id, a, b);
+      else zoomTo(a, b);
+    },
+    toggle: (id: string) => {
+      if (local.pins[id]) local.toggle(id);
+      else local.zoom(id, interval.start, interval.end);
+    },
+  };
   const data = current && "rows" in current ? current : null;
   const empty = "No stored summaries in this range yet.";
   const seen = new Set(data?.points.flatMap((point) => Object.keys(point.s)));
@@ -225,256 +311,265 @@ function History({
     <ViewIdentityContext
       value={{ ...observation, key: `${observation.key}|history|${selection}` }}
     >
-      <div className="card" id="history">
-        <div className="card-head">
-          <div>
-            <h3>History</h3>
+      <GraphTime value={clock}>
+        <div className="card" id="history">
+          <div className="card-head">
+            <div>
+              <h3>History</h3>
 
-            <p>5-second summaries stored by the collector.</p>
+              <p>5-second summaries stored by the collector.</p>
+            </div>
           </div>
-        </div>
-        <div className="range">
-          <div className="seg" role="group" aria-label="History range">
-            {RANGES.map(([seconds, label]) => (
-              <button
-                key={seconds}
-                type="button"
-                data-range={seconds}
-                aria-pressed={range === seconds}
-                onClick={() => {
-                  applyRange(seconds);
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <input
-            id="from"
-            type="datetime-local"
-            step="1"
-            aria-label="From"
-            value={from}
-            onChange={(event) => {
-              updateRange({ from: event.target.value });
-            }}
-          />
-
-          <input
-            id="to"
-            type="datetime-local"
-            step="1"
-            aria-label="To"
-            value={to}
-            onChange={(event) => {
-              updateRange({ to: event.target.value });
-            }}
-          />
-
-          <button
-            id="load-history"
-            type="button"
-            onClick={() => {
-              updateRange({ range: 0 });
-              load(from, to);
-            }}
-          >
-            Load
-          </button>
-        </div>
-        <p id="history-note" className="muted" style={{ fontSize: 12 }}>
-          {!request
-            ? ""
-            : !current
-              ? "Loading…"
-              : "error" in current
-                ? current.error
-                : current.note}
-        </p>
-        {data && (
-          <>
-            <HistoryHeading>CPU</HistoryHeading>
-            <TimeChart
-              id="history-cpu"
-              topic="cpu"
-              points={data.points}
-              series={[
-                {
-                  label: "CPU",
-                  color: "var(--series-1)",
-                  get: (point: HistoryPoint) => point.cpu,
-                },
-              ]}
-              format={pct}
-              yUnit="%"
-              thresholds={GRAPH_THRESHOLDS.threadCpu}
-              severityStroke
-              onZoomRange={zoomTo}
-              height={130}
-              minMax={5}
-              empty={empty}
-            />
-            <HistoryHeading>Run delay</HistoryHeading>
-            <TimeChart
-              id="history-delay"
-              topic="delay"
-              points={data.points}
-              series={[
-                {
-                  label: "Run delay",
-                  color: "var(--series-2)",
-                  get: (point: HistoryPoint) => point.rd,
-                },
-              ]}
-              format={pct}
-              yUnit="%"
-              thresholds={GRAPH_THRESHOLDS.threadRunDelay}
-              severityStroke
-              onZoomRange={zoomTo}
-              height={100}
-              minMax={1}
-              empty={empty}
-            />
-            <HistoryHeading>State mix</HistoryHeading>
-            <TimeChart
-              id="history-states"
-              topic="mix"
-              points={data.points}
-              stacked
-              format={(value) =>
-                (typeof value === "number" ? value.toFixed(0) : "") + "%"
-              }
-              yUnit="% time"
-              onZoomRange={zoomTo}
-              height={120}
-              empty={empty}
-              series={STATES.map((state) => ({
-                label: String(stateLabels[state]),
-                color: stateColor(state),
-                get: (point: HistoryPoint) => point.s[state] || 0,
-              }))}
-            />
-            <div id="legend" className="legend">
-              {STATES.filter((state) => seen.has(state)).map((state) => (
-                <span key={state}>
-                  <i className={`sw ${state}`} />
-                  {stateLabels[state]}
-                </span>
+          <div className="range">
+            <div className="seg" role="group" aria-label="History range">
+              {RANGES.map(([seconds, label]) => (
+                <button
+                  key={seconds}
+                  type="button"
+                  data-range={seconds}
+                  aria-pressed={range === seconds}
+                  onClick={() => {
+                    applyRange(seconds);
+                  }}
+                >
+                  {label}
+                </button>
               ))}
             </div>
-            <HistoryHeading>I/O</HistoryHeading>
-            <TimeChart
-              id="history-io"
-              topic="sysio"
-              points={data.points}
-              series={[
-                {
-                  label: "Read/s",
-                  color: "var(--series-1)",
-                  get: (point: HistoryPoint) => point.rb,
-                },
-                {
-                  label: "Write/s",
-                  color: "var(--series-2)",
-                  get: (point: HistoryPoint) => point.wb,
-                },
-              ]}
-              format={perSec}
-              yUnit="B/s"
-              onZoomRange={zoomTo}
-              height={110}
-              minMax={1}
-              empty={empty}
+
+            <input
+              id="from"
+              type="datetime-local"
+              step="1"
+              aria-label="From"
+              value={from}
+              onChange={(event) => {
+                updateRange({ from: event.target.value });
+              }}
             />
-            <div className="legend">
-              <span>
-                <i
-                  className="sw line"
-                  style={{ background: "var(--series-1)" }}
-                />
-                Read/s
-              </span>
-              <span>
-                <i
-                  className="sw line"
-                  style={{ background: "var(--series-2)" }}
-                />
-                Write/s
-              </span>
-            </div>
-          </>
-        )}
-        {/* Uncontrolled, so the reader's open choice survives each load. */}
-        <details style={{ marginTop: 12 }}>
-          <summary>Table view</summary>
-          <div className="table-wrap" style={{ maxHeight: 340, marginTop: 8 }}>
-            <table>
-              <thead>
-                <tr>
-                  {(
-                    [
-                      ["Time", "history", ""],
-                      ["CPU", "cpu", "num"],
-                      ["Run delay", "delay", "num"],
-                      ["Read/s", "sysio", "num"],
-                      ["Write/s", "sysio", "num"],
-                      ["Samples", "samples", ""],
-                      ["State mix", "mix", ""],
-                    ] as const
-                  ).map(([label, , className]) => (
-                    <th key={label} className={className || undefined}>
-                      {label}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <Help
-                as="tbody"
-                id="history-rows"
-                topic={readout?.topic ?? "history"}
-                readout={readout ?? undefined}
-              >
-                {(data?.rows ?? []).map((item) => (
-                  <tr key={item.ts} onMouseLeave={clear}>
+
+            <input
+              id="to"
+              type="datetime-local"
+              step="1"
+              aria-label="To"
+              value={to}
+              onChange={(event) => {
+                updateRange({ to: event.target.value });
+              }}
+            />
+
+            <button
+              id="load-history"
+              type="button"
+              onClick={() => {
+                updateRange({ range: 0 });
+                load(from, to);
+              }}
+            >
+              Load
+            </button>
+          </div>
+          <p id="history-note" className="muted" style={{ fontSize: 12 }}>
+            {!request
+              ? ""
+              : !current
+                ? "Loading…"
+                : "error" in current
+                  ? current.error
+                  : current.note}
+          </p>
+          {data && (
+            <>
+              <HistoryHeading>CPU</HistoryHeading>
+              <HistoryGraph
+                request={request}
+                title="CPU"
+                id="history-cpu"
+                topic="cpu"
+                points={data.points}
+                series={[
+                  {
+                    label: "CPU",
+                    color: "var(--series-1)",
+                    get: (point: HistoryPoint) => point.cpu,
+                  },
+                ]}
+                format={pct}
+                yUnit="%"
+                thresholds={GRAPH_THRESHOLDS.threadCpu}
+                severityStroke
+                height={130}
+                minMax={5}
+                empty={empty}
+              />
+              <HistoryHeading>Run delay</HistoryHeading>
+              <HistoryGraph
+                request={request}
+                title="Run delay"
+                id="history-delay"
+                topic="delay"
+                points={data.points}
+                series={[
+                  {
+                    label: "Run delay",
+                    color: "var(--series-2)",
+                    get: (point: HistoryPoint) => point.rd,
+                  },
+                ]}
+                format={pct}
+                yUnit="%"
+                thresholds={GRAPH_THRESHOLDS.threadRunDelay}
+                severityStroke
+                height={100}
+                minMax={1}
+                empty={empty}
+              />
+              <HistoryHeading>State mix</HistoryHeading>
+              <HistoryGraph
+                request={request}
+                title="State mix"
+                id="history-states"
+                topic="mix"
+                points={data.points}
+                stacked
+                format={(value) =>
+                  (typeof value === "number" ? value.toFixed(0) : "") + "%"
+                }
+                yUnit="% time"
+                height={120}
+                empty={empty}
+                series={STATES.map((state) => ({
+                  label: String(stateLabels[state]),
+                  color: stateColor(state),
+                  get: (point: HistoryPoint) => point.s[state] || 0,
+                }))}
+              />
+              <div id="legend" className="legend">
+                {STATES.filter((state) => seen.has(state)).map((state) => (
+                  <span key={state}>
+                    <i className={`sw ${state}`} />
+                    {stateLabels[state]}
+                  </span>
+                ))}
+              </div>
+              <HistoryHeading>I/O</HistoryHeading>
+              <HistoryGraph
+                request={request}
+                title="I/O"
+                id="history-io"
+                topic="sysio"
+                points={data.points}
+                series={[
+                  {
+                    label: "Read/s",
+                    color: "var(--series-1)",
+                    get: (point: HistoryPoint) => point.rb,
+                  },
+                  {
+                    label: "Write/s",
+                    color: "var(--series-2)",
+                    get: (point: HistoryPoint) => point.wb,
+                  },
+                ]}
+                format={perSec}
+                yUnit="B/s"
+                height={110}
+                minMax={1}
+                empty={empty}
+              />
+              <div className="legend">
+                <span>
+                  <i
+                    className="sw line"
+                    style={{ background: "var(--series-1)" }}
+                  />
+                  Read/s
+                </span>
+                <span>
+                  <i
+                    className="sw line"
+                    style={{ background: "var(--series-2)" }}
+                  />
+                  Write/s
+                </span>
+              </div>
+            </>
+          )}
+          {/* Uncontrolled, so the reader's open choice survives each load. */}
+          <details style={{ marginTop: 12 }}>
+            <summary>Table view</summary>
+            <div
+              className="table-wrap"
+              style={{ maxHeight: 340, marginTop: 8 }}
+            >
+              <table>
+                <thead>
+                  <tr>
                     {(
                       [
-                        ["Time", "history", date(item.ts)],
-                        ["CPU", "cpu", pct(item.cpu_pct)],
-                        ["Run delay", "delay", pct(item.run_delay_pct)],
-                        ["Read/s", "sysio", bytes(item.read_bps)],
-                        ["Write/s", "sysio", bytes(item.write_bps)],
-                        [
-                          "Samples",
-                          "samples",
-                          `${String(item.samples)}/${item.expected_samples.toFixed(1)}${item.valid ? "" : " · insufficient"}`,
-                        ],
+                        ["Time", "history", ""],
+                        ["CPU", "cpu", "num"],
+                        ["Run delay", "delay", "num"],
+                        ["Read/s", "sysio", "num"],
+                        ["Write/s", "sysio", "num"],
+                        ["Samples", "samples", ""],
+                        ["State mix", "mix", ""],
                       ] as const
-                    ).map(([column, topic, value], index) => (
+                    ).map(([label, , className]) => (
+                      <th key={label} className={className || undefined}>
+                        {label}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <Help
+                  as="tbody"
+                  id="history-rows"
+                  topic={readout?.topic ?? "history"}
+                  readout={readout ?? undefined}
+                >
+                  {(data?.rows ?? []).map((item) => (
+                    <tr key={item.ts} onMouseLeave={clear}>
+                      {(
+                        [
+                          ["Time", "history", date(item.ts)],
+                          ["CPU", "cpu", pct(item.cpu_pct)],
+                          ["Run delay", "delay", pct(item.run_delay_pct)],
+                          ["Read/s", "sysio", bytes(item.read_bps)],
+                          ["Write/s", "sysio", bytes(item.write_bps)],
+                          [
+                            "Samples",
+                            "samples",
+                            `${String(item.samples)}/${item.expected_samples.toFixed(1)}${item.valid ? "" : " · insufficient"}`,
+                          ],
+                        ] as const
+                      ).map(([column, topic, value], index) => (
+                        <td
+                          key={column}
+                          className={index > 0 && index < 5 ? "num" : undefined}
+                          onMouseMove={(event) => {
+                            historyCell(event, item, column, topic, value);
+                          }}
+                        >
+                          {value}
+                        </td>
+                      ))}
                       <td
-                        key={column}
-                        className={index > 0 && index < 5 ? "num" : undefined}
                         onMouseMove={(event) => {
-                          historyCell(event, item, column, topic, value);
+                          historyCell(event, item, "mix", "mix", "");
                         }}
                       >
-                        {value}
+                        <Mix counts={item.sample_counts} />
                       </td>
-                    ))}
-                    <td
-                      onMouseMove={(event) => {
-                        historyCell(event, item, "mix", "mix", "");
-                      }}
-                    >
-                      <Mix counts={item.sample_counts} />
-                    </td>
-                  </tr>
-                ))}
-              </Help>
-            </table>
-          </div>
-        </details>
-      </div>
+                    </tr>
+                  ))}
+                </Help>
+              </table>
+            </div>
+          </details>
+        </div>
+      </GraphTime>
     </ViewIdentityContext>
   );
 }
@@ -573,6 +668,16 @@ export function ThreadDrawer({
     series.seen.get(selected.tid)?.generation === selected.generation
       ? (series.cpu.get(selected.tid) ?? [])
       : [];
+  const recent = useGraph(
+    "drawer-" +
+      String(selected?.session) +
+      "-" +
+      String(selected?.tid) +
+      "-" +
+      String(selected?.generation),
+    "Recent thread CPU",
+  );
+  const recentPoints = useLocalPoints(recent, points);
   return (
     <ViewIdentityContext
       value={{
@@ -667,7 +772,8 @@ export function ThreadDrawer({
               <TimeChart
                 id="drawer-live"
                 topic="cpu"
-                points={points}
+                graph={{ ...recent, note: "Tab only · 2 min" }}
+                points={recentPoints}
                 series={[
                   {
                     label: "CPU",

@@ -6,6 +6,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useCursor, type Graph } from "../hooks/graphTime";
+import { GraphControls } from "./GraphControls";
 import { Help, type Readout } from "../help/Help";
 import type { HelpTopicId } from "../help/topics";
 import { gapLimit, niceMax, segments } from "../lib/chart";
@@ -40,21 +42,21 @@ function orderedThresholds(thresholds: SeverityThresholds): ThresholdEntry[] {
   if (isNum(thresholds.warning))
     items.push({
       key: "warning",
-      short: "warn",
+      short: thresholds.signal ? "high" : "warn",
       value: thresholds.warning,
       color: "var(--warning)",
     });
   if (isNum(thresholds.serious))
     items.push({
       key: "serious",
-      short: "serious",
+      short: thresholds.signal ? "higher" : "serious",
       value: thresholds.serious,
       color: "var(--serious)",
     });
   if (isNum(thresholds.critical))
     items.push({
       key: "critical",
-      short: "crit",
+      short: thresholds.signal ? "peak" : "crit",
       value: thresholds.critical,
       color: "var(--critical)",
     });
@@ -68,6 +70,7 @@ function orderedThresholds(thresholds: SeverityThresholds): ThresholdEntry[] {
  * card lists every series there.
  */
 interface TimeChartProps<P extends { t: number }> {
+  graph?: Graph & { note: string };
   id?: string;
   topic: HelpTopicId;
   points: readonly P[];
@@ -105,6 +108,7 @@ interface TimeChartProps<P extends { t: number }> {
 }
 export function TimeChart<P extends { t: number }>({
   id,
+  graph,
   topic,
   points,
   series,
@@ -116,26 +120,34 @@ export function TimeChart<P extends { t: number }>({
   yUnit,
   thresholds,
   severityStroke = false,
-  onZoomRange,
+  onZoomRange = graph?.clock ? graph.zoom : undefined,
   onSelectTime,
   height = 160,
   minMax = 0,
   nice = niceMax,
-  from,
-  to,
+  from = graph?.range?.start,
+  to = graph?.range?.end,
   trend = null,
   timeLabels = true,
   empty = "Collecting data…",
 }: TimeChartProps<P>) {
+  const cursor = useCursor(!!graph && !graph.pinned);
+  let crosshair =
+    thresholds?.signal && thresholds.basis ? thresholds.basis : "";
+  const [selected, setSelected] = useState<number | null>(null);
+  const inspect = graph?.clock?.inspect;
+  const select = onSelectTime ?? (inspect ? setSelected : undefined);
   const host = useRef<HTMLDivElement>(null);
   const gradientId = useId();
   const [width, setWidth] = useState(600);
   // The hovered sample's time, not the pointer's x: a live update moves the
   // axis, and the readout must stay on the sample the reader chose.
-  const [hover, setHover] = useState<{
+  const [localHover, setHover] = useState<{
     at: number;
     point: { x: number; y: number } | null;
   } | null>(null);
+  const hover =
+    localHover ?? (cursor.at !== null ? { at: cursor.at, point: null } : null);
   const [brush, setBrush] = useState<{
     startX: number;
     currentX: number;
@@ -205,7 +217,11 @@ export function TimeChart<P extends { t: number }>({
   if (!scene) {
     body = (
       <div className="chart-empty" style={{ height }}>
-        {empty}
+        {graph?.fixed
+          ? points.length
+            ? "Only one sample in this interval"
+            : "No samples in this interval"
+          : empty}
       </div>
     );
   } else {
@@ -217,9 +233,10 @@ export function TimeChart<P extends { t: number }>({
 
     // Hover layer: a crosshair at the nearest sample, a dot for each series.
     let hoverMarks: ReactNode = null;
-    if (hover && !brush) {
+    if (hover && !brush && hover.at >= t0 && hover.at <= t1) {
       const point = nearest(hover.at),
-        cx = x(point.t);
+        cx = x(hover.at);
+      const nearby = Math.abs(point.t - hover.at) <= gapLimit(points) / 2;
       const dots: ReactNode[] = [];
       let sum = 0;
       const rows = series.map((item, index) => {
@@ -257,7 +274,7 @@ export function TimeChart<P extends { t: number }>({
         const sevSuffix =
           level &&
           (level === "warning" || level === "serious" || level === "critical")
-            ? ` (${SEVERITY_LABELS[level]})`
+            ? ` (${seriesThresholds?.signal ?? SEVERITY_LABELS[level]})`
             : "";
         return {
           color: dotColor,
@@ -290,6 +307,12 @@ export function TimeChart<P extends { t: number }>({
           label: overlay.label,
         });
       }
+      crosshair = nearby
+        ? [
+            clock(point.t),
+            ...shown.map((row) => row.label + " " + row.value),
+          ].join(" · ")
+        : "No sample near " + clock(hover.at);
       hoverMarks = (
         <>
           <line
@@ -300,10 +323,10 @@ export function TimeChart<P extends { t: number }>({
             stroke="var(--muted)"
             strokeWidth={1}
           />
-          <g>{dots}</g>
+          <g>{nearby && dots}</g>
         </>
       );
-      if (hover.point)
+      if (hover.point && nearby)
         readout = {
           key: `${id ?? topic}|${String(point.t)}`,
           title:
@@ -337,7 +360,7 @@ export function TimeChart<P extends { t: number }>({
       );
     }
 
-    const interactive = !!(onZoomRange || onSelectTime);
+    const interactive = !!(onZoomRange || select);
     body = (
       <svg
         width={width}
@@ -365,6 +388,7 @@ export function TimeChart<P extends { t: number }>({
               event.currentTarget.ownerSVGElement?.getBoundingClientRect();
             const px = clampPlotX(event.clientX - (box?.left ?? 0));
             setBrush({ startX: px, currentX: px });
+            cursor.move?.(null);
             setHover(null);
             if (typeof event.currentTarget.setPointerCapture === "function") {
               try {
@@ -386,8 +410,15 @@ export function TimeChart<P extends { t: number }>({
               return;
             }
             // Touch and drags move the crosshair but open no card.
+            const time = timeAtX(px);
+            const sample = nearest(time);
+            const at =
+              Math.abs(sample.t - time) <= gapLimit(points) / 2
+                ? sample.t
+                : time;
+            cursor.move?.(at);
             setHover({
-              at: nearest(timeAtX(px)).t,
+              at: graph ? at : nearest(at).t,
               point:
                 event.buttons || event.pointerType === "touch"
                   ? null
@@ -406,14 +437,18 @@ export function TimeChart<P extends { t: number }>({
               const a = timeAtX(Math.min(startX, endX));
               const b = timeAtX(Math.max(startX, endX));
               if (b > a) onZoomRange(a, b);
-            } else if (dx < 8 && onSelectTime) {
-              onSelectTime(nearest(timeAtX(endX)).t);
+            } else if (dx < 8 && select) {
+              const t = timeAtX(endX);
+              const sample = nearest(t);
+              if (Math.abs(sample.t - t) <= gapLimit(points) / 2)
+                select(sample.t);
             }
           }}
           onPointerCancel={() => {
             setBrush(null);
           }}
           onPointerLeave={() => {
+            cursor.move?.(null);
             setHover(null);
             if (!brush) setBrush(null);
           }}
@@ -422,11 +457,44 @@ export function TimeChart<P extends { t: number }>({
     );
   }
   return (
-    <Help topic={topic} as="div" readout={readout}>
-      <div ref={host} id={id} className="chart">
-        {body}
-      </div>
-    </Help>
+    <>
+      <Help topic={topic} as="div" readout={readout}>
+        <div ref={host} id={id} className="chart">
+          {body}
+        </div>
+      </Help>
+      {graph && graph.clock && (
+        <>
+          <div className="graph-readout">{crosshair}</div>
+          {selected !== null &&
+            inspect &&
+            points.some((p) => p.t === selected) && (
+              <div className="graph-moment">
+                {clock(selected)}
+                <button
+                  type="button"
+                  onClick={() => {
+                    inspect(selected);
+                    setSelected(null);
+                  }}
+                >
+                  Inspect this moment
+                </button>
+                <button
+                  type="button"
+                  aria-label="Clear selected sample"
+                  onClick={() => {
+                    setSelected(null);
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+          <GraphControls graph={graph} note={graph.note} points={points} />
+        </>
+      )}
+    </>
   );
 }
 

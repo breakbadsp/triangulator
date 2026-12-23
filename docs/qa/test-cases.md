@@ -10,6 +10,7 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-153 | NOT_RUN | - | - | - |
 | QA-152 | NOT_RUN | - | - | - |
 | QA-147 | NOT_RUN | - | - | - |
 | QA-146 | NOT_RUN | - | - | - |
@@ -948,3 +949,10 @@
 - Driver: judged
 - Test: Open a monitored target with active workload and stored resource/replay history. Inspect the Summary tiles, Process load, Memory use (RSS/VmSize), Thread activity, Resources tiles, Pressure stalls, Socket queues, Memory map zoom charts, and Thread drawer charts. Trigger a warning/serious/critical condition (for example high CPU/memory/I/O PSI, high open FDs relative to `RLIMIT_NOFILE`, major page faults, or saturated thread CPU). Click a small widget tile and a full-size chart's "Analyze history" button to open the deep-dive analyzer. Switch between presets (15 min, 1 h, 6 h, 24 h, 7 d), pan earlier/later, enter a custom From/To range, drag horizontally across the chart to zoom in, reset zoom, expand the sample table, and click "Inspect peak on Timeline" (or click a sample point and jump to Timeline). Return to Live and verify Timeline scrubbing, Previous/Next, and Past assessments still work.
 - Expected: Every small widget graph and full-size chart shows clear Y-axis values with units and X-axis timestamps (including dates for multi-day spans). Metrics with severity thresholds highlight warning, serious, and critical regions with severity-colored strokes, threshold bands/lines, and card/tile severity indicators aligned with the Assessment findings. Opening the deep-dive analyzer from any graph displays Latest, Min, Mean, p95, Peak (with timestamp), and Above-threshold statistics, loads stored resource history or sampled recordings for historical ranges, supports brush-to-zoom and panning, and jumps to the corresponding recorded moment on the Timeline without breaking Live/Historical transitions. In recorded mode, historical graph queries never read past the selected recording timestamp.
+
+## QA-153: Compare a spike across linked and pinned graphs
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Open a target with recordings and resource history. Hover over Process load, pin it, drag across Thread activity, and pan the pin. Check both intervals, inspect a recorded moment, resume Live, then rejoin the pin. Try a historical range with no churn coverage. Pin a thread CPU graph and change the drawer range. Repeat with keyboard controls, narrow and wide windows, and light and dark themes.
+- Expected: Linked graphs share the time axis and cursor. The pin shows its own interval and survives Live. Health and the thread table stay live until a recording is selected. Missing history leaves a gap. Replay identifies sampled values. A busy thread reads High utilization. Markers have text equivalents. Rounded panels keep controls and focus rings visible.

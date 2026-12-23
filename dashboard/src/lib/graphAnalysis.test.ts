@@ -171,6 +171,7 @@ test("replaySnapshotToPoint turns a snapshot into a Point at recorded_at", () =>
   });
   expect(converted).not.toBeNull();
   expect(converted?.t).toBe(1234);
+  expect(converted?.l1).toBeNull();
   expect(converted?.cpu).toBe(80);
   expect(converted?.sw).toBe(50);
 });

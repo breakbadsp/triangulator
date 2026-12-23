@@ -1,4 +1,10 @@
-import { useRef, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  useContext,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import type {
   LiveResponse,
   PressureScope,
@@ -33,7 +39,8 @@ import {
   socketCells,
 } from "../lib/resourceView";
 import { Fold } from "./Fold";
-import { Sparkline } from "./Sparkline";
+import { ResourceGraphTile } from "./GraphTile";
+import { GraphTime, useResourceGraph } from "../hooks/graphTime";
 import { TimeChart } from "./TimeChart";
 import "./resources.css";
 
@@ -79,6 +86,7 @@ export function Resources({
   onScope: (scope: PressureScope) => void;
   onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
+  const time = useContext(GraphTime);
   const [busyOnly, setBusyOnly] = useState(true);
   const r = view?.resources;
   // A sample of an earlier process can arrive before the first sample of
@@ -120,7 +128,11 @@ export function Resources({
               key={seconds}
               type="button"
               data-res-range={seconds}
-              aria-pressed={range === seconds}
+              aria-pressed={
+                time
+                  ? time.range.end - time.range.start === seconds
+                  : range === seconds
+              }
               onClick={() => {
                 onRange(seconds);
               }}
@@ -144,7 +156,6 @@ export function Resources({
           <Tiles
             observation={observation}
             scope={scope}
-            range={range}
             onInspectGraph={onInspectGraph}
           />
           <div className="grid g-2-1" style={{ marginTop: 14 }}>
@@ -274,77 +285,28 @@ export function Resources({
 function Tiles({
   observation,
   scope,
-  range,
   onInspectGraph,
 }: {
   observation: ResourceReading;
   scope: PressureScope;
-  range: ResourceRange;
   onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
   const { holding, handlers } = useHolding();
-  const { r, points, now } = useHeld(observation, holding);
-  const times = points.map((point) => point.t);
+  const { r, points } = useHeld(observation, holding);
+
   return (
     <div id="resource-tiles" className="tiles resource-tiles" {...handlers}>
       {resourceTiles(r, points, scope).map(([label, value, sub, values]) => {
         const meta = resourceTileMeta(label, r, values, scope);
-        const open = onInspectGraph
-          ? () => {
-              onInspectGraph(resourceTileDescriptor(label, r, scope));
-            }
-          : undefined;
         return (
-          <div
+          <ResourceGraphTile
             key={label}
-            className={`card tile${open ? " clickable-tile" : ""}`}
-            data-severity={meta.severity}
-            {...(open
-              ? {
-                  role: "button",
-                  tabIndex: 0,
-                  "aria-label": `${label}: ${value}. Open historical graph analyzer.`,
-                  onClick: open,
-                  onKeyDown: (event: {
-                    key: string;
-                    preventDefault: () => void;
-                  }) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      open();
-                    }
-                  },
-                }
-              : {})}
-          >
-            <div className="label">{label}</div>
-            <div className="value">{value}</div>
-            <div className="sub">{sub}</div>
-            <Sparkline
-              values={values.map((item) => item ?? null)}
-              times={times}
-              from={now - range}
-              to={now}
-              yFormat={meta.format}
-              nice={meta.nice}
-              min={meta.minMax}
-              unit={meta.unit}
-              thresholds={meta.thresholds}
-              severity={meta.severity}
-              color="var(--series-1)"
-            />
-            {(open ||
-              (meta.severity !== "neutral" && meta.severity !== "good")) && (
-              <div className="tile-foot">
-                {meta.severity !== "neutral" && (
-                  <span className="tile-sev-dot" data-severity={meta.severity}>
-                    {SEVERITY_LABELS[meta.severity]}
-                  </span>
-                )}
-                {open && <span className="tile-foot-action">Analyze ↗</span>}
-              </div>
-            )}
-          </div>
+            tile={{ label, value, sub, values }}
+            meta={meta}
+            descriptor={resourceTileDescriptor(label, r, scope)}
+            onInspect={onInspectGraph}
+            points={points}
+          />
         );
       })}
     </div>
@@ -376,15 +338,18 @@ function Pressure({
   const { r, points, now } = useHeld(observation, holding);
   const { readout, show, clear } = useReadout();
   const shown = scopeOf(r, scope);
+  const desc = pressureChartDescriptor(r, scope);
+  const graph = useResourceGraph(desc.id, desc.title, points);
   return (
     <div {...handlers}>
       {/* A range or scope change starts a new chart, without a readout. */}
       <TimeChart
         key={`${String(range)}|${shown}`}
         id="chart-pressure"
-        topic="pressure"
-        points={points}
         connectNulls
+        topic="pressure"
+        graph={graph}
+        points={graph.points}
         series={PRESSURE_SERIES.map(([key, label, color]) => ({
           label: label + " some",
           color,
@@ -395,8 +360,8 @@ function Pressure({
         yUnit="%"
         height={170}
         minMax={5}
-        from={now - range}
-        to={now}
+        from={graph.clock ? undefined : now - range}
+        to={graph.clock ? undefined : now}
         empty={EMPTY_HISTORY}
       />
       <div id="pressure-legend" className="legend">
@@ -653,13 +618,16 @@ function Queues({
   const kinds = r.sockets || {},
     states = kinds.tcp_states || {};
   const all = ["tcp", "udp", "unix"] as const;
+  const desc = queuesChartDescriptor(r);
+  const graph = useResourceGraph(desc.id, desc.title, points);
   return (
     <div {...handlers}>
       <TimeChart
         key={range}
         id="chart-queues"
         topic="queues"
-        points={points}
+        graph={graph}
+        points={graph.points}
         series={QUEUE_SERIES.map(([, column, label, color]) => ({
           label,
           color,
@@ -671,8 +639,8 @@ function Queues({
         thresholds={GRAPH_THRESHOLDS.socketQueueBytes}
         height={150}
         minMax={1024}
-        from={now - range}
-        to={now}
+        from={graph.clock ? undefined : now - range}
+        to={graph.clock ? undefined : now}
         empty={EMPTY_HISTORY}
       />
       <div id="queues-legend" className="legend">
