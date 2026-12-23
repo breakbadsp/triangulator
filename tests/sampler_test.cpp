@@ -1378,10 +1378,14 @@ void TestWarningSink()
     if (writer == 0)
     {
       const std::array<char, 4096> fill{};
-      for (;;)
+      // write() is warn_unused_result. A (void) cast does not silence it
+      // on GCC 13, and -Werror stops this file. The pipe is blocking, so a
+      // full pipe waits here, which is what the parent checks. A failed
+      // write must not fall into the rest of this test.
+      while (::write(pipe_ends[1], fill.data(), fill.size()) >= 0)
       {
-        (void)::write(pipe_ends[1], fill.data(), fill.size());
       }
+      ::_exit(0);
     }
     ::usleep(100'000);
     int written = 0;
