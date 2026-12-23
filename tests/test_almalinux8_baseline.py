@@ -36,8 +36,43 @@ CALLS = (
     ),
 )
 
+# The only place that may name SYS_pidfd_open: the guarded definition with its
+# numeric fallback. An #else elsewhere in the file does not excuse a bare use.
+GUARDED_PIDFD_OPEN = re.compile(
+    r"#ifdef SYS_pidfd_open\n"
+    r"inline constexpr long kSysPidfdOpen = SYS_pidfd_open;\n"
+    r"#else\n"
+    r"inline constexpr long kSysPidfdOpen = 434;\n"
+    r"#endif\n"
+)
+COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+
+
+def violations(text):
+    code = COMMENT.sub("", text)
+    found = [message for pattern, message in CALLS if pattern.search(code)]
+    if re.search(r"\bSYS_pidfd_open\b", GUARDED_PIDFD_OPEN.sub("", code)):
+        found.append(
+            "SYS_pidfd_open is missing on Linux 4.18 headers (6a7530ce). "
+            "Use kSysPidfdOpen from sampler/exit_status.hpp, and keep its "
+            "#else fallback of 434."
+        )
+    return found
+
 
 class AlmaLinux8BaselineTests(unittest.TestCase):
+    def test_bare_pidfd_open_number_is_rejected_beside_the_fallback(self):
+        text = (ROOT / "sampler" / "exit_status.hpp").read_text()
+        self.assertEqual(violations(text), [])
+        old_call = text.replace("::syscall(kSysPidfdOpen,", "::syscall(SYS_pidfd_open,")
+        self.assertNotEqual(old_call, text)
+        self.assertEqual(len(violations(old_call)), 1)
+        no_fallback = text.replace(
+            "#else\ninline constexpr long kSysPidfdOpen = 434;\n", ""
+        )
+        self.assertNotEqual(no_fallback, text)
+        self.assertEqual(len(violations(no_fallback)), 1)
+
     def test_no_wrapper_newer_than_the_almalinux_8_toolchain(self):
         failures = []
         for root_name in ROOTS:
@@ -49,14 +84,7 @@ class AlmaLinux8BaselineTests(unittest.TestCase):
                     continue
                 text = path.read_text(errors="replace")
                 relative = path.relative_to(ROOT)
-                for pattern, message in CALLS:
-                    if pattern.search(text):
-                        failures.append(f"{relative}: {message}")
-                if "SYS_pidfd_open" in text and "#else" not in text:
-                    failures.append(
-                        f"{relative}: SYS_pidfd_open is missing on Linux 4.18 "
-                        "headers (6a7530ce). Keep the #else fallback of 434."
-                    )
+                failures.extend(f"{relative}: {found}" for found in violations(text))
         self.assertEqual(failures, [], "\n".join(failures))
 
 
