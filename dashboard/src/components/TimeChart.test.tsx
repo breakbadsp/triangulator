@@ -1,3 +1,4 @@
+import { GRAPH_THRESHOLDS } from "../lib/graphAnalysis";
 import { HELP_DELAY } from "../help/createHelpTimer";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -297,4 +298,27 @@ test("per-series thresholds evaluate each series independently in hover readouts
   // 15% CPU is healthy (< 20%), while 60% I/O is Critical (>= 50%).
   expect(rows[0]).toBe("15.0CPU some");
   expect(rows[1]).toBe("60.0 (Critical)I/O some");
+});
+
+test("a busy thread displays utilization without diagnosing a critical failure", () => {
+  const { container } = render(
+    <TimeChart
+      topic="cpu"
+      points={[
+        { t: 0, v: 98 },
+        { t: 1, v: 99 },
+      ]}
+      series={[{ label: "CPU", color: "blue", get: (p) => p.v }]}
+      thresholds={GRAPH_THRESHOLDS.threadCpu}
+      severityStroke
+    />,
+  );
+  const hit = container.querySelector("rect.chart-hit");
+  if (!hit) throw new Error("No pointer target");
+  fireEvent.pointerMove(hit, { clientX: 54, clientY: 35 });
+  wait();
+  expect(readings()).toEqual(["98.0 (High utilization)CPU"]);
+  expect(container.querySelector(".threshold-label")?.textContent).toContain(
+    "high 90",
+  );
 });

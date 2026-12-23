@@ -75,7 +75,7 @@
 .inspector-stat {
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 9px 12px;
 }
 .inspector-stat .k {
@@ -125,7 +125,7 @@
   justify-content: space-between;
   gap: 10px;
   padding: 10px 14px;
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--accent-wash);
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
   font-size: 13px;

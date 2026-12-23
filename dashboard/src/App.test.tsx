@@ -1128,3 +1128,53 @@ test("clicking a widget tile opens the historical GraphInspector and can jump to
     );
   });
 });
+
+test("linked zoom leaves current health live, preserves independent pins and rejoins", async () => {
+  history.replaceState(null, "", "/?target=host%2Fworker");
+  const now = Math.floor(Date.now() / 1000);
+  const sample = resourceLive({
+    threads: [{ tid: 42, name: "worker", last_sample: now, cpu_pct: 10 }],
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>().mockImplementation((input) => {
+      const url = typeof input === "string" ? input : "";
+      return Promise.resolve(
+        Response.json(
+          url.startsWith("/api/targets")
+            ? targets
+            : url.startsWith("/api/resources")
+              ? { rows: [], bucket_s: 10 }
+              : url.startsWith("/api/replay")
+                ? { first: null, last: null, interval_s: 10 }
+                : sample,
+        ),
+      );
+    }),
+  );
+  render(<App />);
+  await screen.findByText("worker", topBar);
+  const pin = await screen.findByRole("button", { name: "Pin Process load" });
+  fireEvent.click(pin);
+  const load = document.querySelector('[data-graph="chart-load-deep"]');
+  const states = document.querySelector('[data-graph="chart-states-deep"]');
+  const pinned = load?.getAttribute("data-start");
+  expect(pinned).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Earlier for linked graphs" }),
+  );
+  expect(states?.getAttribute("data-start")).not.toEqual(pinned);
+  expect(load?.getAttribute("data-start")).toEqual(pinned);
+  expect(screen.getByText("PID 42 · Live")).toBeDefined();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Earlier for Process load" }),
+  );
+  const shifted = load?.getAttribute("data-start");
+  expect(shifted).not.toEqual(pinned);
+  fireEvent.click(screen.getByRole("button", { name: "Resume live graphs" }));
+  expect(load?.getAttribute("data-start")).toEqual(shifted);
+  fireEvent.click(screen.getByRole("button", { name: "Rejoin Process load" }));
+  expect(load?.getAttribute("data-start")).toEqual(
+    states?.getAttribute("data-start"),
+  );
+});

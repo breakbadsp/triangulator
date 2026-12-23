@@ -30,7 +30,8 @@ import { loadFacts, profile, summaryTiles } from "../lib/summary";
 import { viewTargetName } from "../lib/target";
 import { MemoryUse } from "./MemoryUse";
 import type { ResourceRange } from "./Resources";
-import { Sparkline } from "./Sparkline";
+import { SummaryGraphTile } from "./GraphTile";
+import { useProcessGraph } from "../hooks/graphTime";
 import { TimeChart, type ChartSeries } from "./TimeChart";
 import "./summary.css";
 
@@ -133,14 +134,17 @@ export function Summary({
           pressureScope,
         })
     : null;
+  const load = processLoadDescriptor();
+  const graph = useProcessGraph(load.id, load.title, all);
+  const loadPoints = graph.clock ? graph.points : points;
   const bands = LOAD_BANDS.filter(
     (band) =>
       band.label !== "Blocked in kernel (D)" ||
-      points.some((point) => point.s.kernel),
+      loadPoints.some((point) => point.s.kernel),
   );
   const facts = loadFacts(threads, series, mode.kind !== "recorded");
   const loadSev = loadSeverity(points);
-  const tileTimes = points.map((point) => point.t);
+
   return (
     <section id="overview" className="block overview">
       <div className="section-head">
@@ -177,7 +181,12 @@ export function Summary({
               type="button"
               disabled={mode.kind === "recorded"}
               data-window={seconds}
-              aria-pressed={windowSecs === seconds}
+              aria-pressed={
+                !graph.fixed &&
+                (!graph.range ||
+                  graph.range.end - graph.range.start === seconds) &&
+                windowSecs === seconds
+              }
               onClick={() => {
                 onWindow(seconds);
               }}
@@ -199,68 +208,15 @@ export function Summary({
         {view &&
           summaryTiles(threads, points, all).map((tile) => {
             const meta = summaryTileMeta(tile.topic, points);
-            const open = onInspectGraph
-              ? () => {
-                  onInspectGraph(summaryTileDescriptor(tile.topic));
-                }
-              : undefined;
             return (
-              <div
-                key={tile.label}
-                className={`card tile${open ? " clickable-tile" : ""}`}
-                data-severity={meta.severity}
-                {...(open
-                  ? {
-                      role: "button",
-                      tabIndex: 0,
-                      "aria-label": `${tile.label}: ${tile.value}. Open historical graph analyzer.`,
-                      onClick: open,
-                      onKeyDown: (event: {
-                        key: string;
-                        preventDefault: () => void;
-                      }) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          open();
-                        }
-                      },
-                    }
-                  : {})}
-              >
-                <div className="label">{tile.label}</div>
-                <div className="value">{tile.value}</div>
-                <div className="sub">{tile.sub}</div>
-                <Sparkline
-                  values={tile.values}
-                  times={tileTimes}
-                  from={from}
-                  to={last?.t}
-                  yFormat={meta.format}
-                  nice={meta.nice}
-                  min={meta.minMax}
-                  unit={meta.unit}
-                  thresholds={meta.thresholds}
-                  severity={meta.severity}
-                  color="var(--series-1)"
-                />
-                {(open ||
-                  (meta.severity !== "neutral" &&
-                    meta.severity !== "good")) && (
-                  <div className="tile-foot">
-                    {meta.severity !== "neutral" && (
-                      <span
-                        className="tile-sev-dot"
-                        data-severity={meta.severity}
-                      >
-                        {SEVERITY_LABELS[meta.severity]}
-                      </span>
-                    )}
-                    {open && (
-                      <span className="tile-foot-action">Analyze ↗</span>
-                    )}
-                  </div>
-                )}
-              </div>
+              <SummaryGraphTile
+                key={tile.topic}
+                tile={tile}
+                meta={meta}
+                descriptor={summaryTileDescriptor(tile.topic)}
+                onInspect={onInspectGraph}
+                points={all}
+              />
             );
           })}
       </div>
@@ -328,11 +284,12 @@ export function Summary({
               </Fact>
             </div>
           </div>
-          <div hidden={mode.kind === "recorded"}>
+          <div hidden={mode.kind === "recorded" && !graph.fixed}>
             <TimeChart
               id="chart-load"
               topic="load"
-              points={points}
+              graph={graph}
+              points={loadPoints}
               stacked
               series={bands}
               overlay={{
@@ -344,16 +301,17 @@ export function Summary({
               yUnit="cores"
               height={210}
               minMax={0.05}
-              from={from}
+              from={graph.clock ? undefined : from}
             />
           </div>
           <div
             id="load-legend"
-            hidden={mode.kind === "recorded"}
+            hidden={mode.kind === "recorded" && !graph.fixed}
             className="legend"
           >
             {bands.map((band) => {
-              const value = last ? band.get(last) : null;
+              const end = loadPoints.at(-1);
+              const value = end ? band.get(end) : null;
               return (
                 <span key={band.label}>
                   <i className="sw" style={{ background: band.color }} />

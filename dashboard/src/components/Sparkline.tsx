@@ -1,5 +1,5 @@
 import { memo, useId, useMemo, type ReactNode } from "react";
-import { niceMax } from "../lib/chart";
+import { niceMax, segments } from "../lib/chart";
 import { isNum } from "../lib/format";
 import {
   GRAPH_THRESHOLDS,
@@ -110,6 +110,9 @@ export interface SparklineProps {
   thresholds?: SeverityThresholds;
   /** Optional severity override when derived externally (e.g. RSS growth). */
   severity?: GraphSeverity;
+  cursor?: number | null;
+  brush?: { start: number; end: number } | null;
+  fixed?: boolean;
 }
 
 /**
@@ -133,6 +136,9 @@ export const Sparkline = memo(function Sparkline({
   unit,
   thresholds,
   severity,
+  cursor,
+  brush,
+  fixed,
 }: SparklineProps) {
   const gradientId = useId();
   const numbers = values.filter(isNum);
@@ -178,34 +184,59 @@ export const Sparkline = memo(function Sparkline({
       }
       return index * step;
     };
-    const plotted: { x: number; y: number }[] = [];
-    values.forEach((value, index) => {
-      if (isNum(value)) plotted.push({ x: xAt(index), y: yAt(value) });
+    const samples = values.map((v, i) => ({
+      t: useTimeX ? (times[i] ?? i) : i,
+      v,
+      i,
+    }));
+    marks = segments(samples, (p) => !isNum(p.v)).map((run) => {
+      const first = run[0],
+        last = run.at(-1);
+      if (!first || !last) return null;
+      if (first === last)
+        return (
+          <circle
+            key={first.i}
+            cx={xAt(first.i)}
+            cy={yAt(first.v ?? 0)}
+            r={2}
+            fill={strokeRef}
+          />
+        );
+      const points = run
+        .map((p) => xAt(p.i).toFixed(1) + "," + yAt(p.v ?? 0).toFixed(1))
+        .join(" ");
+      return (
+        <g key={first.i}>
+          <polygon
+            points={
+              xAt(first.i).toFixed(1) +
+              "," +
+              String(plotH) +
+              " " +
+              points +
+              " " +
+              xAt(last.i).toFixed(1) +
+              "," +
+              String(plotH)
+            }
+            fill={strokeRef}
+            fillOpacity={0.14}
+          />
+          <polyline
+            points={points}
+            fill="none"
+            stroke={strokeRef}
+            strokeWidth={1.7}
+            vectorEffect="non-scaling-stroke"
+            strokeLinejoin="round"
+          />
+        </g>
+      );
     });
-    const points = plotted
-      .map((pt) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-      .join(" ");
-    const firstX = useTimeX ? (plotted[0]?.x ?? 0) : 0;
-    const lastX = useTimeX ? (plotted.at(-1)?.x ?? width) : width;
-    marks = (
-      <>
-        <polygon
-          points={`${firstX.toFixed(1)},${String(plotH)} ${points} ${lastX.toFixed(1)},${String(plotH)}`}
-          fill={strokeRef}
-          fillOpacity={0.14}
-        />
-        <polyline
-          points={points}
-          fill="none"
-          stroke={strokeRef}
-          strokeWidth={1.7}
-          vectorEffect="non-scaling-stroke"
-          strokeLinejoin="round"
-        />
-      </>
-    );
   }
-
+  const px = (t: number) =>
+    hasTime && t1 > t0 ? (width * (t - t0)) / (t1 - t0) : 0;
   const thresholdLines: ReactNode[] = [];
   if (withAxes && thresholds) {
     const yAt = (value: number) =>
@@ -295,6 +326,26 @@ export const Sparkline = memo(function Sparkline({
       )}
       {thresholdLines}
       {marks}
+      {brush ? (
+        <rect
+          x={px(Math.min(brush.start, brush.end))}
+          width={Math.abs(px(brush.start) - px(brush.end))}
+          height={plotH}
+          fill="var(--accent)"
+          opacity={0.28}
+        />
+      ) : (
+        isNum(cursor) && (
+          <line
+            x1={px(cursor)}
+            x2={px(cursor)}
+            y1={0}
+            y2={plotH}
+            stroke="var(--ink)"
+            vectorEffect="non-scaling-stroke"
+          />
+        )
+      )}
     </svg>
   );
 
@@ -327,7 +378,9 @@ export const Sparkline = memo(function Sparkline({
         <div className="spark-plot">
           {svg}
           {numbers.length < 2 && (
-            <span className="spark-collecting">Collecting…</span>
+            <span className="spark-collecting">
+              {fixed ? "Insufficient samples" : "Collecting…"}
+            </span>
           )}
         </div>
       </div>

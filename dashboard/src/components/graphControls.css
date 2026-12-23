@@ -1,0 +1,226 @@
+.graph-toolbar,
+.graph-actions,
+.graph-nav,
+.graph-caption,
+.graph-caption strong,
+.graph-controls,
+.pin-graph {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.graph-toolbar,
+.graph-controls {
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.graph-toolbar {
+  padding: 10px 14px;
+  max-width: 1416px;
+  margin: 4px auto 8px;
+  width: calc(100% - 48px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background:
+    linear-gradient(105deg, var(--accent-wash), transparent 60%), var(--surface);
+  gap: 10px 18px;
+}
+.graph-caption {
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.graph-caption strong,
+.graph-controls strong {
+  color: var(--accent-ink);
+}
+.graph-caption strong {
+  font-size: 14px;
+}
+.graph-caption span {
+  color: var(--ink);
+}
+.graph-hint {
+  margin-left: auto;
+}
+.graph-nav {
+  gap: 3px;
+}
+.graph-nav button,
+.graph-live {
+  min-width: 30px;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 16px;
+  font-weight: 600;
+}
+.graph-live {
+  font-size: 12px;
+  padding: 0 12px;
+  color: var(--accent-ink);
+}
+.graph-live[aria-pressed="true"] {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+.graph-live[aria-pressed="true"]::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-right: 6px;
+  background: var(--good);
+}
+.graph-controls {
+  justify-content: space-between;
+  margin-top: 6px;
+  gap: 4px 8px;
+  font-size: 11px;
+}
+.graph-controls[data-pinned="true"] {
+  background: var(--accent-wash);
+  border-radius: 10px;
+  padding: 6px 8px;
+}
+.graph-controls strong {
+  font-weight: 600;
+}
+.graph-source {
+  overflow-wrap: anywhere;
+}
+.pin-graph {
+  gap: 4px;
+  font-size: 12px;
+  padding: 4px 7px;
+  color: var(--accent-ink);
+  background: transparent;
+  border: 1px solid var(--line);
+  font-weight: 600;
+}
+.graph-controls .graph-nav button {
+  min-width: 26px;
+  height: 26px;
+}
+.chart-hit,
+.spark-plot svg {
+  touch-action: pan-y;
+  user-select: none;
+}
+.graph-readout {
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.tile .graph-readout {
+  min-height: 16px;
+}
+@media (max-width: 720px) {
+  .graph-hint {
+    margin-left: 0;
+  }
+  .graph-toolbar {
+    justify-content: space-between;
+  }
+  .graph-nav button,
+  .pin-graph {
+    min-height: 32px;
+  }
+}
+.tile-action {
+  cursor: pointer;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.tile-action .spark-widget {
+  margin-top: auto;
+  padding-top: 6px;
+}
+.tile-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+.graph-readout {
+  min-height: 17px;
+}
+.mem-chart .chart svg {
+  height: auto;
+}
+.mem-chart .pin-graph svg {
+  width: 13px;
+  height: 13px;
+}
+.mem-chart,
+.card,
+.mini-tiles > div,
+.inspector-drawer,
+.drawer,
+.inspector-stat,
+.table-wrap,
+.chart,
+.mem-panel {
+  border-radius: 12px;
+}
+.drawer,
+.inspector-drawer {
+  overflow: hidden;
+}
+.graph-moment {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--accent-ink);
+  font-variant-numeric: tabular-nums;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: var(--accent-wash);
+}
+.graph-moment button {
+  font-size: 12px;
+  padding: 4px 8px;
+}
+@media (max-width: 760px) {
+  .graph-toolbar {
+    width: calc(100% - 24px);
+    gap: 6px;
+    padding: 7px 10px;
+  }
+  .graph-hint {
+    display: none;
+  }
+  .graph-caption {
+    gap: 2px 8px;
+  }
+  .graph-caption strong {
+    font-size: 12px;
+  }
+}
+.graph-toolbar .graph-actions {
+  flex-wrap: wrap;
+}
+.graph-controls .graph-nav {
+  flex-wrap: wrap;
+}
+.graph-controls[data-pinned="true"] strong {
+  overflow-wrap: anywhere;
+}
+.card:is(.tile, .graph-tile):has([data-pinned="true"]) {
+  border-color: var(--accent);
+}
+
+.graph-tile {
+  display: flex;
+  flex-direction: column;
+}
+.graph-tile .tile-action {
+  border-radius: 12px;
+}

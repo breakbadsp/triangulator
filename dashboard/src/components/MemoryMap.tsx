@@ -1,3 +1,6 @@
+import { useGraph, useLocalPoints } from "../hooks/graphTime";
+import { TimeChart } from "./TimeChart";
+
 import { useContext } from "react";
 import { ViewIdentityContext } from "../hooks/viewIdentityContext";
 import type { ViewMode } from "../lib/assess";
@@ -23,6 +26,7 @@ import { isNum, memoryBytes, signed } from "../lib/format";
 import {
   formatCompactTime,
   memoryZoomDescriptor,
+  memoryZoomTrend,
   type GraphDescriptor,
 } from "../lib/graphAnalysis";
 import {
@@ -842,6 +846,8 @@ function ZoomChart({
   offset: boolean;
   onInspect?: () => void;
 }) {
+  const graph = useGraph("mem-zoom-" + chart.title, chart.title);
+  const visible = useLocalPoints(graph, points);
   const valid = points.filter((point): point is { t: number; value: number } =>
     isNum(point.value),
   );
@@ -867,9 +873,25 @@ function ZoomChart({
             </button>
           )}
         </div>
-        <span>{chart.trend}</span>
+        <span>{graph.fixed ? "" : chart.trend}</span>
       </div>
-      {"empty" in chart ? (
+      {graph.clock ? (
+        <TimeChart
+          topic="memzoom"
+          graph={{ ...graph, note: "Tab only · 15 min" }}
+          points={"empty" in chart ? [] : visible}
+          height={128}
+          series={[
+            { label: chart.title, color: chart.color, get: (p) => p.value },
+          ]}
+          format={(v) => (isNum(v) ? fmt(v) : "—")}
+          trend={memoryZoomTrend(
+            visible.map((p) => ({ v: p.value })),
+            offset,
+          )}
+          empty={"empty" in chart ? chart.empty : "Collecting…"}
+        />
+      ) : "empty" in chart ? (
         <div className="chart-empty" style={{ height: CHART_HEIGHT }}>
           {chart.empty}
         </div>

@@ -1,6 +1,8 @@
+import { useGraph } from "../hooks/graphTime";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, getJson } from "../api/client";
-import { parseReplay, type ReplayBounds } from "../api/replay";
+import { fetchReplaySeries } from "../api/graphHistory";
+import type { ReplayBounds } from "../api/replay";
 import type { ResourceHistory } from "../api/types";
 import { asResourcePoints, type ResourcePoint } from "../lib/assess/memory";
 import { niceBytes } from "../lib/chart";
@@ -11,8 +13,6 @@ import {
   computeStats,
   evaluateSeverity,
   memoryZoomTrend,
-  replaySnapshotToPoint,
-  sampleReplayTimes,
   worstSeverity,
   type GraphDescriptor,
   type GraphSeverity,
@@ -71,38 +71,6 @@ type ProcessFetchState =
     }
   | { readonly seq: number; readonly error: string };
 
-async function fetchReplaySeries(
-  start: number,
-  end: number,
-  signal: AbortSignal,
-): Promise<Point[]> {
-  const times = sampleReplayTimes(start, end, 32);
-  if (!times.length) return [];
-  const raw: (Point | null)[] = new Array<Point | null>(times.length).fill(
-    null,
-  );
-  let cursor = 0;
-  const worker = async () => {
-    while (!signal.aborted && cursor < times.length) {
-      const index = cursor++;
-      const at = times[index];
-      if (at === undefined) continue;
-      const reply = parseReplay(
-        await getJson<unknown>(
-          `/api/replay?${new URLSearchParams({ at: String(at), direction: "at" })}`,
-          signal,
-        ),
-      );
-      if (reply.snapshot && reply.snapshot.recorded_at >= start - 60)
-        raw[index] = replaySnapshotToPoint(reply.snapshot);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(4, times.length) }, worker));
-  const byTime = new Map<number, Point>();
-  for (const item of raw) if (item) byTime.set(item.t, item);
-  return [...byTime.values()].sort((a, b) => a.t - b.t);
-}
-
 export interface GraphInspectorProps {
   descriptor: GraphDescriptor | null;
   now: number;
@@ -133,6 +101,7 @@ function GraphInspectorInner({
   onInspectTimeline,
   onClose,
 }: Omit<GraphInspectorProps, "descriptor"> & { descriptor: GraphDescriptor }) {
+  const graph = useGraph(descriptor.id, descriptor.title);
   const closeRef = useRef<HTMLButtonElement>(null);
   const hasRecordings = bounds?.first != null && bounds.last != null;
   const replayable =
@@ -146,8 +115,12 @@ function GraphInspectorInner({
           : 900
         : 900;
 
-  const [preset, setPreset] = useState<number>(defaultRange);
   const [initialWindow] = useState<{ start: number; end: number }>(() => {
+    if (
+      graph.range &&
+      (graph.fixed || graph.range.end - graph.range.start > defaultRange)
+    )
+      return { start: graph.range.start, end: graph.range.end };
     const end =
       now > 0
         ? now
@@ -156,6 +129,9 @@ function GraphInspectorInner({
           : Date.now() / 1000;
     return { start: Math.max(0, end - defaultRange), end };
   });
+  const [preset, setPreset] = useState<number>(
+    graph.fixed ? 0 : Math.round(initialWindow.end - initialWindow.start),
+  );
   const [windowStart, setWindowStart] = useState<number>(initialWindow.start);
   const [windowEnd, setWindowEnd] = useState<number>(initialWindow.end);
   const [fromInput, setFromInput] = useState<string>(() =>
@@ -183,6 +159,8 @@ function GraphInspectorInner({
 
   useEffect(() => {
     closeRef.current?.focus();
+  }, []);
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
@@ -207,7 +185,9 @@ function GraphInspectorInner({
       .then((data) => {
         if (controller.signal.aborted) return;
         const rows = asResourcePoints(
-          data.rows.filter((row) => row.ts <= request.end),
+          data.rows.filter(
+            (row) => row.ts >= request.start && row.ts <= request.end,
+          ),
         );
         setResourceResult({
           seq: request.seq,
@@ -232,7 +212,8 @@ function GraphInspectorInner({
   }, [descriptor.kind, request]);
 
   // Fetch sampled /api/replay history when inspecting a replayable process descriptor beyond live buffer.
-  const bufferStart = series.points[0]?.t ?? Infinity;
+  const bufferStart =
+    graph.fixed?.recent[0]?.t ?? series.points[0]?.t ?? Infinity;
   const needsReplay =
     descriptor.kind === "process" &&
     replayable &&
@@ -275,7 +256,7 @@ function GraphInspectorInner({
     nextPreset: number,
     pushZoom = false,
   ) {
-    const cappedEnd = recorded && now > 0 ? Math.min(end, now) : end;
+    const cappedEnd = now > 0 ? Math.min(end, now) : end;
     const safeStart = Math.max(0, Math.min(start, cappedEnd - 1));
     if (pushZoom)
       setZoomStack((prev) => [...prev, { start: windowStart, end: windowEnd }]);
@@ -354,9 +335,12 @@ function GraphInspectorInner({
     if (descriptor.kind !== "process") return [];
     const liveInWindow = recorded
       ? []
-      : series.points.filter(
-          (point) => point.t >= windowStart && point.t <= windowEnd,
-        );
+      : (graph.fixed &&
+        windowStart >= graph.fixed.start &&
+        windowEnd <= graph.fixed.end
+          ? graph.fixed.recent
+          : series.points
+        ).filter((point) => point.t >= windowStart && point.t <= windowEnd);
     if (!needsReplay) return liveInWindow;
     if (!processState || "error" in processState) return liveInWindow;
     const merged = new Map<number, Point>();
@@ -367,6 +351,7 @@ function GraphInspectorInner({
     descriptor.kind,
     recorded,
     series.points,
+    graph.fixed,
     windowStart,
     windowEnd,
     needsReplay,
@@ -375,11 +360,11 @@ function GraphInspectorInner({
 
   const memoryZoomPoints = useMemo(() => {
     if (descriptor.kind !== "memory-zoom") return [];
-    if (!zoomStack.length) return descriptor.points;
+    if (!zoomStack.length && !graph.range) return descriptor.points;
     return descriptor.points.filter(
       (point) => point.t >= windowStart && point.t <= windowEnd,
     );
-  }, [descriptor, zoomStack.length, windowStart, windowEnd]);
+  }, [descriptor, zoomStack.length, windowStart, windowEnd, graph.range]);
 
   if (descriptor.kind === "resource") {
     if (!resourceState) {
@@ -577,7 +562,14 @@ function GraphInspectorInner({
             <div className="inspector-title-row">
               <h2>{descriptor.title}</h2>
               <span className="sev-badge" data-severity={badgeSeverity}>
-                {SEVERITY_LABELS[badgeSeverity]}
+                {descriptor.thresholds?.signal &&
+                badgeSeverity !== "neutral" &&
+                badgeSeverity !== "good"
+                  ? descriptor.thresholds.signal +
+                    " · " +
+                    SEVERITY_LABELS[badgeSeverity] +
+                    " threshold"
+                  : SEVERITY_LABELS[badgeSeverity]}
               </span>
               {descriptor.yUnit && (
                 <span className="target-badge">Unit: {descriptor.yUnit}</span>
@@ -598,6 +590,32 @@ function GraphInspectorInner({
         </div>
 
         <div className="inspector-body">
+          {graph.clock && (
+            <div className="inspector-controls">
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  graph.clock?.zoom(descriptor.id, windowStart, windowEnd);
+                  onClose();
+                }}
+              >
+                Pin this interval
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  graph.clock?.zoom(null, windowStart, windowEnd);
+                  onClose();
+                }}
+              >
+                Zoom linked graphs
+              </button>
+              <span className="muted">
+                Other pinned graphs keep their ranges.
+              </span>
+            </div>
+          )}
           {descriptor.kind !== "memory-zoom" && (
             <div className="inspector-controls">
               <div className="seg" role="group" aria-label="Historical range">
@@ -726,7 +744,9 @@ function GraphInspectorInner({
               <div className="s">95th percentile</div>
             </div>
             <div className="inspector-stat">
-              <div className="k">Peak</div>
+              <div className="k">
+                {needsReplay ? "Highest observed" : "Peak"}
+              </div>
               <div className="v">{descriptor.format(stats.max)}</div>
               <div className="s">
                 {stats.peakAt !== null ? date(stats.peakAt) : "—"}
@@ -838,6 +858,8 @@ function GraphInspectorInner({
                 id="inspector-chart"
                 topic="memzoom"
                 points={memoryZoomPoints}
+                from={windowStart}
+                to={windowEnd}
                 series={[
                   {
                     label: descriptor.title,

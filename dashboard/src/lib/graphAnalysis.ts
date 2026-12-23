@@ -27,6 +27,7 @@ export interface SeverityThresholds {
   readonly critical?: number;
   /** Short description shown in the deep-dive legend, e.g. "PSI some stall". */
   readonly basis?: string;
+  readonly signal?: string;
 }
 
 const SEVERITY_RANK: Readonly<Record<GraphSeverity, number>> = {
@@ -39,7 +40,7 @@ const SEVERITY_RANK: Readonly<Record<GraphSeverity, number>> = {
 
 export const SEVERITY_LABELS: Readonly<Record<GraphSeverity, string>> = {
   neutral: "Observed",
-  good: "Healthy",
+  good: "Below threshold",
   warning: "Warning",
   serious: "Serious",
   critical: "Critical",
@@ -171,8 +172,7 @@ export const GRAPH_THRESHOLDS = {
     warning: 0.01,
     serious: 5,
     critical: 50,
-    basis:
-      "Any dropped packet or connection (> 0/s) indicates full queues or backlogs",
+    basis: "Drops from 0.01/s warrant checking queues and backlogs",
   },
   tcpRetransmits: {
     direction: "above",
@@ -183,14 +183,16 @@ export const GRAPH_THRESHOLDS = {
   },
   closeWait: {
     direction: "above",
+    signal: "Many CLOSE-WAIT sockets",
     warning: 10,
     serious: 50,
     critical: 200,
     basis:
-      "≥ 10 sockets in CLOSE-WAIT indicates leaked peer-closed connections",
+      "At least 10 sockets await local close after the peer closed. Check whether the count keeps growing.",
   },
   socketQueueBytes: {
     direction: "above",
+    signal: "Large queue",
     warning: 256 * 1024,
     serious: 2 * 1024 * 1024,
     critical: 16 * 1024 * 1024,
@@ -199,6 +201,7 @@ export const GRAPH_THRESHOLDS = {
   },
   contextSwitches: {
     direction: "above",
+    signal: "High switch rate",
     warning: 50000,
     serious: 200000,
     basis:
@@ -210,14 +213,14 @@ export const GRAPH_THRESHOLDS = {
     serious: 10,
     critical: 30,
     basis:
-      "Frequent thread creation/exit adds kernel overhead; prefer a thread pool",
+      "Counts are a lower bound on thread creation and exit between live samples",
   },
   threadCpu: {
     direction: "above",
-    warning: 75,
-    serious: 90,
-    critical: 98,
-    basis: "≥ 90% CPU means a thread is saturating a core",
+    warning: 90,
+    signal: "High utilization",
+    basis:
+      "At least 90% of one core in use. Check run delay and pressure for contention.",
   },
   threadRunDelay: {
     direction: "above",
@@ -600,7 +603,7 @@ export function replaySnapshotToPoint(
   const result = ingest(emptySeries, snapshot);
   const point = result.points.at(-1);
   if (!point) return null;
-  return { ...point, t: snapshot.recorded_at };
+  return { ...point, t: snapshot.recorded_at, l1: null };
 }
 
 /**
@@ -1264,11 +1267,14 @@ export function pressureChartDescriptor(
 }
 
 export function queuesChartDescriptor(r: Resources): GraphDescriptor {
-  return resourceTileDescriptor(
-    "Queued in sockets",
-    r,
-    hasCgroup(r) ? "cgroup" : "host",
-  );
+  return {
+    ...resourceTileDescriptor(
+      "Queued in sockets",
+      r,
+      hasCgroup(r) ? "cgroup" : "host",
+    ),
+    id: "chart-queues-deep",
+  };
 }
 
 export function memoryZoomDescriptor(

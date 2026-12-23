@@ -652,22 +652,21 @@ section.block {
   background: var(--raised);
   border-color: var(--axis);
 }
-.card.tile[data-severity="warning"] {
+.card:is(.tile, .graph-tile)[data-severity="warning"] {
   border-top: 3px solid var(--warning);
 }
-.card.tile[data-severity="serious"] {
+.card:is(.tile, .graph-tile)[data-severity="serious"] {
   border-top: 3px solid var(--serious);
 }
-.card.tile[data-severity="critical"] {
+.card:is(.tile, .graph-tile)[data-severity="critical"] {
   border-top: 3px solid var(--critical);
 }
-.card.tile.clickable-tile {
-  cursor: pointer;
+.card:is(.tile, .graph-tile) {
   transition:
     border-color 0.14s ease,
     box-shadow 0.14s ease;
 }
-.card.tile.clickable-tile:hover {
+.card:is(.tile, .graph-tile):has(.tile-action[role="button"]:hover) {
   border-color: var(--accent);
   box-shadow: 0 4px 12px rgba(20, 37, 63, 0.08);
 }
