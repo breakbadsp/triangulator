@@ -382,3 +382,28 @@ test.each([
     await screen.findByText(/0 summaries/);
   },
 );
+
+test("pinning CPU isolates drawer history, then rejoining restores the shared range", async () => {
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockImplementation(() => Promise.resolve(emptyHistory()));
+  vi.stubGlobal("fetch", fetcher);
+  render(<Drawer thread={selected(one)} />);
+  await screen.findByText(/0 summaries/);
+  fireEvent.click(screen.getByRole("button", { name: "15 min" }));
+  await screen.findByText(/0 summaries/);
+  fireEvent.click(screen.getByRole("button", { name: "Pin CPU" }));
+  fireEvent.click(screen.getByRole("button", { name: "Zoom in for CPU" }));
+  const start = (id: string) =>
+    document
+      .querySelector('[data-graph^="history-' + id + '-"]')
+      ?.getAttribute("data-start");
+  expect(start("cpu")).toBe("550");
+  expect(start("delay")).toBe("100");
+  expect(fetcher.mock.calls.at(-1)?.[0]).toContain("start=550");
+  fireEvent.click(screen.getByRole("button", { name: "Rejoin CPU" }));
+  expect(start("cpu")).toBe("100");
+  await act(async () => {
+    await Promise.resolve();
+  });
+});

@@ -1,8 +1,14 @@
+import { useResourceGraph } from "../hooks/graphTime";
 import { useMemo, type ReactNode } from "react";
 import type { Resources } from "../api/types";
 import type { ResourcePoint } from "../lib/assess/memory";
 import { axisBytes } from "../lib/chart";
 import { duration, isNum, memoryBytes, pct, signed } from "../lib/format";
+import {
+  memoryLimitThresholds,
+  memoryUseDescriptor,
+  type GraphDescriptor,
+} from "../lib/graphAnalysis";
 import {
   ARROWS,
   CHANGE_WINDOWS,
@@ -41,6 +47,8 @@ export function MemoryUse({
   range,
   onRange,
   recorded,
+  addressSpaceLimit,
+  onInspectGraph,
 }: {
   resources: Resources | undefined;
   /** Stored samples of the selected range: the charts and the verdict. */
@@ -53,9 +61,20 @@ export function MemoryUse({
   range: ResourceRange;
   onRange: (seconds: ResourceRange) => void;
   recorded: boolean;
+  addressSpaceLimit?: number | null | undefined;
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
 }) {
   const trend = useMemo(() => classifyMemory(rangePoints), [rangePoints]);
-  const restarts = useMemo(() => restartTimes(rangePoints), [rangePoints]);
+  const rssGraph = useResourceGraph(
+    "mem-rss-deep",
+    "Resident memory",
+    rangePoints,
+  );
+  const vmGraph = useResourceGraph(
+    "mem-vm-deep",
+    "Virtual memory",
+    rangePoints,
+  );
   const changes = useMemo(
     () => ({
       rss: windowChanges(dayPoints, rss),
@@ -67,8 +86,16 @@ export function MemoryUse({
   const selected = CHANGE_WINDOWS.indexOf(range);
   // Time labels go below VmSize, or below RSS when VmSize has no history.
   const hasVm = rangePoints.some((point) => isNum(vm(point)));
-  const rssTrend = useTrend(rangePoints, rss, changes.rss[selected] ?? null),
-    vmTrend = useTrend(rangePoints, vm, changes.vm[selected] ?? null);
+  const rssTrend = useTrend(
+      rssGraph.points,
+      rss,
+      rssGraph.clock ? null : (changes.rss[selected] ?? null),
+    ),
+    vmTrend = useTrend(
+      vmGraph.points,
+      vm,
+      vmGraph.clock ? null : (changes.vm[selected] ?? null),
+    );
   const to = rangePoints.at(-1)?.t,
     from = to === undefined ? undefined : to - range;
   const current = resources?.available && !resources.stale ? resources : null;
@@ -100,6 +127,11 @@ export function MemoryUse({
     hostFree !== null && hostTotal !== null
       ? `${memoryBytes(hostFree)} of ${memoryBytes(hostTotal)}`
       : null;
+  const rssThresholds = memoryLimitThresholds(
+    resources?.cgroup_limits?.memory?.max,
+    "Cgroup memory.max",
+  );
+  const vmThresholds = memoryLimitThresholds(addressSpaceLimit, "RLIMIT_AS");
 
   return (
     <div id="overview-memory" className="card overview-memory">
@@ -121,7 +153,12 @@ export function MemoryUse({
             <button
               key={seconds}
               type="button"
-              aria-pressed={range === seconds}
+              aria-pressed={
+                rssGraph.clock
+                  ? rssGraph.clock.range.end - rssGraph.clock.range.start ===
+                    seconds
+                  : range === seconds
+              }
               onClick={() => {
                 onRange(seconds);
               }}
@@ -142,21 +179,34 @@ export function MemoryUse({
         format={signed}
         pill={risingInEveryWindow(changes.rss)}
         recorded={recorded}
+        onInspect={
+          onInspectGraph
+            ? () => {
+                onInspectGraph(
+                  memoryUseDescriptor("rss", resources, addressSpaceLimit),
+                );
+              }
+            : undefined
+        }
       >
         <TimeChart
           id="chart-rss"
           topic="rss"
-          points={rangePoints}
+          graph={rssGraph}
+          points={rssGraph.points}
           series={[
             { label: "Resident (RSS)", color: "var(--series-1)", get: rss },
           ]}
-          markers={restarts}
+          markers={restartTimes(rssGraph.points)}
           format={axisBytes}
+          yUnit="bytes"
+          thresholds={rssThresholds}
+          severityStroke={!!rssThresholds}
           height={120}
-          from={from}
-          to={to}
+          from={rssGraph.clock ? undefined : from}
+          to={rssGraph.clock ? undefined : to}
           trend={rssTrend}
-          timeLabels={!hasVm}
+          timeLabels={!!rssGraph.clock || !hasVm}
           empty={empty}
         />
       </Panel>
@@ -171,19 +221,36 @@ export function MemoryUse({
         format={signed}
         pill={false}
         recorded={recorded}
+        onInspect={
+          onInspectGraph
+            ? () => {
+                onInspectGraph(
+                  memoryUseDescriptor("vm", resources, addressSpaceLimit),
+                );
+              }
+            : undefined
+        }
       >
         <TimeChart
           id="chart-vm"
           topic="vmsize"
-          points={hasVm ? rangePoints : []}
+          graph={vmGraph}
+          points={
+            vmGraph.points.some((point) => isNum(vm(point)))
+              ? vmGraph.points
+              : []
+          }
           series={[
             { label: "Virtual (VmSize)", color: "var(--series-2)", get: vm },
           ]}
-          markers={restarts}
+          markers={restartTimes(vmGraph.points)}
           format={axisBytes}
+          yUnit="bytes"
+          thresholds={vmThresholds}
+          severityStroke={!!vmThresholds}
           height={86}
-          from={from}
-          to={to}
+          from={vmGraph.clock ? undefined : from}
+          to={vmGraph.clock ? undefined : to}
           trend={vmTrend}
           empty={rangePoints.length ? "No stored VmSize history yet." : empty}
         />
@@ -266,6 +333,7 @@ function Panel({
   format,
   pill,
   recorded,
+  onInspect,
   children,
 }: {
   id: string;
@@ -278,6 +346,7 @@ function Panel({
   format: (delta: number) => string;
   pill: boolean;
   recorded: boolean;
+  onInspect?: () => void;
   children?: ReactNode;
 }) {
   return (
@@ -296,6 +365,17 @@ function Panel({
         {!recorded && pill && (
           <span className="mem-pill">Rising in every window</span>
         )}
+        {onInspect && (
+          <button
+            type="button"
+            className="graph-inspect-btn"
+            style={{ marginLeft: "auto" }}
+            aria-label={`Analyze ${name} history`}
+            onClick={onInspect}
+          >
+            Analyze ↗
+          </button>
+        )}
       </div>
       <ul className="mem-chips" id={`${id}-changes`} hidden={recorded}>
         {changes.map((change, index) => (
@@ -311,7 +391,7 @@ function Panel({
           </li>
         ))}
       </ul>
-      {children && <div hidden={recorded}>{children}</div>}
+      {children && <div hidden={recorded && !onInspect}>{children}</div>}
     </div>
   );
 }

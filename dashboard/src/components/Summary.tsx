@@ -17,12 +17,21 @@ import {
   VERDICTS,
   type Finding,
 } from "../lib/findings";
+import {
+  SEVERITY_LABELS,
+  loadSeverity,
+  processLoadDescriptor,
+  summaryTileDescriptor,
+  summaryTileMeta,
+  type GraphDescriptor,
+} from "../lib/graphAnalysis";
 import { windowPoints, type Point, type Series } from "../lib/series";
 import { loadFacts, profile, summaryTiles } from "../lib/summary";
 import { viewTargetName } from "../lib/target";
 import { MemoryUse } from "./MemoryUse";
 import type { ResourceRange } from "./Resources";
-import { Sparkline } from "./Sparkline";
+import { SummaryGraphTile } from "./GraphTile";
+import { useProcessGraph } from "../hooks/graphTime";
 import { TimeChart, type ChartSeries } from "./TimeChart";
 import "./summary.css";
 
@@ -75,6 +84,7 @@ export function Summary({
   memoryLayout = null,
   memoryHistory = [],
   watchRules = null,
+  onInspectGraph,
   children,
 }: {
   view: LiveResponse | undefined;
@@ -98,6 +108,8 @@ export function Summary({
   onWindow: (seconds: ChartWindow) => void;
   /** A finding row opens its thread or filters the thread table. */
   onFindingAction?: (action: NonNullable<Finding["action"]>) => void;
+  /** Opens a graph in the deep-dive historical analyzer. */
+  onInspectGraph?: (descriptor: GraphDescriptor) => void;
   children?: ReactNode;
 }) {
   const threads = view?.threads ?? [];
@@ -122,12 +134,17 @@ export function Summary({
           pressureScope,
         })
     : null;
+  const load = processLoadDescriptor();
+  const graph = useProcessGraph(load.id, load.title, all);
+  const loadPoints = graph.clock ? graph.points : points;
   const bands = LOAD_BANDS.filter(
     (band) =>
       band.label !== "Blocked in kernel (D)" ||
-      points.some((point) => point.s.kernel),
+      loadPoints.some((point) => point.s.kernel),
   );
   const facts = loadFacts(threads, series, mode.kind !== "recorded");
+  const loadSev = loadSeverity(points);
+
   return (
     <section id="overview" className="block overview">
       <div className="section-head">
@@ -164,7 +181,12 @@ export function Summary({
               type="button"
               disabled={mode.kind === "recorded"}
               data-window={seconds}
-              aria-pressed={windowSecs === seconds}
+              aria-pressed={
+                !graph.fixed &&
+                (!graph.range ||
+                  graph.range.end - graph.range.start === seconds) &&
+                windowSecs === seconds
+              }
               onClick={() => {
                 onWindow(seconds);
               }}
@@ -184,14 +206,19 @@ export function Summary({
 
       <div id="tiles" className="tiles">
         {view &&
-          summaryTiles(threads, points, all).map((tile) => (
-            <div key={tile.label} className="card tile">
-              <div className="label">{tile.label}</div>
-              <div className="value">{tile.value}</div>
-              <div className="sub">{tile.sub}</div>
-              <Sparkline values={tile.values} color="var(--series-1)" />
-            </div>
-          ))}
+          summaryTiles(threads, points, all).map((tile) => {
+            const meta = summaryTileMeta(tile.topic, points);
+            return (
+              <SummaryGraphTile
+                key={tile.topic}
+                tile={tile}
+                meta={meta}
+                descriptor={summaryTileDescriptor(tile.topic)}
+                onInspect={onInspectGraph}
+                points={all}
+              />
+            );
+          })}
       </div>
 
       {/* Load and memory use share the selected time window. */}
@@ -205,6 +232,25 @@ export function Summary({
                 Running, waiting for CPU, or blocked in kernel. 1.00 is one core
                 of demand.
               </p>
+            </div>
+            <div className="card-head-actions">
+              {loadSev !== "neutral" && (
+                <span className="sev-badge" data-severity={loadSev}>
+                  {SEVERITY_LABELS[loadSev]}
+                </span>
+              )}
+              {onInspectGraph && (
+                <button
+                  type="button"
+                  className="graph-inspect-btn"
+                  aria-label="Analyze Process load history"
+                  onClick={() => {
+                    onInspectGraph(processLoadDescriptor());
+                  }}
+                >
+                  Analyze history ↗
+                </button>
+              )}
             </div>
           </div>
           <div className="hero-row">
@@ -238,11 +284,12 @@ export function Summary({
               </Fact>
             </div>
           </div>
-          <div hidden={mode.kind === "recorded"}>
+          <div hidden={mode.kind === "recorded" && !graph.fixed}>
             <TimeChart
               id="chart-load"
               topic="load"
-              points={points}
+              graph={graph}
+              points={loadPoints}
               stacked
               series={bands}
               overlay={{
@@ -251,18 +298,20 @@ export function Summary({
                 get: (point) => point.l1,
               }}
               format={loadFormat}
+              yUnit="cores"
               height={210}
               minMax={0.05}
-              from={from}
+              from={graph.clock ? undefined : from}
             />
           </div>
           <div
             id="load-legend"
-            hidden={mode.kind === "recorded"}
+            hidden={mode.kind === "recorded" && !graph.fixed}
             className="legend"
           >
             {bands.map((band) => {
-              const value = last ? band.get(last) : null;
+              const end = loadPoints.at(-1);
+              const value = end ? band.get(end) : null;
               return (
                 <span key={band.label}>
                   <i className="sw" style={{ background: band.color }} />
@@ -294,6 +343,8 @@ export function Summary({
           range={resourceRange}
           onRange={onResourceRange}
           recorded={mode.kind === "recorded"}
+          addressSpaceLimit={view?.memory?.values?.address_space_limit_bytes}
+          onInspectGraph={onInspectGraph}
         />
       </div>
       {children}

@@ -31,12 +31,10 @@ class SetupAITests(unittest.TestCase):
         (self.remote / "scripts").mkdir()
         (self.remote / "install.sh").write_text(
             '#!/bin/bash\nset -eu\n'
+            'mkdir -p "$HOME/.claude/commands" "$HOME/.claude/agents"\n'
+            'touch "$HOME/.claude/commands/kaizenflow.md" "$HOME/.claude/agents/kaizen-reviewer.md"\n'
             'git -C "$HOME/ai" rev-parse HEAD > "$HOME/installed-commit"\n')
-        (self.remote / "scripts/check-loomflow.sh").write_text(
-            '#!/bin/bash\nset -eu\n'
-            'test -s "$HOME/installed-commit"\n'
-            'test -f "$1/.claude/commands/loomflow.md"\n'
-            'test -f "$1/docs/loomflow.md"\n')
+        (self.remote / "scripts/kaizen-merge.sh").write_text('#!/bin/bash\n')
         self.commit(self.remote)
 
     def git(self, *arguments, cwd=None):
@@ -62,7 +60,7 @@ class SetupAITests(unittest.TestCase):
             self.assertIn(expected, result.stdout)
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertNotIn("LoomFlow ready", result.stdout)
+            self.assertNotIn("KaizenFlow ready", result.stdout)
         return result
 
     def test_clone_update_and_repeat(self):
@@ -122,6 +120,27 @@ class SetupAITests(unittest.TestCase):
         (self.remote / "install.sh").write_text("exit 1\n")
         self.commit(self.remote)
         self.setup_ai(success=False)
+
+    def test_missing_kaizenflow_install_is_rejected(self):
+        for missing in ("kaizenflow.md", "kaizen-reviewer.md", "kaizen-merge.sh"):
+            with self.subTest(missing=missing):
+                self.setUp()
+                if missing == "kaizen-merge.sh":
+                    (self.remote / "scripts/kaizen-merge.sh").unlink()
+                else:
+                    create_cmd = 'touch "$HOME/.claude/commands/kaizenflow.md"\n'
+                    create_rev = 'touch "$HOME/.claude/agents/kaizen-reviewer.md"\n'
+                    body = (
+                        '#!/bin/bash\nset -eu\n'
+                        'mkdir -p "$HOME/.claude/commands" "$HOME/.claude/agents"\n'
+                        + ("" if missing == "kaizenflow.md" else create_cmd)
+                        + ("" if missing == "kaizen-reviewer.md" else create_rev)
+                        + 'git -C "$HOME/ai" rev-parse HEAD > "$HOME/installed-commit"\n'
+                    )
+                    (self.remote / "install.sh").write_text(body)
+                self.commit(self.remote)
+                result = self.setup_ai(success=False)
+                self.assertIn("KaizenFlow installation check failed", result.stderr)
 
 
 if __name__ == "__main__":

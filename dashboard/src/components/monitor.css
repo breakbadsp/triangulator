@@ -33,7 +33,7 @@
 pre {
   background: var(--surface-2);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 12px;
   overflow: auto;
 }
@@ -81,7 +81,7 @@ pre {
 .watch-warning {
   margin: 0 0 12px;
   padding: 10px 14px;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--warning) 50%, transparent);
   background: color-mix(in srgb, var(--warning) 10%, var(--surface));
 }

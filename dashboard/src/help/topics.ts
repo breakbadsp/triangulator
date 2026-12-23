@@ -45,7 +45,7 @@ const topics = {
     title: "Timeline and recorded views",
     source: "Collector /api/replay snapshots and /api/resources rollups",
     sourceDetail:
-      "recorded_at fixes the display clock. Snapshot rates cover the preceding sampling interval. Resource reads end at that time. Recordings never enter this tab's live trends or storage.",
+      "recorded_at fixes the display clock. Snapshot rates cover the preceding sampling interval. Resource reads end at that time. A graph interval changes only the plots. Inspecting a recording changes the dashboard clock. Recordings never enter this tab's live trends or storage.",
   },
   exited: {
     title: "Final process view",
@@ -163,7 +163,7 @@ const topics = {
     title: "Process overview",
     source: "Thread samples from `/proc/PID/task/TID/`, summed",
     sourceDetail:
-      "The tiles sum the values of the threads: CPU and faults from `stat`, run delay and switches from `schedstat`, read and write bytes from `io`, and states from `stat` and `wchan`.",
+      "The tiles sum the values of the threads: CPU and faults from `stat`, run delay and switches from `schedstat`, read and write bytes from `io`, and states from `stat` and `wchan`. Linked graphs share a time interval. Pinned graphs keep an independent interval. Historical process graphs sample up to 32 recordings per request and include available live points. Thread churn requires consecutive live samples.",
   },
   assessment: {
     title: "Assessment",
