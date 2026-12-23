@@ -313,7 +313,7 @@ td small {
 .mini-tiles > div {
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 8px 10px;
 }
 .mini-tiles .k {

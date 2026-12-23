@@ -183,10 +183,44 @@
   font-size: 12px;
   margin-bottom: 4px;
 }
+.mem-chart .cap-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
 .mem-chart .cap span {
   font-family: ui-monospace, monospace;
   color: var(--ink-2);
   white-space: nowrap;
+}
+.mem-chart-body {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px;
+  align-items: stretch;
+}
+.mem-chart-y {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+  font-size: 10px;
+  line-height: 1.1;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding: 2px 0;
+}
+.mem-chart-x {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
 }
 .mem-chart svg {
   display: block;

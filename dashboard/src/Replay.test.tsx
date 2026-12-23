@@ -793,6 +793,24 @@ test.each([
   },
 );
 
+test("switching to 15 min keeps linked graphs at the selected recording", async () => {
+  first = 100;
+  await open();
+  await previous();
+  fireEvent.click(element('[data-res-range="3600"]'));
+  await flush();
+  expect(byId("chart-load").closest("[hidden]")).toBeNull();
+
+  fireEvent.click(element('[data-res-range="900"]'));
+  await flush();
+  for (const id of ["chart-load", "chart-states"]) {
+    expect(byId(id).closest("[hidden]")).toBeNull();
+    const graph = element(`[data-graph="${id}-deep"]`);
+    expect(graph.getAttribute("data-start")).toBe("100");
+    expect(graph.getAttribute("data-end")).toBe("1000");
+  }
+});
+
 test("a recording at zero keeps the resource range end at zero", async () => {
   first = last = 0;
   snapshot = frame(0, "old");

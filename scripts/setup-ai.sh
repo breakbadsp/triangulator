@@ -41,6 +41,8 @@ fi
 
 bash "$asset_root/install.sh" ||
   fail 'Shared installation failed. Resolve the error above and run setup again.'
-bash "$asset_root/scripts/check-loomflow.sh" "$project_root" ||
-  fail 'LoomFlow reference checks failed. Check ai-assets and the project adapter files.'
-printf 'LoomFlow ready. ai-assets commit: %s\n' "$(git -C "$asset_root" rev-parse HEAD)"
+test -f "$HOME/.claude/commands/kaizenflow.md" &&
+  test -f "$HOME/.claude/agents/kaizen-reviewer.md" &&
+  test -f "$asset_root/scripts/kaizen-merge.sh" ||
+  fail 'KaizenFlow installation check failed. Check ai-assets and install.sh.'
+printf 'KaizenFlow ready. ai-assets commit: %s\n' "$(git -C "$asset_root" rev-parse HEAD)"
