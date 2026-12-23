@@ -140,7 +140,7 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
   });
   function resourceWindow(seconds: ResourceRange) {
     setResourceRange(seconds);
-    if (seconds === 900) {
+    if (seconds === 900 && mode.kind !== "recorded") {
       setWindowSecs(seconds);
       graphs.preset();
     } else graphs.preset(seconds);
