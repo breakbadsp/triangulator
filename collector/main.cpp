@@ -3,6 +3,7 @@
 // dashboard and HTTP API. It does no alerting: alert rules and delivery
 // belong in a separate program that reads the rollups or the HTTP API.
 
+#include <malloc.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -489,6 +490,10 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
 int main(int p_argc, char** p_argv)
 {
   pthread_setname_np(pthread_self(), "collector-main");
+  // glibc's default, but fixed. Unset, glibc raises it to the largest block
+  // freed so far, and then keeps each HTTP thread's freed megabyte replies
+  // instead of giving them back.
+  ::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
   std::optional<std::filesystem::path> config_path;
   bool check_config = false;
   for (int index = 1; index < p_argc; ++index)
