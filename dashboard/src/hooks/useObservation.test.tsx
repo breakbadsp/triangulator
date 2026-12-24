@@ -162,3 +162,48 @@ test.each([
     expect(points(true)).toEqual(expected);
   },
 );
+
+test("a selected recording loads its resource samples once", async () => {
+  const spans: number[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>().mockImplementation((input) => {
+      const url = new URL(typeof input === "string" ? input : "", "http://t");
+      if (url.pathname === "/api/replay")
+        return Promise.resolve(
+          Response.json({
+            first: 9000,
+            last: 9000,
+            interval_s: 1,
+            snapshot: {
+              ...live(9000),
+              recorded_at: 9000,
+              resources: { available: true },
+            },
+          }),
+        );
+      const start = Number(url.searchParams.get("start")),
+        end = Number(url.searchParams.get("end"));
+      if (url.pathname === "/api/resources" && end === 9000)
+        spans.push(end - start);
+      return Promise.resolve(
+        Response.json({
+          rows: end === 9000 ? [{ ts: Math.max(start, 8999), samples: 1 }] : [],
+          bucket_s: 1,
+          truncated: false,
+          read_error: false,
+        }),
+      );
+    }),
+  );
+  const view = live(10_000);
+  const { result } = renderHook(() =>
+    useObservation("h/w", { view, now: 10_000 }, 900),
+  );
+  await act(async () => {
+    expect(await result.current.inspect(9000)).toBe(true);
+  });
+  // The window once, its newest bucket for the poll, and the day.
+  expect(spans.sort((a, b) => a - b)).toEqual([1, 900, 86400]);
+  expect(result.current.observation?.resources).toHaveLength(1);
+});

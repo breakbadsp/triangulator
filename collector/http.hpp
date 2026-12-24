@@ -787,7 +787,8 @@ class DashboardServer
   }
 
   // Stored resource samples between start and end (default: the last 15
-  // minutes), combined into at most about 1,000 buckets.
+  // minutes), combined into at most about 1,000 buckets. A larger bucket is
+  // for a page that has this range and reads only its newest buckets again.
   void Resources(httplib::Response& p_response, const Request& p_request,
                  const StoredTarget& p_target)
   {
@@ -797,7 +798,11 @@ class DashboardServer
     const auto start = start_text ? PythonFloat(*start_text)
                        : end      ? std::optional{*end - 900}
                                   : std::nullopt;
-    if (!start || !end || !std::isfinite(*start) || !std::isfinite(*end) ||
+    const auto bucket_text = QueryValue(p_request.query_, "bucket");
+    const auto least_bucket =
+        bucket_text ? PythonFloat(*bucket_text) : std::optional{1.0};
+    if (!start || !end || !least_bucket || !std::isfinite(*start) ||
+        !std::isfinite(*end) || !std::isfinite(*least_bucket) ||
         !(0 <= *start && *start <= *end && *end <= 253402214400.0) ||
         *end - *start > static_cast<double>(config_.retention_days_) * 86400)
     {
@@ -805,7 +810,8 @@ class DashboardServer
               "application/json");
       return;
     }
-    const double bucket = std::max(1.0, std::ceil((*end - *start) / 1000));
+    const double bucket =
+        std::max({1.0, *least_bucket, std::ceil((*end - *start) / 1000)});
     auto history = collector::ResourceHistory(
         config_.data_dir_, *start, *end, bucket, 200'000, p_target.filter_);
     std::string body = R"({"rows":)" + std::move(history.rows_);

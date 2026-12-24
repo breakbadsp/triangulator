@@ -381,6 +381,8 @@ export interface WatchInfo {
   limits: WatchLimits;
 }
 export interface ResourceRow {
+  /** How many samples the collector combined into this row. */
+  samples?: number;
   fd_open?: number | null;
   read_bps?: number | null;
   write_bps?: number | null;

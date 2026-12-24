@@ -506,6 +506,11 @@ class CppCollectorIntegrationTests(unittest.TestCase):
                 self.assertGreaterEqual(len(resource_rows), 2, "resource samples were not stored")
                 self.assertIn("host_io_some_pct", resource_rows[-1])
                 self.assertEqual(fetch("/api/resources?start=10&end=5")[0], 400)
+                self.assertEqual(fetch("/api/resources?start=5&end=10&bucket=x")[0], 400)
+                wide = json.loads(fetch("/api/resources?bucket=1000000")[1])
+                self.assertEqual(wide["bucket_s"], 1000000)
+                self.assertGreaterEqual(wide["rows"][0]["samples"], 2)
+                self.assertEqual(json.loads(fetch("/api/resources?bucket=0")[1])["bucket_s"], 1)
                 memory = live["memory"]
                 self.assertTrue(memory["available"])
                 self.assertEqual(memory["pid"], target.pid)
