@@ -53,7 +53,7 @@ const every = (step: number, from: number, to: number) =>
 const shape = (points: readonly { t: number; samples?: number }[]) =>
   points.map(({ t, samples }) => [t, samples]);
 
-test("repeated reads ask only for the newest bucket and give the whole range", async () => {
+test("repeated reads ask only for the newest samples and give the whole range", async () => {
   const times = every(2, 100_000, 121_600);
   const { asked } = collector(times);
   const read = resourceWindow(21_600);
@@ -69,7 +69,7 @@ test("repeated reads ask only for the newest bucket and give the whole range", a
     expect(whole.length - points.length).toBeLessThanOrEqual(1);
     const repeated = asked.at(-2);
     expect(repeated?.get("bucket")).toBe("22");
-    expect(end - Number(repeated?.get("start"))).toBeLessThan(2 * 22);
+    expect(end - Number(repeated?.get("start"))).toBeLessThan(90 + 2 * 22 + 5);
   }
 });
 
@@ -82,17 +82,17 @@ test("a reply that is incomplete or a quiet time reads the whole range next", as
   faults.read_error = true;
   times.push(1902);
   await read(signal, 1905);
-  expect(start()).toBe(1900);
+  expect(start()).toBe(1810);
   faults.read_error = false;
   await read(signal, 1910);
   expect(start()).toBe(1010);
   // The sampler clock went back: the new samples are before the newest one.
   times.push(1803, 1805);
   await read(signal, 1915);
-  await read(signal, 1940);
-  expect(start()).toBe(1902);
-  const points = await read(signal, 1945);
-  expect(start()).toBe(1045);
+  await read(signal, 1939);
+  expect(start()).toBe(1812);
+  const points = await read(signal, 1940);
+  expect(start()).toBe(1040);
   expect(points.map((point) => point.t)).toContain(1805);
 });
 
@@ -110,3 +110,35 @@ test("a view that the kept samples do not cover reads the whole range", async ()
   await read(signal, 1800);
   expect(start()).toBe(1500);
 });
+
+test.each([
+  [6, 5],
+  [20, 5],
+  [28, 5],
+  [40, 5],
+  [70, 5],
+  [200, 5],
+  [6, 60],
+  [40, 60],
+  [100, 60],
+  [200, 60],
+])(
+  "no sample is lost after the sampler clock goes back %i s, read every %i s",
+  async (back, poll) => {
+    const times = every(2, 1000, 1900);
+    collector(times);
+    const read = resourceWindow(900);
+    await read(signal, 1900);
+    let points: Awaited<ReturnType<typeof read>> = [],
+      whole = points;
+    let end = 1900;
+    for (let now = 1902; now <= 2300; now += 2) {
+      times.push(now - back + 1);
+      if (now - end < poll) continue;
+      end = now;
+      points = await read(signal, end);
+      whole = await resourceWindow(900)(signal, end);
+    }
+    expect(shape(points)).toEqual(shape(whole));
+  },
+);

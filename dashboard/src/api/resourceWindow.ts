@@ -3,15 +3,18 @@ import { getJson } from "./client";
 import type { ResourceHistory } from "./types";
 
 const QUIET_S = 30;
+/** Longer than `QUIET_S` and than the slowest poll, 60 s. */
+const OVERLAP_S = 90;
 
 /**
  * Reads the last `range` seconds of resource samples before `end`. A repeated
- * read asks again only for the newest bucket and later ones, and keeps the
- * earlier ones: a 24 h reply is over a megabyte, and a poll changes one row.
+ * read asks again only for the last `OVERLAP_S` seconds, and keeps the earlier
+ * rows: a 24 h reply is over a megabyte, and a poll changes one row.
  *
- * It reads the whole range again after an incomplete reply, and after
- * `QUIET_S` seconds with nothing new. The second case finds samples that the
- * sampler stamped with an earlier time after its clock was set back.
+ * After the sampler clock is set back, new samples are older than the newest
+ * kept one. A small step stays in the overlap. During a larger one nothing
+ * newer arrives, and `QUIET_S` seconds of that read the whole range again, as
+ * an incomplete reply does.
  */
 export function resourceWindow(range: number) {
   let held: {
@@ -29,13 +32,19 @@ export function resourceWindow(range: number) {
     const kept =
       held &&
       newest &&
+      end - held.changedAt < QUIET_S &&
       held.start <= start &&
       newest.t >= start &&
       newest.t <= end
         ? held
         : null;
     const from =
-      kept && newest ? Math.floor(newest.t / kept.bucket) * kept.bucket : start;
+      kept && newest
+        ? Math.max(
+            start,
+            Math.floor((newest.t - OVERLAP_S) / kept.bucket) * kept.bucket,
+          )
+        : start;
     const query = new URLSearchParams({
       start: String(from),
       end: String(end),
@@ -56,11 +65,10 @@ export function resourceWindow(range: number) {
     const last = read.at(-1);
     const same = last?.t === newest?.t && last?.samples === newest?.samples;
     const changedAt = kept && same ? kept.changedAt : end;
-    const complete = !reply.truncated && !reply.read_error;
     held =
-      complete && end - changedAt < QUIET_S
-        ? { points, start, bucket: reply.bucket_s, changedAt }
-        : null;
+      reply.truncated || reply.read_error
+        ? null
+        : { points, start, bucket: reply.bucket_s, changedAt };
     return points;
   };
 }

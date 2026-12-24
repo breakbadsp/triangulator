@@ -203,7 +203,7 @@ test("a selected recording loads its resource samples once", async () => {
   await act(async () => {
     expect(await result.current.inspect(9000)).toBe(true);
   });
-  // The window once, its newest bucket for the poll, and the day.
-  expect(spans.sort((a, b) => a - b)).toEqual([1, 900, 86400]);
+  // The window once, its newest samples for the poll, and the day.
+  expect(spans.sort((a, b) => a - b)).toEqual([91, 900, 86400]);
   expect(result.current.observation?.resources).toHaveLength(1);
 });
