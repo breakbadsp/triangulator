@@ -553,6 +553,64 @@ void TestRollupsRetentionAndBoundedMemory()
           "day files past the retention period are deleted");
 }
 
+// Feeds a minute at 1 Hz and checks that memory holds only the ten seconds
+// that the live view reads, and that its rates and state mix cover them.
+void TestMemoryHoldsOnlyTheLiveWindow()
+{
+  MonitorFixture fixture;
+  for (std::uint32_t sequence = 0; sequence <= 60; ++sequence)
+  {
+    auto record = MakeRecord();
+    record.utime_ = sequence < 50 ? 0 : (sequence - 50) * 100;
+    record.read_bytes_ = sequence < 50 ? 0 : (sequence - 50) * 4096;
+    fixture.Feed(sequence, record);
+  }
+  const auto samples =
+      Field(fixture.monitor_.Health(1'700'000'060), "raw_samples").AsInt();
+  Require(samples == 11, "eleven samples span the ten-second window");
+  const auto live = fixture.Thread(1'700'000'060);
+  RequireNear(Field(live, "cpu_pct").AsNumber(), 100,
+              "the rates start at the oldest sample of the window");
+  RequireNear(Field(live, "read_bps").AsNumber(), 4096,
+              "the I/O rate starts there too");
+  Require(DumpJson(Field(live, "state_mix")) == R"({"futex":11})",
+          "the state mix counts every sample of the window");
+}
+
+// A thread that is missing from incomplete ticks keeps the window before its
+// own newest sample, not before the newest tick.
+void TestLateThreadKeepsItsWindow()
+{
+  MonitorFixture fixture;
+  auto late = MakeRecord();
+  late.tid_ = 43;
+  for (std::uint32_t sequence = 0; sequence <= 28; ++sequence)
+  {
+    auto packet = sequence <= 20 ? MakePacket(sequence, {MakeRecord(), late})
+                                 : MakePacket(sequence, {MakeRecord()});
+    packet.chunks_ = sequence <= 20 ? 1 : 2;
+    fixture.Feed(packet);
+  }
+  const auto threads = fixture.Threads(1'700'000'028);
+  Require(threads.size() == 2, "the late thread is still reported");
+  for (const auto& thread : threads)
+  {
+    Require(DumpJson(Field(thread, "state_mix")) == R"({"futex":11})",
+            "each thread has a full window");
+  }
+}
+
+// The startup reservation follows what a full window needs, not a larger
+// max_live_samples.
+void TestLiveSampleLimit()
+{
+  static_assert(LiveSampleLimit(5) == 5);
+  static_assert(LiveSampleLimit(kMaxLiveSamplesLimit) ==
+                kMaxTrackedThreads * kMaxWindowSamples);
+  // The shortest sampling interval is 100 ms.
+  static_assert(kMaxWindowSamples > kLiveWindowS / 0.1 + 1);
+}
+
 void TestIoFaultAndSwitchRates()
 {
   MonitorFixture fixture;
@@ -2459,6 +2517,14 @@ void TestMemoryCgroupAndInterfaceRates()
       "counters that went backwards have no growth");
 }
 
+// The buckets of a history result, whose rows are JSON text.
+JsonArray Buckets(const ResourceHistoryResult& p_history)
+{
+  const auto rows = ParseJson(p_history.rows_);
+  Require(rows && rows->IsArray(), "history rows are a JSON array");
+  return rows->AsArray();
+}
+
 // An old resource table keeps its rows and gains missing measurements.
 // History must also read a previous day without changing that file.
 void TestExistingDayFileGainsNewResourceColumns()
@@ -2486,10 +2552,10 @@ void TestExistingDayFileGainsNewResourceColumns()
   }
   const auto before =
       ResourceHistory(directory.Path(), 1'700'000'000, 1'700'000'100, 1);
-  Require(!before.read_error_ && before.rows_.size() == 1,
+  Require(!before.read_error_ && Buckets(before).size() == 1,
           "old resource history stays readable");
-  Require(Field(before.rows_[0], "fd_open").AsInt() == 17 &&
-              Field(before.rows_[0], "rss_bytes").IsNull(),
+  Require(Field(Buckets(before)[0], "fd_open").AsInt() == 17 &&
+              Field(Buckets(before)[0], "rss_bytes").IsNull(),
           "old values stay available and missing measurements are null");
   {
     auto old = OpenDatabase(path, true);
@@ -2515,19 +2581,19 @@ void TestExistingDayFileGainsNewResourceColumns()
   }
   const auto after =
       ResourceHistory(directory.Path(), 1'700'000'000, 1'700'000'100, 1);
-  Require(!after.read_error_ && after.rows_.size() == 2,
+  Require(!after.read_error_ && Buckets(after).size() == 2,
           "old and new rows remain after the schema update and reopen");
-  Require(Field(after.rows_[0], "fd_open").AsInt() == 17 &&
-              Field(after.rows_[0], "rss_bytes").IsNull() &&
-              Field(after.rows_[1], "rss_bytes").AsInt() == 123'456,
+  Require(Field(Buckets(after)[0], "fd_open").AsInt() == 17 &&
+              Field(Buckets(after)[0], "rss_bytes").IsNull() &&
+              Field(Buckets(after)[1], "rss_bytes").AsInt() == 123'456,
           "the schema update preserves old data and stores new measurements");
-  Require(Field(after.rows_[0], "vm_size_bytes").IsNull() &&
-              Field(after.rows_[0], "host_mem_available_bytes").IsNull() &&
-              Field(after.rows_[1], "vm_size_bytes").AsInt() == 7'000'000 &&
-              Field(after.rows_[1], "host_mem_available_bytes").AsInt() ==
+  Require(Field(Buckets(after)[0], "vm_size_bytes").IsNull() &&
+              Field(Buckets(after)[0], "host_mem_available_bytes").IsNull() &&
+              Field(Buckets(after)[1], "vm_size_bytes").AsInt() == 7'000'000 &&
+              Field(Buckets(after)[1], "host_mem_available_bytes").AsInt() ==
                   4'000'000,
           "the added memory-trend columns are NULL in old rows, then stored");
-  Require(Field(after.rows_[1], "host_mem_total_bytes").IsNull(),
+  Require(Field(Buckets(after)[1], "host_mem_total_bytes").IsNull(),
           "a memory reading that was not sent is NULL, not 0");
 }
 
@@ -2547,7 +2613,7 @@ void TestResourceStorageAndHistory()
             "a day file from before resource samples");
   }
   Require(ResourceHistory(directory.Path(), 1'699'999'000, 1'700'001'000, 60)
-              .rows_.empty(),
+                  .rows_ == "[]",
           "no rows yet");
   Require(!ResourceHistory(directory.Path(), 1'699'999'000, 1'700'001'000, 60)
                .read_error_,
@@ -2579,8 +2645,8 @@ void TestResourceStorageAndHistory()
       ResourceHistory(directory.Path(), 1'700'000'000, 1'700'000'100, 20);
   Require(!history.truncated_ && !history.read_error_, "complete history");
   // 13 samples at 0, 5, ..., 60 s: buckets [0,20) [20,40) [40,60) [60,80).
-  Require(history.rows_.size() == 4, "four 20-second buckets");
-  const auto& second = history.rows_[1];
+  Require(Buckets(history).size() == 4, "four 20-second buckets");
+  const auto second = Buckets(history)[1];
   Require(Field(second, "samples").AsInt() == 4, "four samples per bucket");
   Require(Field(second, "fd_open").AsInt() == 907, "a bucket keeps the peak");
   Require(Field(second, "vm_size_bytes").AsInt() == 1'070 &&
@@ -2596,7 +2662,7 @@ void TestResourceStorageAndHistory()
               "a bucket starts at its earliest sample");
   const auto limited =
       ResourceHistory(directory.Path(), 1'700'000'000, 1'700'000'100, 20, 4);
-  Require(limited.truncated_ && limited.rows_.size() == 1,
+  Require(limited.truncated_ && Buckets(limited).size() == 1,
           "history reads a bounded number of samples");
   const auto legacy =
       ResourceHistory(directory.Path(), 1'700'000'000, 1'700'000'100, 20,
@@ -2604,7 +2670,7 @@ void TestResourceStorageAndHistory()
   const auto other_host =
       ResourceHistory(directory.Path(), 1'700'000'000, 1'700'000'100, 20,
                       200000, TargetFilter{"host-b", "default", {}, false});
-  Require(legacy.rows_.size() == 4 && other_host.rows_.empty(),
+  Require(Buckets(legacy).size() == 4 && Buckets(other_host).empty(),
           "only the primary default target reads unmapped legacy history");
   storage->RememberTarget(ResourceHeader(0).session_, "host-a", "orders", 42, 9,
                           1'700'000'000);
@@ -2615,8 +2681,50 @@ void TestResourceStorageAndHistory()
   const auto billing =
       ResourceHistory(directory.Path(), 1'700'000'000, 1'700'000'100, 20,
                       200000, TargetFilter{"host-a", "billing"});
-  Require(orders.rows_.size() == 4 && billing.rows_.empty(),
+  Require(Buckets(orders).size() == 4 && Buckets(billing).empty(),
           "resource history is isolated by target mapping");
+}
+
+// Reads a day file several times larger than SQLite's default page cache and
+// checks the most memory that SQLite held. Many of these queries can run at
+// once, and the allocator keeps what they used.
+void TestHistoryQueryUsesLittleMemory()
+{
+  const TempDirectory directory;
+  constexpr int kRows = 20'000;
+  {
+    auto storage = Storage::Create(directory.Path(), 7);
+    Require(storage.has_value(), "storage opens the data directory");
+    ResourceRow row;
+    row.session_ = "1";
+    row[ResourceColumnIndex("pid")] = std::int64_t{42};
+    row[ResourceColumnIndex("flags")] = std::int64_t{0};
+    row[ResourceColumnIndex("sockets_complete")] = std::int64_t{1};
+    for (int index = 0; index < kRows; ++index)
+    {
+      row[ResourceColumnIndex("ts")] = 1'700'000'000 + index / 4.0;
+      row[ResourceColumnIndex("sequence")] = std::int64_t{index};
+      row[ResourceColumnIndex("rss_bytes")] =
+          1'000'000'000 + std::int64_t{index};
+      row[ResourceColumnIndex("host_cpu_some_pct")] = index / 7.0;
+      row[ResourceColumnIndex("host_io_some_pct")] = index / 11.0;
+      row[ResourceColumnIndex("read_bps")] = index / 13.0;
+      row[ResourceColumnIndex("write_bps")] = index / 17.0;
+      row.sockets_ = std::string(200, ' ');
+      Require(storage->Resource(row).has_value(), "a sample is stored");
+    }
+    Require(storage->Close().has_value(), "samples commit");
+  }
+  const auto file = directory.Path() / "2023-11-14.sqlite3";
+  Require(std::filesystem::file_size(file) > 4 * 1024 * 1024,
+          "the day file is larger than the default cache");
+  const auto before = ::sqlite3_memory_used();
+  ::sqlite3_memory_highwater(1);
+  const auto history = ResourceHistory(directory.Path(), 1'700'000'000,
+                                       1'700'000'000 + kRows / 4, 5);
+  const auto peak = ::sqlite3_memory_highwater(0) - before;
+  Require(Buckets(history).size() == 1000, "the whole range is read");
+  Require(peak < 1024 * 1024, "a history query holds under 1 MiB in SQLite");
 }
 
 // Decoded memory-map parts of one sample: the summary, then the layout's
@@ -3221,6 +3329,9 @@ int main()
     TestReorderedChunksDuplicatesPartialTicksAndLoss();
     TestHealthAbsenceAccessAndSilence();
     TestRollupsRetentionAndBoundedMemory();
+    TestMemoryHoldsOnlyTheLiveWindow();
+    TestLateThreadKeepsItsWindow();
+    TestLiveSampleLimit();
     TestIoFaultAndSwitchRates();
     TestLiveSystemCpuShare();
     TestUnreadableIoSampleDoesNotResetThread();
@@ -3245,6 +3356,7 @@ int main()
     TestMemoryCgroupAndInterfaceRates();
     TestExistingDayFileGainsNewResourceColumns();
     TestResourceStorageAndHistory();
+    TestHistoryQueryUsesLittleMemory();
     TestReplaySnapshots();
     TestReplaySkipsUnreadableFiles();
     TestSnapshotRecorder();

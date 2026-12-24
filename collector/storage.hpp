@@ -323,7 +323,9 @@ using Statement = std::unique_ptr<sqlite3_stmt, StatementFinalizer>;
     const std::filesystem::path& p_path, bool p_read_only)
 {
   sqlite3* raw = nullptr;
-  const int flags = p_read_only ? SQLITE_OPEN_READONLY
+  // Each read-only connection serves one query on one thread, so it needs no
+  // mutex.
+  const int flags = p_read_only ? SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
                                 : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
   const int result = ::sqlite3_open_v2(p_path.c_str(), &raw, flags, nullptr);
   // Owned before the check: sqlite3_open_v2 can return a handle on failure.
@@ -333,6 +335,13 @@ using Statement = std::unique_ptr<sqlite3_stmt, StatementFinalizer>;
     return std::unexpected(raw != nullptr
                                ? std::string{::sqlite3_errmsg(raw)}
                                : std::string{"cannot open database"});
+  }
+  if (p_read_only)
+  {
+    // A query reads its range once, in order, so pages it has passed are not
+    // needed again. SQLite's default is 2 MB for each connection, in 4 KB
+    // pieces that stay in the allocator after a burst of queries.
+    ::sqlite3_exec(raw, "PRAGMA cache_size=-256", nullptr, nullptr, nullptr);
   }
   return database;
 }
@@ -1255,7 +1264,9 @@ inline void BindTarget(Binder& p_binder, const TargetFilter& p_target,
 
 struct ResourceHistoryResult
 {
-  JsonArray rows_;
+  // The JSON array of buckets, as text. A day is 60,000 values, and a tree of
+  // them costs more to build and free than the query.
+  std::string rows_ = "[";
   // More than p_limit samples were in range; the newest are missing.
   bool truncated_ = false;
   bool read_error_ = false;
@@ -1289,18 +1300,29 @@ struct ResourceHistoryResult
     {
       return;
     }
-    Json row{JsonObject{}};
+    auto& out = result.rows_;
+    out += out.size() > 1 ? ",{" : "{";
     for (std::size_t slot = 0; slot < columns.size(); ++slot)
     {
       const auto& column = kResourceColumns[columns[slot]];
       const auto& value = combined[slot];
-      row.Set(column.name_, !value ? Json{}
-                            : column.type_.starts_with("INTEGER")
-                                ? Json(std::llround(*value))
-                                : Json(*value));
+      DumpString(column.name_, out);
+      out += ':';
+      if (!value)
+      {
+        out += "null";
+      }
+      else if (column.type_.starts_with("INTEGER"))
+      {
+        out += std::to_string(std::llround(*value));
+      }
+      else
+      {
+        DumpDouble(*value, out);
+      }
+      out += ',';
     }
-    row.Set("samples", samples);
-    result.rows_.push_back(std::move(row));
+    out += R"("samples":)" + std::to_string(samples) + '}';
     std::ranges::fill(combined, std::nullopt);
     samples = 0;
   };
@@ -1408,6 +1430,7 @@ struct ResourceHistoryResult
     }
   }
   finish();
+  result.rows_ += ']';
   return result;
 }
 
