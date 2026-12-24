@@ -36,10 +36,14 @@
 namespace triangulator::collector
 {
 
-// dashboard/dist/index.html, as bytes the Makefile writes to
-// build/dashboard_html.inc.
+// dashboard/dist/index.html, plain and compressed, as bytes the Makefile
+// writes to build/. Compressing at build time needs no library here, and no
+// processor time per page load.
 inline constexpr unsigned char kDashboardHtml[] = {
 #include "dashboard_html.inc"
+};
+inline constexpr unsigned char kDashboardHtmlGzip[] = {
+#include "dashboard_html_gz.inc"
 };
 
 [[nodiscard]] inline double WallNow()
@@ -172,6 +176,7 @@ struct Request
   std::string query_;
   std::string body_;
   bool dashboard_write_ = false;
+  bool accepts_gzip_ = false;
   std::string origin_;
   std::string host_;
   std::string if_match_;
@@ -325,6 +330,8 @@ class DashboardServer
     request.path_ = path;
     request.body_ = p_http.body;
     request.dashboard_write_ = p_http.get_header_value("X-Triangulator") == "1";
+    request.accepts_gzip_ =
+        p_http.get_header_value("Accept-Encoding").contains("gzip");
     request.origin_ = p_http.get_header_value("Origin");
     request.host_ = p_http.get_header_value("Host");
     request.if_match_ = p_http.get_header_value("If-Match");
@@ -535,10 +542,19 @@ class DashboardServer
     }
     if (p_request.path_ == "/")
     {
+      const std::span<const unsigned char> page =
+          p_request.accepts_gzip_
+              ? std::span{kDashboardHtmlGzip}
+              : std::span<const unsigned char>{kDashboardHtml};
       Respond(p_response, 200,
-              std::string_view{reinterpret_cast<const char*>(kDashboardHtml),
-                               sizeof(kDashboardHtml)},
+              std::string_view{reinterpret_cast<const char*>(page.data()),
+                               page.size()},
               "text/html; charset=utf-8");
+      p_response.set_header("Vary", "Accept-Encoding");
+      if (p_request.accepts_gzip_)
+      {
+        p_response.set_header("Content-Encoding", "gzip");
+      }
     }
     else if (p_request.path_ == "/api/live")
     {

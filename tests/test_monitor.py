@@ -1,5 +1,6 @@
 import datetime
 from contextlib import contextmanager
+import gzip
 import json
 import os
 import signal
@@ -528,6 +529,12 @@ class CppCollectorIntegrationTests(unittest.TestCase):
                 status, page = fetch("/")
                 self.assertEqual(status, 200)
                 self.assertIn(b'<div id="root">', page)
+                # A browser gets the same page compressed.
+                browser = urllib.request.Request(base + "/", headers={"Accept-Encoding": "gzip, deflate, br"})
+                with urllib.request.urlopen(browser, timeout=2) as response:
+                    self.assertEqual(response.headers["Content-Encoding"], "gzip")
+                    self.assertEqual(response.headers["Vary"], "Accept-Encoding")
+                    self.assertEqual(gzip.decompress(response.read()), page)
                 self.assertEqual(fetch("/api/alert-settings")[0], 404)
                 self.assertEqual(fetch("/api/alert-settings", "POST")[0], 501)
                 self.assertEqual(fetch("/api/history?session=1")[0], 400)
