@@ -40,6 +40,7 @@ test("a new pressure scope or the first memory layout scans the recordings again
       memoryLayout: MemoryLayout | null;
     }) =>
       usePastAssessments({
+        wanted: true,
         bounds,
         recorded: false,
         layout: memoryLayout,

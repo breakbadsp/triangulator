@@ -13,8 +13,10 @@
 #include <cmath>
 #include <expected>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,10 +38,14 @@
 namespace triangulator::collector
 {
 
-// dashboard/dist/index.html, as bytes the Makefile writes to
-// build/dashboard_html.inc.
+// dashboard/dist/index.html, plain and compressed, as bytes the Makefile
+// writes to build/. Compressing at build time needs no library here, and no
+// processor time per page load.
 inline constexpr unsigned char kDashboardHtml[] = {
 #include "dashboard_html.inc"
+};
+inline constexpr unsigned char kDashboardHtmlGzip[] = {
+#include "dashboard_html_gz.inc"
 };
 
 [[nodiscard]] inline double WallNow()
@@ -165,6 +171,18 @@ inline constexpr unsigned char kDashboardHtml[] = {
   return value;
 }
 
+// The number in one query parameter: p_default when it is absent, and NaN when
+// it is not a number.
+[[nodiscard]] inline double QueryNumber(std::string_view p_query,
+                                        std::string_view p_name,
+                                        double p_default)
+{
+  const auto text = QueryValue(p_query, p_name);
+  return text ? PythonFloat(*text).value_or(
+                    std::numeric_limits<double>::quiet_NaN())
+              : p_default;
+}
+
 struct Request
 {
   std::string method_;
@@ -172,12 +190,26 @@ struct Request
   std::string query_;
   std::string body_;
   bool dashboard_write_ = false;
+  bool accepts_gzip_ = false;
   std::string origin_;
   std::string host_;
   std::string if_match_;
   // The socket peer's address; forwarding headers are not read.
   std::string peer_;
 };
+
+// True when an Accept-Encoding header lists plain "gzip", as browsers do. An
+// entry with a weight, such as "gzip;q=0" (refused), gets the page as it is,
+// which every client can read.
+[[nodiscard]] inline bool AcceptsGzip(std::string_view p_header)
+{
+  return std::ranges::any_of(std::views::split(p_header, ','),
+                             [](const auto& p_entry)
+                             {
+                               return TrimSpace(std::string_view{p_entry}) ==
+                                      "gzip";
+                             });
+}
 
 // True for a write request from the dashboard page itself: it carries the
 // X-Triangulator: 1 header, which a plain HTML form or a cross-site page
@@ -325,6 +357,8 @@ class DashboardServer
     request.path_ = path;
     request.body_ = p_http.body;
     request.dashboard_write_ = p_http.get_header_value("X-Triangulator") == "1";
+    request.accepts_gzip_ =
+        AcceptsGzip(p_http.get_header_value("Accept-Encoding"));
     request.origin_ = p_http.get_header_value("Origin");
     request.host_ = p_http.get_header_value("Host");
     request.if_match_ = p_http.get_header_value("If-Match");
@@ -535,10 +569,19 @@ class DashboardServer
     }
     if (p_request.path_ == "/")
     {
+      const std::span<const unsigned char> page =
+          p_request.accepts_gzip_
+              ? std::span{kDashboardHtmlGzip}
+              : std::span<const unsigned char>{kDashboardHtml};
       Respond(p_response, 200,
-              std::string_view{reinterpret_cast<const char*>(kDashboardHtml),
-                               sizeof(kDashboardHtml)},
+              std::string_view{reinterpret_cast<const char*>(page.data()),
+                               page.size()},
               "text/html; charset=utf-8");
+      p_response.set_header("Vary", "Accept-Encoding");
+      if (p_request.accepts_gzip_)
+      {
+        p_response.set_header("Content-Encoding", "gzip");
+      }
     }
     else if (p_request.path_ == "/api/live")
     {
@@ -771,27 +814,27 @@ class DashboardServer
   }
 
   // Stored resource samples between start and end (default: the last 15
-  // minutes), combined into at most about 1,000 buckets.
+  // minutes), combined into at most about 1,000 buckets. A larger bucket is
+  // for a page that has this range and reads only its newest buckets again.
   void Resources(httplib::Response& p_response, const Request& p_request,
                  const StoredTarget& p_target)
   {
-    const auto end_text = QueryValue(p_request.query_, "end");
-    const auto end = end_text ? PythonFloat(*end_text) : WallNow();
-    const auto start_text = QueryValue(p_request.query_, "start");
-    const auto start = start_text ? PythonFloat(*start_text)
-                       : end      ? std::optional{*end - 900}
-                                  : std::nullopt;
-    if (!start || !end || !std::isfinite(*start) || !std::isfinite(*end) ||
-        !(0 <= *start && *start <= *end && *end <= 253402214400.0) ||
-        *end - *start > static_cast<double>(config_.retention_days_) * 86400)
+    const double end = QueryNumber(p_request.query_, "end", WallNow());
+    const double start = QueryNumber(p_request.query_, "start", end - 900);
+    const double least_bucket = QueryNumber(p_request.query_, "bucket", 1);
+    if (!std::isfinite(start) || !std::isfinite(end) ||
+        !std::isfinite(least_bucket) ||
+        !(0 <= start && start <= end && end <= 253402214400.0) ||
+        end - start > static_cast<double>(config_.retention_days_) * 86400)
     {
       Respond(p_response, 400, R"({"error":"a valid time range is required"})",
               "application/json");
       return;
     }
-    const double bucket = std::max(1.0, std::ceil((*end - *start) / 1000));
+    const double bucket =
+        std::max({1.0, least_bucket, std::ceil((end - start) / 1000)});
     auto history = collector::ResourceHistory(
-        config_.data_dir_, *start, *end, bucket, 200'000, p_target.filter_);
+        config_.data_dir_, start, end, bucket, 200'000, p_target.filter_);
     std::string body = R"({"rows":)" + std::move(history.rows_);
     body += R"(,"bucket_s":)";
     DumpDouble(bucket, body);

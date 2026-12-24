@@ -2,11 +2,13 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
 } from "react";
 import { getJson } from "../api/client";
+import { resourceWindow } from "../api/resourceWindow";
 import { rememberTarget, settleArrival } from "../api/viewStorage";
 import {
   parseBounds,
@@ -15,13 +17,8 @@ import {
   parseView,
   type ReplayBounds,
 } from "../api/replay";
-import type {
-  LiveResponse,
-  MemoryLayout,
-  ResourceHistory,
-  WatchRule,
-} from "../api/types";
-import { asResourcePoints, type ResourcePoint } from "../lib/assess/memory";
+import type { LiveResponse, MemoryLayout, WatchRule } from "../api/types";
+import type { ResourcePoint } from "../lib/assess/memory";
 import type { MemoryAction } from "../lib/memoryView";
 import {
   displayed,
@@ -93,14 +90,6 @@ function saveSeries(target: string, series: Series) {
       /* Storage is blocked. */
     }
   }
-}
-async function resources(signal: AbortSignal, end: number, range: number) {
-  const data = await getJson<ResourceHistory>(
-    `/api/resources?${new URLSearchParams({ start: String(end - range), end: String(end) })}`,
-    signal,
-  );
-  // RSS assessment needs every process boundary, including unavailable rows.
-  return asResourcePoints(data.rows.filter((row) => row.ts <= end));
 }
 const loadBounds = async (signal: AbortSignal) =>
   parseBounds(await getJson<unknown>("/api/replay", signal));
@@ -188,14 +177,18 @@ export function useObservation(
   // observation itself is replaced below when scoped reads arrive.
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-conversion
   const historicalEnd = mode === "live" ? null : Number(shown?.now ?? 0);
+  const readDay = useMemo(() => resourceWindow(DAY), []);
+  // The day is already here for the Memory use chips, so 24 h opens at once.
+  // `inspect` reads through the same window, so the poll that follows a
+  // selected recording does not load its samples again.
+  const readRange = useMemo(
+    () => (range === DAY ? readDay : resourceWindow(Math.max(range, 180))),
+    [range, readDay],
+  );
   const resourceLoader = useCallback(
     (signal: AbortSignal) =>
-      resources(
-        signal,
-        historicalEnd ?? Date.now() / 1000,
-        Math.max(range, 180),
-      ),
-    [historicalEnd, range],
+      readRange(signal, historicalEnd ?? Date.now() / 1000),
+    [historicalEnd, readRange],
   );
   const resourceResult = useScopedPoll(
     scope ? `${scope}|resources|${String(range)}` : null,
@@ -205,11 +198,10 @@ export function useObservation(
   // The Memory use chips need 24 h whatever the selected range. A 24 h
   // bucket is 87 s, so a faster poll would get no new bucket. The query runs
   // for every range, also 24 h, so a range change never empties the chips.
-  // At 24 h it repeats the selected query once a minute: 1.5 MB more.
   const dayLoader = useCallback(
     (signal: AbortSignal) =>
-      resources(signal, historicalEnd ?? Date.now() / 1000, DAY),
-    [historicalEnd],
+      readDay(signal, historicalEnd ?? Date.now() / 1000),
+    [historicalEnd, readDay],
   );
   const dayResult = useScopedPoll(
     scope ? `${scope}|resources|day` : null,
@@ -365,11 +357,7 @@ export function useObservation(
         return false;
       }
       const points = snapshot.resources?.available
-        ? await resources(
-            controller.signal,
-            snapshot.recorded_at,
-            Math.max(range, 180),
-          )
+        ? await readRange(controller.signal, snapshot.recorded_at)
         : [];
       controller.signal.throwIfAborted();
       if (!current.current.recorded)

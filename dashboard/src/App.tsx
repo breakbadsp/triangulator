@@ -80,7 +80,9 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
   const [inspectedGraph, setInspectedGraph] = useState<GraphDescriptor | null>(
     null,
   );
+  const [timelineSeen, setTimelineSeen] = useState(false);
   const past = usePastAssessments({
+    wanted: timelineSeen,
     bounds: display.bounds,
     recorded: mode.kind === "recorded",
     layout:
@@ -260,6 +262,9 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
               onLive={() => {
                 closeThread();
                 graphs.live();
+              }}
+              onOpen={() => {
+                setTimelineSeen(true);
               }}
               past={past}
             />

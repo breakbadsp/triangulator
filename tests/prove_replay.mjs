@@ -291,8 +291,17 @@ export async function proveReplay({
         ),
       "live cached layout",
     );
-    // Past assessments: the first period checks the real recordings on load
-    // and leaves the live view and tab storage alone.
+    // Past assessments: a closed Timeline reads no recording. Its first open
+    // checks the first period of the real recordings, and leaves the live view
+    // and tab storage alone.
+    await until(
+      () => log.some((r) => r.path === "/api/replay" && r.query.at === undefined),
+      "recording bounds",
+    );
+    await delay(500);
+    assert.equal(log.filter((r) => r.query.direction === "at").length, 0);
+    assert.equal(scanHolds.length, 0);
+    await click('details[data-fold="timeline"] > summary');
     // The first memory layout starts the scan again (usePastAssessments), so
     // a scan that started before the layout leaves one aborted read.
     await until(() => scanHolds.length >= 1, "held scan resource read");
@@ -346,7 +355,11 @@ export async function proveReplay({
     const scanStorageWrites = await evaluate("window.scanStorageWrites");
     assert.deepEqual(scanStorageWrites, []);
     await evaluate("window.restoreScanStorage()");
-    const scanRequests = log.slice(scanLogStart).filter(r => r.path !== "/api/live");
+    // The page's own polls go on during the scan: live, targets, and the live
+    // resource reads, which end at the page's present time.
+    const isPoll = r => ["/api/live", "/api/targets"].includes(r.path) ||
+      (r.path === "/api/resources" && Number(r.query.end) === now);
+    const scanRequests = log.slice(scanLogStart).filter(r => !isPoll(r));
     assert.equal(scanRequests.length, 101);
     assert.ok(scanRequests.every(r => r.path === "/api/replay" && r.query.direction === "at" && r.method === "GET"));
     holds.delete("/api/live");
@@ -393,6 +406,7 @@ export async function proveReplay({
     assert.ok(
       pastAssessments.storageKeys.every(
         (key) =>
+          key === "triangulator:last-target" ||
           key.startsWith("triangulator:buffer:") ||
           key.startsWith("triangulator:threads:"),
       ),

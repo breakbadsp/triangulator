@@ -180,14 +180,25 @@ DASHBOARD_SOURCES := $(shell find dashboard/src -type f ! -name '*.test.*' ! -na
 dashboard/dist/index.html: $(DASHBOARD_SOURCES) dashboard/index.html dashboard/vite.config.ts dashboard/tsconfig.json dashboard/node_modules/.package-lock.json
 	cd dashboard && npm run build
 
-build/dashboard_html.inc: dashboard/dist/index.html Makefile
+# Writes the file $(1) to $@ as the numbers of a C++ byte array.
+define embed_bytes
 	mkdir -p build
-	od -An -v -tu1 $< > $@.od
+	od -An -v -tu1 $(1) > $@.od
 	sed 's/^ *//; s/ *$$//; s/  */,/g; s/$$/,/' $@.od > $@.tmp
 	mv $@.tmp $@
 	rm -f $@.od
+endef
 
-build/triangulator-collector.o: collector/main.cpp $(COLLECTOR_HEADERS) $(HTTPLIB_HEADER) $(COMMON_HEADERS) sampler/parsing.hpp build/dashboard_html.inc build/compiler_ok Makefile
+build/dashboard_html.inc: dashboard/dist/index.html Makefile
+	$(call embed_bytes,$<)
+
+build/dashboard_html_gz.inc: dashboard/dist/index.html Makefile
+	mkdir -p build
+	gzip -9nc $< > $@.gz
+	$(call embed_bytes,$@.gz)
+	rm -f $@.gz
+
+build/triangulator-collector.o: collector/main.cpp $(COLLECTOR_HEADERS) $(HTTPLIB_HEADER) $(COMMON_HEADERS) sampler/parsing.hpp build/dashboard_html.inc build/dashboard_html_gz.inc build/compiler_ok Makefile
 	mkdir -p build
 	$(COMPILER_CACHE) $(CXX) $(CPPFLAGS) $(HTTPLIB_FLAGS) $(CXXFLAGS) -Ibuild $(RUNTIME_LDFLAGS) -std=c++23 -pthread $(LDFLAGS) -c $< -o $@
 

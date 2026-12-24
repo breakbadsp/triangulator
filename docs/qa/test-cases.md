@@ -380,7 +380,7 @@
 - Tier: Full. Driver: judged. Status: NOT_RUN.
 - Setup: Open a target dashboard with recordings. Remove the `triangulator:fold:timeline` local storage key.
 - Test: Confirm Timeline follows Summary and starts closed. Open it with the pointer, then close and open it with the keyboard. Reload after each choice. Check Previous, Next, recorded-time selection, Live, past-assessment filters, and header help. Repeat at a narrow viewport and with no recordings.
-- Expected: The closed panel shows one compact header. The open panel has less spacing and no empty status rows. The saved choice survives reload. All recording controls, history, and help remain usable. No horizontal overflow appears.
+- Expected: The closed panel shows one compact header. While it stays closed, the page sends no `/api/replay?at=` requests; the first open loads past assessments. The open panel has less spacing and no empty status rows. The saved choice survives reload. All recording controls, history, and help remain usable. No horizontal overflow appears.
 
 ## QA-039: Earlier Timeline periods, empty states, and help
 

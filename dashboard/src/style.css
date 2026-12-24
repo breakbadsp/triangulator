@@ -308,8 +308,20 @@ button:disabled {
   flex: none;
 }
 .status-dot.live {
+  position: relative;
+  isolation: isolate;
   background: var(--good);
-  box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 60%, transparent);
+}
+/* Only transform and opacity change here: the compositor draws them. An
+   animated box-shadow painted the whole page again on every frame. */
+.status-dot.live::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--good);
+  opacity: 0.6;
   animation: pulse 2s infinite;
 }
 .status-dot.critical {
@@ -319,16 +331,15 @@ button:disabled {
   background: var(--warning);
 }
 @keyframes pulse {
-  70% {
-    box-shadow: 0 0 0 7px transparent;
-  }
+  70%,
   100% {
-    box-shadow: 0 0 0 0 transparent;
+    transform: scale(2.56);
+    opacity: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .status-dot.live {
-    animation: none;
+  .status-dot.live::after {
+    content: none;
   }
 }
 nav.tabs {
