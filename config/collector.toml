@@ -20,8 +20,11 @@ store_raw = true
 # Default 1; 0 disables recording; 0.5..60 sets seconds between recordings.
 # Views are large (~327 KB per 1,000 threads); budget disk space accordingly.
 replay_interval_s = 1
-# Live samples kept in memory for each target slot. The collector reserves
-# about 280 bytes of address space per sample at startup, for every slot, so
+# The most live samples kept in memory for each target slot. The collector
+# keeps the last 10 seconds of each thread, for the live rates and state mix.
+# 2,550 threads at 10 samples a second need 260000, and the collector reserves
+# memory (96 bytes a sample) for at most 326400, so a larger value changes
+# nothing. A smaller value shortens those 10 seconds when a target exceeds it.
 # max_live_samples times max_targets must be at most 10000000.
 max_live_samples = 625000
 # deadman_url = "https://your-heartbeat-service.example/your-token"

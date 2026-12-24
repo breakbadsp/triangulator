@@ -296,10 +296,18 @@ class DashboardServer
                            std::string{p_content_type});
   }
 
+  // Moves the body: a history reply is over a megabyte.
+  static void RespondJsonText(httplib::Response& p_response, int p_code,
+                              std::string p_body)
+  {
+    p_response.status = p_code;
+    p_response.set_content(std::move(p_body), "application/json");
+  }
+
   static void RespondJson(httplib::Response& p_response, int p_code,
                           const Json& p_body)
   {
-    Respond(p_response, p_code, DumpJson(p_body), "application/json");
+    RespondJsonText(p_response, p_code, DumpJson(p_body));
   }
 
   // The handlers read the method, the raw target and a few headers, as they
@@ -555,7 +563,7 @@ class DashboardServer
     }
     else if (p_request.path_ == "/api/fleet")
     {
-      Respond(p_response, 200, FleetJson(state_.Fleet()), "application/json");
+      RespondJsonText(p_response, 200, FleetJson(state_.Fleet()));
     }
     else if (p_request.path_ == "/api/targets/control")
     {
@@ -784,11 +792,12 @@ class DashboardServer
     const double bucket = std::max(1.0, std::ceil((*end - *start) / 1000));
     auto history = collector::ResourceHistory(
         config_.data_dir_, *start, *end, bucket, 200'000, p_target.filter_);
-    RespondJson(p_response, 200,
-                JsonObject{{"rows", std::move(history.rows_)},
-                           {"bucket_s", bucket},
-                           {"truncated", history.truncated_},
-                           {"read_error", history.read_error_}});
+    std::string body = R"({"rows":)" + std::move(history.rows_);
+    body += R"(,"bucket_s":)";
+    DumpDouble(bucket, body);
+    body += std::format(R"(,"truncated":{},"read_error":{}}})",
+                        history.truncated_, history.read_error_);
+    RespondJsonText(p_response, 200, std::move(body));
   }
 
   void Replay(httplib::Response& p_response, const Request& p_request,
@@ -820,14 +829,14 @@ class DashboardServer
     }
     // The stored view is sent as written; parsing and re-encoding a
     // multi-megabyte view would hold up every other dashboard request.
-    Respond(
-        p_response, 200,
+    auto body =
         std::format(R"({{"first":{},"last":{},"interval_s":{},)"
-                    R"("snapshot":{}}})",
+                    R"("snapshot":)",
                     DumpJson(Json(replay.first_)), DumpJson(Json(replay.last_)),
-                    DumpJson(Json(p_target.replay_interval_s_)),
-                    replay.snapshot_.value_or("null")),
-        "application/json");
+                    DumpJson(Json(p_target.replay_interval_s_)));
+    body += replay.snapshot_ ? std::string_view{*replay.snapshot_} : "null";
+    body += '}';
+    RespondJsonText(p_response, 200, std::move(body));
   }
 
   void History(httplib::Response& p_response, const Request& p_request,

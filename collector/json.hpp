@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <format>
@@ -280,9 +282,25 @@ inline void AppendUtf8(std::string& p_out, std::uint32_t p_code)
 
 inline void DumpString(std::string_view p_text, std::string& p_out)
 {
+  // Bytes that need no escape and no UTF-8 check. They go out in runs, since
+  // nearly every string is only these.
+  const auto is_plain = [](char p_byte)
+  {
+    return p_byte >= 0x20 && p_byte < 0x7f && p_byte != '"' && p_byte != '\\';
+  };
   p_out += '"';
   for (std::size_t index = 0; index < p_text.size();)
   {
+    const auto run = static_cast<std::size_t>(
+        std::find_if_not(p_text.begin() + static_cast<std::ptrdiff_t>(index),
+                         p_text.end(), is_plain) -
+        p_text.begin());
+    if (run != index)
+    {
+      p_out.append(p_text, index, run - index);
+      index = run;
+      continue;
+    }
     const char character = p_text[index];
     const auto length = Utf8SequenceLength(p_text, index);
     if (length == 0)

@@ -25,9 +25,9 @@ namespace triangulator::collector
 {
 
 // The largest max_live_samples, and the largest total of max_live_samples
-// over all target slots. Each slot's Monitor reserves about 280 bytes of
-// address space for each live sample at startup, so this limit is about
-// 2.8 GB. A larger value could make the reservation fail.
+// over all target slots. Each slot's Monitor reserves address space for its
+// live samples at startup, 96 bytes each and never more than a full window
+// needs (see LiveSampleLimit).
 inline constexpr std::int64_t kMaxLiveSamplesLimit = 10'000'000;
 
 struct GroupRule

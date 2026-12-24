@@ -151,7 +151,7 @@ const topics = {
     title: "Raw samples held",
     source: "Collector memory",
     sourceDetail:
-      "The number of raw thread samples in the in-memory buffer of the collector, from `/api/live`.",
+      "The number of thread samples in the collector's memory, from `/api/live`. The collector keeps the last 10 seconds of each thread, for the live rates and the state mix.",
   },
   fleet: {
     title: "Targets overview",
