@@ -30,7 +30,7 @@ namespace triangulator::collector
   return static_cast<std::int64_t>(p_now - p_before);
 }
 
-[[nodiscard]] inline std::uint64_t CpuTicks(const Record& p_record) noexcept
+[[nodiscard]] inline std::uint64_t CpuTicks(const auto& p_record) noexcept
 {
   return p_record.utime_ + p_record.stime_;
 }
@@ -57,7 +57,7 @@ namespace triangulator::collector
 // Bytes per second between two samples, or nullopt if either lacks I/O data.
 // p_write selects written bytes instead of read bytes.
 [[nodiscard]] inline std::optional<double> IoRate(const Record& p_current,
-                                                  const Record& p_previous,
+                                                  const auto& p_previous,
                                                   bool p_write,
                                                   double p_elapsed)
 {
@@ -150,6 +150,43 @@ class StateCounts
   std::size_t size_ = 0;
 };
 
+// The part of a past sample that the live view reads: the counters its rates
+// start from, and the state for the state mix. A Sample is about three times
+// as large, mostly names that only the newest sample needs.
+struct WindowSample
+{
+  double monotonic_{};
+  std::uint64_t utime_{};
+  std::uint64_t stime_{};
+  std::uint64_t run_delay_{};
+  std::uint64_t timeslices_{};
+  std::uint64_t major_faults_{};
+  std::uint64_t read_bytes_{};
+  std::uint64_t write_bytes_{};
+  std::string_view state_;
+  bool has_io_{};
+
+  WindowSample() = default;
+  explicit WindowSample(const Sample& p_sample) noexcept
+      : monotonic_(p_sample.monotonic_),
+        utime_(p_sample.record_.utime_),
+        stime_(p_sample.record_.stime_),
+        run_delay_(p_sample.record_.run_delay_),
+        timeslices_(p_sample.record_.timeslices_),
+        major_faults_(p_sample.record_.major_faults_),
+        read_bytes_(p_sample.record_.read_bytes_),
+        write_bytes_(p_sample.record_.write_bytes_),
+        state_(p_sample.state_),
+        has_io_(p_sample.record_.HasIo())
+  {
+  }
+
+  [[nodiscard]] bool HasIo() const noexcept
+  {
+    return has_io_;
+  }
+};
+
 inline void CountState(StateCounts& p_counts, std::string_view p_state)
 {
   p_counts.Count(p_state);
@@ -198,6 +235,23 @@ inline constexpr std::size_t kMaxRetiredSessions = 128;
 inline constexpr std::size_t kMaxLossEntries = 4096;
 // Threads tracked at once. This is the most a tick can describe.
 inline constexpr std::size_t kMaxTrackedThreads = wire::kMaxThreads;
+// The live view's rates and state mix cover this many seconds before each
+// thread's newest sample. Nothing reads an older sample, so none is kept.
+inline constexpr double kLiveWindowS = 10;
+// Samples of one thread in that window: 101 at the shortest interval
+// (100 ms); the rest is room for a sampler that sends faster than it says.
+inline constexpr std::size_t kMaxWindowSamples = 128;
+
+// The most window samples one target keeps: max_live_samples, or what
+// kMaxTrackedThreads threads can fill if that is less. The reservation made
+// at startup follows it.
+[[nodiscard]] constexpr std::int64_t LiveSampleLimit(
+    std::int64_t p_max_live_samples) noexcept
+{
+  constexpr auto kFullWindow =
+      static_cast<std::int64_t>(kMaxTrackedThreads * kMaxWindowSamples);
+  return std::clamp<std::int64_t>(p_max_live_samples, 0, kFullWindow);
+}
 // The thread count history in the live view: the smallest count in each
 // 5 s step of the last 300 s, plus the current step. The dashboard's
 // thread-growth rule reads it, so a view alone (a recording, the Targets
@@ -210,10 +264,11 @@ inline constexpr std::size_t kThreadCountSteps = 61;
 // that reads the rollups (SQLite) or the HTTP API.
 //
 // Memory: the constructor allocates all storage the datagram path uses, from
-// the limits above and Config::max_live_samples_. Accept(), Drain() and
-// Close() allocate nothing afterwards (tests/collector_allocation_test.cpp
-// checks this). Health() and Snapshot() build JSON for the dashboard and do
-// allocate; they are not part of the datagram path.
+// the limits above and Config::max_live_samples_ (see LiveSampleLimit).
+// Accept(), Drain() and Close() allocate nothing afterwards
+// (tests/collector_allocation_test.cpp checks this). Health() and Snapshot()
+// build JSON for the dashboard and do allocate; they are not part of the
+// datagram path.
 //
 // Monitor does no I/O. It gives each finished row to the RowSink at once.
 class Monitor
@@ -437,25 +492,17 @@ class Monitor
     {
       const auto& thread = threads_[slot];
       const auto& sample = thread.latest_;
-      // Raw samples are in time order, so the last ten seconds are a suffix.
-      // Walk back from the newest sample to where that suffix starts.
-      std::uint32_t begin = kNoNode;
-      for (auto node = thread.raw_last_;
-           node != kNoNode &&
-           !(samples_[node].sample_.monotonic_ < sample.monotonic_ - 10);
-           node = samples_[node].previous_)
-      {
-        begin = node;
-      }
+      // The list holds the last kLiveWindowS seconds and is never empty: it
+      // ends with latest_.
       StateCounts counts;
-      for (auto node = begin; node != kNoNode; node = samples_[node].next_)
+      for (auto node = thread.raw_first_; node != kNoNode;
+           node = samples_[node].next_)
       {
         CountState(counts, samples_[node].sample_.state_);
       }
-      const auto& first = begin != kNoNode ? samples_[begin].sample_ : sample;
-      const double elapsed = sample.monotonic_ - first.monotonic_;
+      const auto& previous = samples_[thread.raw_first_].sample_;
+      const double elapsed = sample.monotonic_ - previous.monotonic_;
       const auto& current = sample.Get();
-      const auto& previous = first.Get();
       const auto rate = [&](std::uint64_t p_now_value,
                             std::uint64_t p_previous_value,
                             double p_scale) -> std::optional<double>
@@ -590,7 +637,8 @@ class Monitor
     // earlier is known. So the thread did not run between last_ran_ and
     // latest_.wall_, and last ran at most one interval before last_ran_.
     double last_ran_{};
-    // The raw history: a list, oldest first, in the Monitor's sample arena.
+    // The samples of the last kLiveWindowS seconds: a list, oldest first, in
+    // the Monitor's sample arena.
     std::uint32_t raw_first_ = kNoNode;
     std::uint32_t raw_last_ = kNoNode;
     std::size_t raw_size_ = 0;
@@ -623,8 +671,7 @@ class Monitor
 
   struct SampleNode
   {
-    Sample sample_;
-    std::uint32_t previous_ = kNoNode;
+    WindowSample sample_;
     std::uint32_t next_ = kNoNode;
   };
 
@@ -799,7 +846,7 @@ class Monitor
     return static_cast<std::size_t>(found - index_.begin());
   }
 
-  // The raw history. Nodes come from samples_ and return to free_node_.
+  // The live window. Nodes come from samples_ and return to free_node_.
   [[nodiscard]] std::uint32_t AllocateNode()
   {
     if (free_node_ != kNoNode)
@@ -815,15 +862,15 @@ class Monitor
     return static_cast<std::uint32_t>(samples_.Size() - 1);
   }
 
-  // Nodes in the sample arena. PruneRaw ends each tick with at most
-  // max(max_live_samples, threads) samples, and a tick adds at most one
+  // Nodes in the sample arena. LimitRaw ends each tick with at most
+  // max(LiveSampleLimit, threads) samples, and a tick adds at most one
   // sample per thread, kMaxTrackedThreads in total. So the arena is never
   // full. (A test that makes max_live_samples_ larger after construction
   // breaks this; the tests only make it smaller.)
   [[nodiscard]] static std::size_t ArenaSize(std::int64_t p_max_live_samples)
   {
     const auto live =
-        static_cast<std::size_t>(std::max<std::int64_t>(p_max_live_samples, 0));
+        static_cast<std::size_t>(LiveSampleLimit(p_max_live_samples));
     return std::max(live, kMaxTrackedThreads) + kMaxTrackedThreads;
   }
 
@@ -831,7 +878,7 @@ class Monitor
   {
     const auto node = AllocateNode();
     assert(node != kNoNode);  // See ArenaSize.
-    samples_[node] = {p_sample, p_thread.raw_last_, kNoNode};
+    samples_[node] = {WindowSample{p_sample}, kNoNode};
     if (p_thread.raw_last_ != kNoNode)
     {
       samples_[p_thread.raw_last_].next_ = node;
@@ -843,17 +890,18 @@ class Monitor
     p_thread.raw_last_ = node;
     ++p_thread.raw_size_;
     ++raw_count_;
+    while (samples_[p_thread.raw_first_].sample_.monotonic_ <
+           p_sample.monotonic_ - kLiveWindowS)
+    {
+      PopRawFront(p_thread);
+    }
   }
 
   void PopRawFront(ThreadState& p_thread) noexcept
   {
     const auto node = p_thread.raw_first_;
     p_thread.raw_first_ = samples_[node].next_;
-    if (p_thread.raw_first_ != kNoNode)
-    {
-      samples_[p_thread.raw_first_].previous_ = kNoNode;
-    }
-    else
+    if (p_thread.raw_first_ == kNoNode)
     {
       p_thread.raw_last_ = kNoNode;
     }
@@ -1070,33 +1118,28 @@ class Monitor
                  std::max(10.0, 3 * interval_);
         });
     RecordThreadCount(wall);
-    PruneRaw(monotonic);
+    LimitRaw();
   }
 
-  void PruneRaw(double p_monotonic)
+  // Shortens every thread's window equally when the target has more samples
+  // than its limit. The live rates then cover less than kLiveWindowS.
+  void LimitRaw() noexcept
   {
+    const auto limit = LiveSampleLimit(config_.max_live_samples_);
+    if (raw_count_ <= limit)
+    {
+      return;
+    }
+    const auto threads =
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(index_.Size()));
+    const auto quota =
+        static_cast<std::size_t>(std::max<std::int64_t>(1, limit / threads));
     for (const auto& [tid, slot] : index_)
     {
       auto& thread = threads_[slot];
-      while (thread.raw_size_ > 0 &&
-             samples_[thread.raw_first_].sample_.monotonic_ < p_monotonic - 600)
+      while (thread.raw_size_ > quota)
       {
         PopRawFront(thread);
-      }
-    }
-    if (raw_count_ > config_.max_live_samples_)
-    {
-      const auto quota = static_cast<std::size_t>(std::max<std::int64_t>(
-          1, config_.max_live_samples_ /
-                 std::max<std::int64_t>(
-                     1, static_cast<std::int64_t>(index_.Size()))));
-      for (const auto& [tid, slot] : index_)
-      {
-        auto& thread = threads_[slot];
-        while (thread.raw_size_ > quota)
-        {
-          PopRawFront(thread);
-        }
       }
     }
   }

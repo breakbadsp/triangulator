@@ -113,8 +113,8 @@ either key, the collector accepts and pins the first valid sender.
 
 The collector keeps each target's monitors, replay recorder, and published
 views in target slots. `max_targets` defaults to 8 and permits 1..64.
-Each slot keeps the full `max_live_samples`; the product of the two is at most
-10,000,000. Hidden sessions
+Each slot keeps up to `max_live_samples` samples from the last 10 seconds; the
+product of the two settings is at most 10,000,000. Hidden sessions
 that await TTGT also use slots. `/api/targets` reports rejected datagrams
 and capacity drops. A target can move between addresses in the sender list.
 Its host and ID remain its key.
