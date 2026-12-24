@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useState, type ReactNode } from "react";
 
 const foldKey = (name: string) => `triangulator:fold:${name}`;
 // Remembered in memory too, so a panel stays closed when storage is blocked.
@@ -18,7 +18,8 @@ function savedChoice(name: string) {
  * A folded panel (details[data-fold]) that keeps the open or closed choice
  * the user last made. Until then, it opens by itself while `autoOpen` is
  * true. It never closes by itself, so the page does not jump while someone
- * reads it.
+ * reads it. `onOpen` runs each time the panel is open after being closed,
+ * also at the start.
  */
 export function Fold({
   name,
@@ -27,6 +28,7 @@ export function Fold({
   autoOpen = false,
   className = "fold",
   summaryClassName = "fold-summary",
+  onOpen,
 }: {
   name: string;
   summary: ReactNode;
@@ -34,9 +36,14 @@ export function Fold({
   autoOpen?: boolean;
   className?: string;
   summaryClassName?: string;
+  onOpen?: () => void;
 }) {
   const [open, setOpen] = useState(() => savedChoice(name) === true);
   if (autoOpen && !open && savedChoice(name) === null) setOpen(true);
+  const opened = useEffectEvent(() => onOpen?.());
+  useEffect(() => {
+    if (open) opened();
+  }, [open]);
   return (
     <details
       className={className}

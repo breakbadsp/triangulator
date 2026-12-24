@@ -109,13 +109,19 @@ async function checkBatch(batch: Batch, judge: Judge, signal: AbortSignal) {
  * first period until it succeeds, or, outside recorded mode, adds newer
  * recordings. One batch runs at a time. It reads only its own requests and
  * never selects, changes or stores an observation.
+ *
+ * Nothing is read until `wanted`: the first period costs about 120 replay
+ * reads. It then stays wanted, because a pause would leave a gap in the
+ * checked recordings.
  */
 export function usePastAssessments({
+  wanted,
   bounds,
   recorded,
   layout,
   pressureScope,
 }: {
+  wanted: boolean;
   bounds: ReplayBounds | null | undefined;
   recorded: boolean;
   layout: MemoryLayout | null;
@@ -159,7 +165,7 @@ export function usePastAssessments({
     else if (plan) run(plan);
   }
   const onBounds = useEffectEvent(() => {
-    if (current.current.busy) return;
+    if (!wanted || current.current.busy) return;
     if (current.current.oldest === null) loadOlder();
     else if (!recorded) {
       const plan = planNewer(current.current, bounds);
@@ -168,7 +174,7 @@ export function usePastAssessments({
   });
   useEffect(() => {
     onBounds();
-  }, [bounds]);
+  }, [bounds, wanted]);
   // Episodes are judged with the pressure scope and the memory layout of the
   // moment, as the Summary is. A new scope, or the first layout, starts the
   // scan again. A later layout id does not: it follows the heap and would

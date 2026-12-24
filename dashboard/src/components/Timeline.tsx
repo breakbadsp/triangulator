@@ -26,6 +26,7 @@ export function Timeline({
   note,
   onInspect,
   onLive,
+  onOpen,
   past,
 }: {
   bounds?: ReplayBounds | null;
@@ -37,6 +38,7 @@ export function Timeline({
     direction?: "at" | "previous" | "next" | "latest",
   ) => void;
   onLive: () => void;
+  onOpen: () => void;
   past: {
     scan: Scan;
     episodes: readonly Episode[];
@@ -88,6 +90,7 @@ export function Timeline({
     <section id="timeline" className="block card">
       <Fold
         name="timeline"
+        onOpen={onOpen}
         summary={
           <Help topic="timeline" sources={["assesshistory"]}>
             <h2>Timeline</h2>

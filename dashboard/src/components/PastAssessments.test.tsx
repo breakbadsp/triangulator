@@ -1,10 +1,11 @@
 // Ports pinned 777cf3a:tests/dashboard_test.js 1194, 1258, 1279, 1314, 1336
 // and 1359, with the mounted page and a collector fetch double.
-import { act, fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "../App";
 import type { LiveResponse, ResourceRow } from "../api/types";
 import { date } from "../lib/format";
+import { PAST } from "../lib/pastAssessments";
 
 type Bounds = { first: number | null; last: number | null };
 interface Collector {
@@ -161,6 +162,7 @@ beforeEach(() => {
   history.replaceState(null, "", "/?target=host%2Fapp");
   sessionStorage.clear();
   localStorage.clear();
+  localStorage.setItem("triangulator:fold:timeline", "open");
   requests = [];
   vi.stubGlobal(
     "fetch",
@@ -797,5 +799,22 @@ describe("past assessments", () => {
     expect(viewing()).toBe(1900);
     expect(storage()).toEqual(saved);
     expect(status()).toMatch(/^Checked 108 recordings/);
+  });
+
+  // Last: a click on the panel is remembered for the rest of this file.
+  test("recordings are read once the Timeline opens, and still after it closes", async () => {
+    localStorage.removeItem("triangulator:fold:timeline");
+    open();
+    await settle();
+    await advance(15000);
+    expect(scanTimes()).toHaveLength(0);
+    const summary = within(byId("timeline")).getByText("Timeline");
+    fireEvent.click(summary);
+    await settle();
+    expect(scanTimes()).toHaveLength(PAST.slots);
+    fireEvent.click(summary);
+    collector.bounds = { first: 1000, last: 1915 };
+    await advance(15000);
+    expect(scanTimes().at(-1)).toBeGreaterThan(1900);
   });
 });
