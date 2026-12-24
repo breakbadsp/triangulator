@@ -540,6 +540,11 @@ class CppCollectorIntegrationTests(unittest.TestCase):
                     self.assertEqual(response.headers["Content-Encoding"], "gzip")
                     self.assertEqual(response.headers["Vary"], "Accept-Encoding")
                     self.assertEqual(gzip.decompress(response.read()), page)
+                # A client that refuses gzip gets the plain page.
+                refusing = urllib.request.Request(base + "/", headers={"Accept-Encoding": "br, gzip;q=0"})
+                with urllib.request.urlopen(refusing, timeout=2) as response:
+                    self.assertIsNone(response.headers["Content-Encoding"])
+                    self.assertEqual(response.read(), page)
                 self.assertEqual(fetch("/api/alert-settings")[0], 404)
                 self.assertEqual(fetch("/api/alert-settings", "POST")[0], 501)
                 self.assertEqual(fetch("/api/history?session=1")[0], 400)

@@ -15,6 +15,7 @@
 #include <format>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -184,6 +185,19 @@ struct Request
   std::string peer_;
 };
 
+// True when an Accept-Encoding header lists plain "gzip", as browsers do. An
+// entry with a weight, such as "gzip;q=0" (refused), gets the page as it is,
+// which every client can read.
+[[nodiscard]] inline bool AcceptsGzip(std::string_view p_header)
+{
+  return std::ranges::any_of(std::views::split(p_header, ','),
+                             [](const auto& p_entry)
+                             {
+                               return TrimSpace(std::string_view{p_entry}) ==
+                                      "gzip";
+                             });
+}
+
 // True for a write request from the dashboard page itself: it carries the
 // X-Triangulator: 1 header, which a plain HTML form or a cross-site page
 // cannot add without a CORS preflight that this server never approves, and
@@ -331,7 +345,7 @@ class DashboardServer
     request.body_ = p_http.body;
     request.dashboard_write_ = p_http.get_header_value("X-Triangulator") == "1";
     request.accepts_gzip_ =
-        p_http.get_header_value("Accept-Encoding").contains("gzip");
+        AcceptsGzip(p_http.get_header_value("Accept-Encoding"));
     request.origin_ = p_http.get_header_value("Origin");
     request.host_ = p_http.get_header_value("Host");
     request.if_match_ = p_http.get_header_value("If-Match");
