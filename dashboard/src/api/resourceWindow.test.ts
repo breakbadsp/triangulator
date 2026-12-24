@@ -73,6 +73,25 @@ test("repeated reads ask only for the newest samples and give the whole range", 
   }
 });
 
+test.each([5, 60])(
+  "with a steady clock, a read every %i s asks for the whole day once",
+  async (poll) => {
+    const times = every(2, 1_000_000, 1_086_400);
+    const { asked } = collector(times);
+    const read = resourceWindow(86_400);
+    for (let end = 1_086_400; end <= 1_087_000; end += poll) {
+      times.push(...every(2, (times.at(-1) ?? 0) + 2, end));
+      await read(signal, end);
+    }
+    const spans = asked.map(
+      (query) => Number(query.get("end")) - Number(query.get("start")),
+    );
+    expect(spans[0]).toBe(86_400);
+    // The overlap, up to two buckets of 87 s, and one poll.
+    expect(Math.max(...spans.slice(1))).toBeLessThan(90 + 2 * 87 + poll);
+  },
+);
+
 test("a reply that is incomplete or a quiet time reads the whole range next", async () => {
   const times = every(2, 1000, 1900);
   const { asked, faults } = collector(times);
@@ -89,10 +108,10 @@ test("a reply that is incomplete or a quiet time reads the whole range next", as
   // The sampler clock went back: the new samples are before the newest one.
   times.push(1803, 1805);
   await read(signal, 1915);
-  await read(signal, 1939);
+  await read(signal, 1940);
   expect(start()).toBe(1812);
-  const points = await read(signal, 1940);
-  expect(start()).toBe(1040);
+  const points = await read(signal, 1945);
+  expect(start()).toBe(1045);
   expect(points.map((point) => point.t)).toContain(1805);
 });
 

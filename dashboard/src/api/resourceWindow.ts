@@ -13,8 +13,8 @@ const OVERLAP_S = 90;
  *
  * After the sampler clock is set back, new samples are older than the newest
  * kept one. A small step stays in the overlap. During a larger one nothing
- * newer arrives, and `QUIET_S` seconds of that read the whole range again, as
- * an incomplete reply does.
+ * newer arrives, and after `QUIET_S` seconds of that the next read is whole, as
+ * after an incomplete reply.
  */
 export function resourceWindow(range: number) {
   let held: {
@@ -32,7 +32,6 @@ export function resourceWindow(range: number) {
     const kept =
       held &&
       newest &&
-      end - held.changedAt < QUIET_S &&
       held.start <= start &&
       newest.t >= start &&
       newest.t <= end
@@ -65,10 +64,11 @@ export function resourceWindow(range: number) {
     const last = read.at(-1);
     const same = last?.t === newest?.t && last?.samples === newest?.samples;
     const changedAt = kept && same ? kept.changedAt : end;
+    const complete = !reply.truncated && !reply.read_error;
     held =
-      reply.truncated || reply.read_error
-        ? null
-        : { points, start, bucket: reply.bucket_s, changedAt };
+      complete && end - changedAt < QUIET_S
+        ? { points, start, bucket: reply.bucket_s, changedAt }
+        : null;
     return points;
   };
 }
