@@ -13,6 +13,7 @@
 #include <cmath>
 #include <expected>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -168,6 +169,18 @@ inline constexpr unsigned char kDashboardHtmlGzip[] = {
     return std::nullopt;
   }
   return value;
+}
+
+// The number in one query parameter: p_default when it is absent, and NaN when
+// it is not a number.
+[[nodiscard]] inline double QueryNumber(std::string_view p_query,
+                                        std::string_view p_name,
+                                        double p_default)
+{
+  const auto text = QueryValue(p_query, p_name);
+  return text ? PythonFloat(*text).value_or(
+                    std::numeric_limits<double>::quiet_NaN())
+              : p_default;
 }
 
 struct Request
@@ -806,28 +819,22 @@ class DashboardServer
   void Resources(httplib::Response& p_response, const Request& p_request,
                  const StoredTarget& p_target)
   {
-    const auto end_text = QueryValue(p_request.query_, "end");
-    const auto end = end_text ? PythonFloat(*end_text) : WallNow();
-    const auto start_text = QueryValue(p_request.query_, "start");
-    const auto start = start_text ? PythonFloat(*start_text)
-                       : end      ? std::optional{*end - 900}
-                                  : std::nullopt;
-    const auto bucket_text = QueryValue(p_request.query_, "bucket");
-    const auto least_bucket =
-        bucket_text ? PythonFloat(*bucket_text) : std::optional{1.0};
-    if (!start || !end || !least_bucket || !std::isfinite(*start) ||
-        !std::isfinite(*end) || !std::isfinite(*least_bucket) ||
-        !(0 <= *start && *start <= *end && *end <= 253402214400.0) ||
-        *end - *start > static_cast<double>(config_.retention_days_) * 86400)
+    const double end = QueryNumber(p_request.query_, "end", WallNow());
+    const double start = QueryNumber(p_request.query_, "start", end - 900);
+    const double least_bucket = QueryNumber(p_request.query_, "bucket", 1);
+    if (!std::isfinite(start) || !std::isfinite(end) ||
+        !std::isfinite(least_bucket) ||
+        !(0 <= start && start <= end && end <= 253402214400.0) ||
+        end - start > static_cast<double>(config_.retention_days_) * 86400)
     {
       Respond(p_response, 400, R"({"error":"a valid time range is required"})",
               "application/json");
       return;
     }
     const double bucket =
-        std::max({1.0, *least_bucket, std::ceil((*end - *start) / 1000)});
+        std::max({1.0, least_bucket, std::ceil((end - start) / 1000)});
     auto history = collector::ResourceHistory(
-        config_.data_dir_, *start, *end, bucket, 200'000, p_target.filter_);
+        config_.data_dir_, start, end, bucket, 200'000, p_target.filter_);
     std::string body = R"({"rows":)" + std::move(history.rows_);
     body += R"(,"bucket_s":)";
     DumpDouble(bucket, body);
