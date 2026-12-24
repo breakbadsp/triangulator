@@ -10,10 +10,11 @@
   --grid: #e8edf4;
   --axis: #bdc9d9;
   --line: #dce3ed;
-  --accent: #2a78d6;
-  --accent-ink: #1c5cab;
-  --accent-wash: rgba(42, 120, 214, 0.12);
-  --series-1: #2a78d6;
+  --accent: #34c78b;
+  --accent-ink: #168759;
+  --accent-cta-text: #052417;
+  --accent-wash: rgba(52, 199, 139, 0.16);
+  --series-1: #22a872;
   --series-2: #eb6834;
   --series-3: #0f8f68;
   --good: #16834b;
@@ -57,10 +58,11 @@
     --grid: #1e1e22;
     --axis: #41516a;
     --line: #242428;
-    --accent: #3987e5;
-    --accent-ink: #86b6ef;
-    --accent-wash: rgba(57, 135, 229, 0.16);
-    --series-1: #3987e5;
+    --accent: #5ce0a8;
+    --accent-ink: #5ce0a8;
+    --accent-cta-text: #062115;
+    --accent-wash: rgba(92, 224, 168, 0.16);
+    --series-1: #5ce0a8;
     --series-2: #d95926;
     --series-3: #1fb386;
     --good-ink: #69dba0;
@@ -102,10 +104,11 @@
   --grid: #1e1e22;
   --axis: #41516a;
   --line: #242428;
-  --accent: #3987e5;
-  --accent-ink: #86b6ef;
-  --accent-wash: rgba(57, 135, 229, 0.16);
-  --series-1: #3987e5;
+  --accent: #5ce0a8;
+  --accent-ink: #5ce0a8;
+  --accent-cta-text: #062115;
+  --accent-wash: rgba(92, 224, 168, 0.16);
+  --series-1: #5ce0a8;
   --series-2: #d95926;
   --series-3: #1fb386;
   --good-ink: #69dba0;
@@ -219,7 +222,71 @@ select:focus-visible,
 button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-cta-text);
+}
+
+/* Silicon Die Floorplan — Clock-Cycle Repack (900ms / 50ms stagger) */
+.silicon-die {
+  display: block;
+  flex: none;
+  overflow: visible;
+}
+.silicon-die .die-blk {
+  transition-property: transform, fill;
+  transition-duration: 900ms, 900ms;
+  transition-timing-function: cubic-bezier(0.19, 1, 0.22, 1), ease;
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform;
+}
+.silicon-die .die-core {
+  transition-delay: 0ms;
+}
+.silicon-die .die-sram {
+  transition-delay: 50ms;
+}
+.silicon-die .die-ctrl {
+  transition-delay: 100ms;
+}
+.silicon-die .die-io2 {
+  transition-delay: 150ms;
+}
+.silicon-die .die-io1 {
+  transition-delay: 200ms;
+}
+.silicon-die:hover .die-core,
+.brand-anchor:hover .silicon-die .die-core {
+  transform: translate(9.5px, 9.5px);
+  fill: #5ce0a8;
+}
+.silicon-die:hover .die-sram,
+.brand-anchor:hover .silicon-die .die-sram {
+  transform: translate(-14.5px, -9px);
+  fill: #34c78b;
+}
+.silicon-die:hover .die-ctrl,
+.brand-anchor:hover .silicon-die .die-ctrl {
+  transform: translate(-14.5px, 15px);
+  fill: #ffffff;
+}
+.silicon-die:hover .die-io2,
+.brand-anchor:hover .silicon-die .die-io2 {
+  transform: translate(2px, -14.5px);
+  fill: #185c42;
+}
+.silicon-die:hover .die-io1,
+.brand-anchor:hover .silicon-die .die-io1 {
+  transform: translate(16.5px, -14.5px);
+  fill: #7bf0be;
+}
+@media (prefers-reduced-motion: reduce) {
+  .silicon-die .die-blk {
+    transition: none;
+  }
+  .silicon-die:hover .die-blk,
+  .brand-anchor:hover .silicon-die .die-blk {
+    transform: none;
+  }
 }
 
 .topbar {
