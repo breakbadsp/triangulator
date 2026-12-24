@@ -7,6 +7,7 @@ import type { Page } from "../page";
 
 import { backHref } from "../lib/fleet";
 import { viewTargetName } from "../lib/target";
+import { SiliconDieLogo } from "./SiliconDieLogo";
 
 type Theme = "auto" | "light" | "dark";
 function readTheme(): Theme {
@@ -102,6 +103,7 @@ export function TopBar({
 
   return (
     <div className="topbar-inner">
+      <SiliconDieLogo size={20} />
       {page.kind === "target" && (
         <a
           id="fleet-back"

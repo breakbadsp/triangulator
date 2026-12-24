@@ -105,3 +105,15 @@ test("theme changes still apply when storage is blocked", () => {
   fireEvent.change(theme, { target: { value: "light" } });
   expect(document.documentElement.dataset.theme).toBe("light");
 });
+
+test("renders the decorative Silicon Die brand mark as the topbar left anchor", () => {
+  const { container } = render(
+    <TopBar page={{ kind: "fleet" }} targets={[target]} />,
+  );
+  const logo = container.querySelector(".topbar-inner > svg.silicon-die");
+  expect(logo).not.toBeNull();
+  expect(logo?.getAttribute("aria-hidden")).toBe("true");
+  expect(logo?.getAttribute("width")).toBe("20");
+  expect(logo?.getAttribute("height")).toBe("20");
+  expect(logo?.querySelectorAll(".die-blk")).toHaveLength(5);
+});
