@@ -7,7 +7,7 @@ const unknownCoverage = {
   completeness: "unknown",
   gaps: [
     "The store does not retain recording coverage, packet loss, access, or throttle history. An empty list does not prove that no issue occurred.",
-    "Timeline contains first, worst, and last observations, not every sample. End time is the last finding, not a confirmed recovery time. Open means active at the last scan.",
+    "Timeline contains first, worst, and last observations, not every sample. End time is the last finding; state distinguishes open, recovered, process_ended, and stale (no newer recording).",
     "Only the thread identified by the stored rule is available; contributor ranking is not stored.",
   ],
 };
@@ -111,12 +111,19 @@ function incident(row: Record<string, unknown>) {
     typeof row.count !== "number"
   )
     throw new ToolError("The incident store contains an unreadable incident.");
+  const open = row.active === 1;
+  const state = open
+    ? "open"
+    : typeof row.close_reason === "string" && row.close_reason
+      ? row.close_reason
+      : "closed";
   return {
     id: row.id,
     target: row.target,
     start: row.first,
-    end: row.active === 1 ? null : row.last,
-    open: row.active === 1,
+    end: open ? null : row.last,
+    open,
+    state,
     last_observed: row.last,
     kind: raw.type,
     severity: raw.level,
@@ -162,6 +169,7 @@ export function listIncidents(
         start,
         end,
         open,
+        state,
         last_observed,
         kind,
         severity,
@@ -173,6 +181,7 @@ export function listIncidents(
         start,
         end,
         open,
+        state,
         last_observed,
         kind,
         severity,

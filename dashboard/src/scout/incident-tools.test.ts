@@ -286,3 +286,35 @@ test("limits lists to 20 findings and 16 KiB, bounds full evidence, and reports 
     ).error,
   ).toContain("not found");
 });
+
+test("reports incident lifecycle state for open, recovered, and stale incidents", () => {
+  const { data, path, store, put, base } = fixture();
+  put(10, 99, 1);
+  put(11, 0, 1); // recovered
+  put(20, 99, 2); // still active at base+20
+  scanPass(data, store, -1, () => {}, base + 25);
+  const firstPass = result(listIncidents(path, windowFor(base)));
+  expect(
+    firstPass.incidents.map((item) => [
+      item.start,
+      (item as { open?: boolean }).open,
+      (item as { state?: string }).state,
+    ]),
+  ).toEqual([
+    [base + 20, true, "open"],
+    [base + 10, false, "recovered"],
+  ]);
+  // After >120s without new snapshots, the second incident transitions to stale
+  scanPass(data, store, -1, () => {}, base + 200);
+  const secondPass = result(listIncidents(path, windowFor(base)));
+  expect(
+    secondPass.incidents.map((item) => [
+      item.start,
+      (item as { open?: boolean }).open,
+      (item as { state?: string }).state,
+    ]),
+  ).toEqual([
+    [base + 20, false, "stale"],
+    [base + 10, false, "recovered"],
+  ]);
+});

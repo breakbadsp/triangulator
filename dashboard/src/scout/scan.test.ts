@@ -393,3 +393,172 @@ test("migrates an existing store without losing cursor progress or incident cont
   store.close();
   db.close();
 });
+
+test("skips replay day files strictly older than the target cursor UTC day", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-skip-"));
+  dirs.push(dir);
+  const replay = join(dir, "replay");
+  mkdirSync(replay, { recursive: true });
+  const base = Date.parse("2026-10-29T12:00:00Z") / 1000;
+  // Unreadable/corrupt old day file: if scanPass opens it, it logs an error.
+  writeFileSync(join(replay, "2026-10-27.sqlite3"), "not a sqlite database");
+  writeFileSync(join(replay, "2026-10-28.sqlite3"), "not a sqlite database");
+  const current = new DatabaseSync(join(replay, "2026-10-29.sqlite3"));
+  current.exec(
+    "CREATE TABLE process_snapshot(ts REAL PRIMARY KEY,snapshot TEXT)",
+  );
+  current.prepare("INSERT INTO process_snapshot VALUES(?,?)").run(
+    base + 10,
+    JSON.stringify({
+      recorded_at: base + 10,
+      health: {
+        session: "s",
+        pid: 9,
+        last_seen: base + 10,
+        sample_interval_ms: 1000,
+      },
+      threads: [
+        {
+          tid: 9,
+          name: "worker",
+          generation: 1,
+          last_sample: base + 10,
+          state: "running",
+          cpu_pct: 99,
+          run_delay_pct: 0,
+        },
+      ],
+    }),
+  );
+  const store = openIncidentStore(join(dir, "scout/incidents.sqlite3"));
+  store.prepare("INSERT INTO cursor VALUES('legacy',?,'legacy')").run(base);
+  const logs: string[] = [];
+  scanPass(dir, store, -1, (line) => logs.push(line));
+  expect(logs).toEqual([]);
+  expect(store.prepare("SELECT ts FROM cursor").get()?.ts).toBe(base + 10);
+  expect(store.prepare("SELECT count(*) AS n FROM incident").get()?.n).toBe(1);
+  store.close();
+  current.close();
+});
+
+test("keeps highest-magnitude observation at the same severity rank across passes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-peak-"));
+  dirs.push(dir);
+  const replay = join(dir, "replay");
+  mkdirSync(replay, { recursive: true });
+  const db = new DatabaseSync(join(replay, "2026-10-29.sqlite3"));
+  db.exec("CREATE TABLE process_snapshot(ts REAL PRIMARY KEY,snapshot TEXT)");
+  const putFd = (at: number, open: number) =>
+    db.prepare("INSERT INTO process_snapshot VALUES(?,?)").run(
+      at,
+      JSON.stringify({
+        recorded_at: at,
+        health: {
+          session: "s",
+          pid: 9,
+          last_seen: at,
+          sample_interval_ms: 1000,
+        },
+        threads: [],
+        resources: {
+          available: true,
+          stale: false,
+          updated: at,
+          fds: { open, soft_limit: 300 },
+        },
+      }),
+    );
+  const base = Date.parse("2026-10-29T12:00:00Z") / 1000;
+  putFd(base + 1, 276); // 92% critical
+  putFd(base + 2, 300); // 100% critical (peak!)
+  putFd(base + 3, 285); // 95% critical
+  const store = openIncidentStore(join(dir, "scout/incidents.sqlite3"));
+  scanPass(dir, store, -1);
+  const row = store.prepare("SELECT detail,peak,count FROM incident").get();
+  const parsed = JSON.parse(String(row?.detail)) as {
+    at: number;
+    item: { title: string; detail: string };
+  };
+  expect(row?.count).toBe(3);
+  expect(row?.peak).toBe(100);
+  expect(parsed.at).toBe(base + 2);
+  expect(parsed.item.title).toBe("100% of file descriptors in use");
+  expect(parsed.item.detail).toContain("300 of 300");
+  store.close();
+  db.close();
+});
+
+test("closes terminal exit events immediately and marks stale active incidents closed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-life-"));
+  dirs.push(dir);
+  const replay = join(dir, "replay");
+  mkdirSync(replay, { recursive: true });
+  const db = new DatabaseSync(join(replay, "2026-10-29.sqlite3"));
+  db.exec("CREATE TABLE process_snapshot(ts REAL PRIMARY KEY,snapshot TEXT)");
+  const base = Date.parse("2026-10-29T12:00:00Z") / 1000;
+  // Snapshot 1: active CPU spin
+  db.prepare("INSERT INTO process_snapshot VALUES(?,?)").run(
+    base,
+    JSON.stringify({
+      recorded_at: base,
+      health: {
+        session: "s1",
+        pid: 9,
+        last_seen: base,
+        sample_interval_ms: 1000,
+      },
+      threads: [
+        {
+          tid: 9,
+          name: "worker",
+          generation: 1,
+          last_sample: base,
+          state: "running",
+          cpu_pct: 99,
+          run_delay_pct: 0,
+        },
+      ],
+    }),
+  );
+  const store = openIncidentStore(join(dir, "scout/incidents.sqlite3"));
+  scanPass(dir, store, -1, () => {}, base + 5);
+  expect(
+    store.prepare("SELECT active,close_reason FROM incident").get(),
+  ).toEqual({ active: 1, close_reason: null });
+
+  // After >120s with no new snapshots, the orphaned active incident closes as stale.
+  scanPass(dir, store, -1, () => {}, base + 180);
+  expect(
+    store.prepare("SELECT active,close_reason FROM incident").get(),
+  ).toEqual({ active: 0, close_reason: "stale" });
+
+  // Snapshot 2: recorded process exit must not remain active=1 forever.
+  db.prepare("INSERT INTO process_snapshot VALUES(?,?)").run(
+    base + 200,
+    JSON.stringify({
+      recorded_at: base + 200,
+      health: {
+        session: "s2",
+        pid: 0,
+        last_seen: base + 200,
+        target_absent: true,
+        sample_interval_ms: 1000,
+      },
+      threads: [],
+      exit: {
+        pid: 9,
+        name: "app",
+        ended_at: base + 199,
+        reason: "exit",
+        next_session: "s2",
+      },
+    }),
+  );
+  scanPass(dir, store, -1, () => {}, base + 202);
+  const exitRow = store
+    .prepare("SELECT active,close_reason FROM incident WHERE first=?")
+    .get(base + 200);
+  expect(exitRow).toEqual({ active: 0, close_reason: "process_ended" });
+  store.close();
+  db.close();
+});
