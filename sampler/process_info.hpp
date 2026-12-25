@@ -224,9 +224,10 @@ class ProcessInfoProbe
     process_wire::Packet packet;
     packet.pid_ = static_cast<std::uint32_t>(p_pid);
     packet.process_start_ = p_starttime;
+    static const long kTicksPerSecond = ::sysconf(_SC_CLK_TCK);
     packet.started_wall_ns_ =
-        StartedWallNs(p_starttime, ::sysconf(_SC_CLK_TCK),
-                      ClockNow(CLOCK_REALTIME), ClockNow(CLOCK_BOOTTIME));
+        StartedWallNs(p_starttime, kTicksPerSecond, ClockNow(CLOCK_REALTIME),
+                      ClockNow(CLOCK_BOOTTIME));
     ReadCommandLine(p_pid, packet);
     ReadLink(FixedString{"/proc/{}/exe", p_pid}.CStr(), packet, true);
     ReadLink(FixedString{"/proc/{}/cwd", p_pid}.CStr(), packet, false);
@@ -317,8 +318,9 @@ class ProcessInfoProbe
   }
 
   // Large enough for a /proc/PID/status with many supplementary groups, and
-  // for a path (PATH_MAX is 4,096).
-  std::array<char, 8192> buffer_{};
+  // for a path (PATH_MAX is 4,096). Uninitialized on purpose: only bytes
+  // written by pread/readlink are read.
+  std::array<char, 8192> buffer_;
 };
 
 // The checks below make the compiler run the helpers on fixed input.

@@ -159,71 +159,133 @@ struct DescriptorLimits
   return result;
 }
 
+// Parses a "1234 kB" value right after the colon on a /proc status/meminfo
+// line, returning bytes.
+[[nodiscard]] constexpr std::optional<std::uint64_t> ParseKilobytesValue(
+    std::string_view p_rest)
+{
+  const auto kilobytes = ParseNumber<std::uint64_t>(NextToken(p_rest));
+  if (kilobytes && NextToken(p_rest) == "kB" &&
+      *kilobytes <= std::numeric_limits<std::uint64_t>::max() / 1024)
+  {
+    return *kilobytes * 1024;
+  }
+  return std::nullopt;
+}
+
 // A "Key:   1234 kB" line of /proc/PID/status, in bytes.
 [[nodiscard]] constexpr std::optional<std::uint64_t> FindKilobytes(
     std::string_view p_text, std::string_view p_key)
 {
   std::optional<std::uint64_t> result;
-  ForEachLine(
-      p_text,
-      [&](std::string_view p_line)
-      {
-        if (result || !p_line.starts_with(p_key) ||
-            p_line.size() == p_key.size() || p_line[p_key.size()] != ':')
-        {
-          return;
-        }
-        auto rest = p_line.substr(p_key.size() + 1);
-        const auto kilobytes = ParseNumber<std::uint64_t>(NextToken(rest));
-        if (kilobytes && NextToken(rest) == "kB" &&
-            *kilobytes <= std::numeric_limits<std::uint64_t>::max() / 1024)
-        {
-          result = *kilobytes * 1024;
-        }
-      });
+  ForEachLine(p_text,
+              [&](std::string_view p_line)
+              {
+                if (result || !p_line.starts_with(p_key) ||
+                    p_line.size() == p_key.size() ||
+                    p_line[p_key.size()] != ':')
+                {
+                  return;
+                }
+                result = ParseKilobytesValue(p_line.substr(p_key.size() + 1));
+              });
   return result;
 }
 
-// The process memory fields of /proc/PID/status, in bytes. A missing line
-// stays unavailable.
+// The process memory fields of /proc/PID/status, in bytes, in a single pass.
+// A missing line stays unavailable.
 constexpr void ParseProcessMemory(std::string_view p_text,
                                   resource_wire::SummaryValues& p_summary)
 {
   using resource_wire::Field;
-  const auto store = [&](std::string_view p_key, std::size_t p_field)
+  constexpr std::array<std::pair<std::string_view, std::size_t>, 10> kKeys{{
+      {"VmRSS", Field("rss_bytes")},
+      {"RssAnon", Field("rss_anon_bytes")},
+      {"RssFile", Field("rss_file_bytes")},
+      {"RssShmem", Field("rss_shmem_bytes")},
+      {"VmHWM", Field("rss_peak_bytes")},
+      {"VmSwap", Field("swap_bytes")},
+      {"VmSize", Field("vm_size_bytes")},
+      {"VmData", Field("vm_data_bytes")},
+      {"VmStk", Field("vm_stack_bytes")},
+      {"VmExe", Field("vm_exe_bytes")},
+  }};
+  for (const auto& [key, field] : kKeys)
   {
-    p_summary[p_field] =
-        FindKilobytes(p_text, p_key).value_or(resource_wire::kUnavailable);
-  };
-  store("VmRSS", Field("rss_bytes"));
-  store("RssAnon", Field("rss_anon_bytes"));
-  store("RssFile", Field("rss_file_bytes"));
-  store("RssShmem", Field("rss_shmem_bytes"));
-  store("VmHWM", Field("rss_peak_bytes"));
-  store("VmSwap", Field("swap_bytes"));
-  store("VmSize", Field("vm_size_bytes"));
-  store("VmData", Field("vm_data_bytes"));
-  store("VmStk", Field("vm_stack_bytes"));
-  store("VmExe", Field("vm_exe_bytes"));
+    p_summary[field] = resource_wire::kUnavailable;
+  }
+  std::array<bool, kKeys.size()> seen{};
+  ForEachLine(p_text,
+              [&](std::string_view p_line)
+              {
+                const auto colon = p_line.find(':');
+                if (colon == std::string_view::npos)
+                {
+                  return;
+                }
+                const auto key = p_line.substr(0, colon);
+                if (key.size() < 5 || (key[0] != 'V' && key[0] != 'R'))
+                {
+                  return;
+                }
+                for (std::size_t index = 0; index < kKeys.size(); ++index)
+                {
+                  if (!seen[index] && key == kKeys[index].first)
+                  {
+                    if (const auto bytes =
+                            ParseKilobytesValue(p_line.substr(colon + 1)))
+                    {
+                      p_summary[kKeys[index].second] = *bytes;
+                      seen[index] = true;
+                    }
+                    return;
+                  }
+                }
+              });
 }
 
-// The host memory fields of /proc/meminfo, in bytes. A missing line stays
-// unavailable.
+// The host memory fields of /proc/meminfo, in bytes, in a single pass.
+// A missing line stays unavailable.
 constexpr void ParseHostMemory(std::string_view p_text,
                                resource_wire::SummaryValues& p_summary)
 {
   using resource_wire::Field;
-  const auto store = [&](std::string_view p_key, std::size_t p_field)
+  constexpr std::array<std::pair<std::string_view, std::size_t>, 6> kKeys{{
+      {"MemTotal", Field("host_mem_total_bytes")},
+      {"MemAvailable", Field("host_mem_available_bytes")},
+      {"MemFree", Field("host_mem_free_bytes")},
+      {"Cached", Field("host_mem_cached_bytes")},
+      {"SwapTotal", Field("host_swap_total_bytes")},
+      {"SwapFree", Field("host_swap_free_bytes")},
+  }};
+  for (const auto& [key, field] : kKeys)
   {
-    p_summary[p_field] =
-        FindKilobytes(p_text, p_key).value_or(resource_wire::kUnavailable);
-  };
-  store("MemTotal", Field("host_mem_total_bytes"));
-  store("MemAvailable", Field("host_mem_available_bytes"));
-  store("MemFree", Field("host_mem_free_bytes"));
-  store("Cached", Field("host_mem_cached_bytes"));
-  store("SwapTotal", Field("host_swap_total_bytes"));
-  store("SwapFree", Field("host_swap_free_bytes"));
+    p_summary[field] = resource_wire::kUnavailable;
+  }
+  std::array<bool, kKeys.size()> seen{};
+  ForEachLine(p_text,
+              [&](std::string_view p_line)
+              {
+                const auto colon = p_line.find(':');
+                if (colon == std::string_view::npos)
+                {
+                  return;
+                }
+                const auto key = p_line.substr(0, colon);
+                for (std::size_t index = 0; index < kKeys.size(); ++index)
+                {
+                  if (!seen[index] && key == kKeys[index].first)
+                  {
+                    if (const auto bytes =
+                            ParseKilobytesValue(p_line.substr(colon + 1)))
+                    {
+                      p_summary[kKeys[index].second] = *bytes;
+                      seen[index] = true;
+                    }
+                    return;
+                  }
+                }
+              });
 }
 
 // A cgroup file holding one number or "max". "max" means no limit, which has

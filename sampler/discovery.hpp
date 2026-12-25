@@ -173,9 +173,12 @@ class Discovery final
   [[nodiscard]] std::expected<bool, int> Scan(const Config& p_config,
                                               Nanoseconds p_now)
   {
-    for (const auto& name : p_config.process_names_)
+    if (Free() != nullptr)
     {
-      AddWaiting(p_config, name);
+      for (const auto& name : p_config.process_names_)
+      {
+        AddWaiting(p_config, name);
+      }
     }
     if (!directory_)
     {
@@ -304,8 +307,9 @@ class Discovery final
   Nanoseconds next_pass_{0};
   std::uint32_t pass_excluded_ = 0;
   std::uint32_t excluded_ = 0;
-  // A whole /proc/PID/stat line, as FindTarget reads it.
-  std::array<char, 4096> buffer_{};
+  // A whole /proc/PID/stat line, as FindTarget reads it. Uninitialized on
+  // purpose: ReadAtStart only exposes bytes written by pread.
+  std::array<char, 4096> buffer_;
 
   static void Release(DiscoverySlot& p_slot, std::uint8_t p_ticks)
   {
@@ -324,12 +328,46 @@ class Discovery final
     return false;
   }
 
-  // Reads one /proc/PID/stat line, which has the name and the start time, and
-  // makes the process a candidate when a rule selects it. Error: errno when
-  // descriptors ran out.
+  // Examines one PID. For non-tracked PIDs (almost every process on the host),
+  // reads /proc/PID/comm first to avoid the kernel's thread-group stat walk
+  // (do_task_stat(whole=1)) and full 39-field ParseStat(), opening
+  // /proc/PID/stat only for tracked PIDs or matching candidates.
+  // Error: errno when descriptors ran out.
   [[nodiscard]] std::expected<void, int> Examine(const Config& p_config,
                                                  int p_pid)
   {
+    DiscoverySlot* tracked = nullptr;
+    for (auto& slot : Used())
+    {
+      if (slot.state_ != SlotState::Free && slot.identity_.pid_ == p_pid)
+      {
+        tracked = &slot;
+        break;
+      }
+    }
+    if (tracked == nullptr)
+    {
+      const auto comm_fd =
+          OpenReadonly(FixedString{"/proc/{}/comm", p_pid}.CStr());
+      if (!comm_fd && DescriptorsExhausted(errno))
+      {
+        return std::unexpected(errno);
+      }
+      const auto comm_text = ReadAtStart(comm_fd, buffer_);
+      if (!comm_text)
+      {
+        return {};
+      }
+      auto comm = *comm_text;
+      if (comm.ends_with('\n'))
+      {
+        comm.remove_suffix(1);
+      }
+      if (comm.empty() || Selection(p_config, comm) == 0)
+      {
+        return {};
+      }
+    }
     const auto descriptor =
         OpenReadonly(FixedString{"/proc/{}/stat", p_pid}.CStr());
     if (!descriptor && DescriptorsExhausted(errno))
@@ -346,21 +384,17 @@ class Discovery final
     const auto name = Text(stat->name_);
     const auto selection =
         name.empty() ? std::uint8_t{0} : Selection(p_config, name);
-    for (auto& slot : Used())
+    if (tracked != nullptr)
     {
-      if (slot.state_ == SlotState::Free || slot.identity_.pid_ != p_pid)
+      if (tracked->state_ == SlotState::Running && alive &&
+          identity == tracked->identity_)
       {
-        continue;
-      }
-      if (slot.state_ == SlotState::Running && alive &&
-          identity == slot.identity_)
-      {
-        slot.name_ = {};
-        std::ranges::copy(name, slot.name_.begin());
-        slot.selection_ = selection;
+        tracked->name_ = {};
+        std::ranges::copy(name, tracked->name_.begin());
+        tracked->selection_ = selection;
         if (selection == 0)
         {
-          Release(slot, kReleaseTicks);
+          Release(*tracked, kReleaseTicks);
         }
       }
       return {};

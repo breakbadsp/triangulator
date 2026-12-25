@@ -3017,6 +3017,149 @@ void TestUncertainIdentity()
   std::filesystem::remove_all(root);
 }
 
+// FindTarget reads /proc/PID/task/PID/stat first to avoid the kernel's
+// thread-group stat walk, and falls back to /proc/PID/stat when the main
+// thread is zombie or missing (e.g. pthread_exit on the leader).
+void TestFindTargetTaskFallback()
+{
+  char root[] = "/tmp/find-target-task-XXXXXX";
+  Require(::mkdtemp(root) != nullptr, "task fallback fixture directory");
+  const auto write_file =
+      [](const std::string& p_path, const std::string& p_text)
+  {
+    std::filesystem::create_directories(
+        std::filesystem::path{p_path}.parent_path());
+    std::ofstream{p_path} << p_text;
+  };
+  // PID 20: live task/20/stat without /20/stat proves fast path ran.
+  write_file(std::format("{}/20/task/20/stat", root),
+             FakeStat(20, "fast", 'S', 88));
+  const auto fast = FindTarget(20, root);
+  Require(fast && *fast && (*fast)->starttime_ == 88,
+          "FindTarget fast path reads task/PID/stat");
+  // PID 21: zombie main thread (pthread_exit) with live thread group.
+  write_file(std::format("{}/21/task/21/stat", root),
+             FakeStat(21, "leader", 'Z', 99));
+  write_file(std::format("{}/21/stat", root), FakeStat(21, "leader", 'S', 99));
+  const auto leader_exited = FindTarget(21, root);
+  Require(leader_exited && *leader_exited && (*leader_exited)->starttime_ == 99,
+          "FindTarget falls back to /proc/PID/stat when main thread is zombie");
+  // PID 22: both main thread and thread group are zombie -> gone.
+  write_file(std::format("{}/22/task/22/stat", root),
+             FakeStat(22, "dead", 'Z', 55));
+  write_file(std::format("{}/22/stat", root), FakeStat(22, "dead", 'Z', 55));
+  const auto dead = FindTarget(22, root);
+  Require(dead && !*dead, "zombie process is gone");
+  std::filesystem::remove_all(root);
+}
+
+// One shared MemoryProbe must isolate per-target MemoryTargetState across
+// targets and across Cancel().
+void TestSharedMemoryStateIsolation()
+{
+  const int pid = ::getpid();
+  MemoryProbe probe;
+  MemoryTargetState first;
+  MemoryTargetState second;
+  probe.Start(pid, false, first);
+  const auto first_full =
+      probe.Continue(ClockNow(CLOCK_MONOTONIC) + 10s, first);
+  Require(first_full && !first_full->regions_.empty() &&
+              !first.next_reads_maps_ && second.next_reads_maps_,
+          "first target full read flips only its own state");
+  probe.Start(pid, false, second);
+  const auto second_full =
+      probe.Continue(ClockNow(CLOCK_MONOTONIC) + 10s, second);
+  Require(
+      second_full && !second_full->regions_.empty() && !second.next_reads_maps_,
+      "second target full read succeeds on the same probe");
+  // Start a deferred scan on first (summary-only), then cancel and verify
+  // second's state and next scan stay intact.
+  probe.Start(pid, false, first);
+  probe.Cancel();
+  Require(!probe.Busy() && first.next_reads_maps_,
+          "cancel clears busy flag on shared probe");
+  probe.Start(pid, false, second);
+  const auto second_summary =
+      probe.Continue(ClockNow(CLOCK_MONOTONIC) + 10s, second);
+  Require(second_summary && second_summary->regions_.empty() &&
+              second.next_reads_maps_,
+          "second target alternates cleanly after cancel on first");
+}
+
+// KernelLog::Note skips TID sort/merge when no threads were added, while
+// still tracking thread renames in a nested PID namespace.
+void TestKernelLogNoteSkipAndNestedNames()
+{
+  KernelLogScratch scratch;
+  KernelLog log;
+  RateLimitedLogger logger;
+  char root[] = "/tmp/klog-note-XXXXXX";
+  Require(::mkdtemp(root) != nullptr, "klog fixture directory");
+  const auto kmsg = std::format("{}/kmsg", root);
+  const auto ns_link = std::format("{}/pidns", root);
+  std::ofstream{kmsg} << "";
+  std::filesystem::create_symlink("pid:[4026531836]", ns_link);
+  log.Watch(logger, kmsg.c_str(), ns_link.c_str());
+  std::array<wire::Record, 2> records{};
+  records[0].tid_ = 10;
+  records[1].tid_ = 20;
+  log.Note(records, scratch, true);
+  Require(log.Threads().size() == 2, "initial TIDs recorded");
+  records[0].tid_ = 99;
+  log.Note(std::span{records}.first(1), scratch, false);
+  Require(log.Threads().size() == 2 && log.Threads()[0] == 10 &&
+              log.Threads()[1] == 20,
+          "steady tick skips sort/merge when no threads were added");
+  log.Note(std::span{records}.first(1), scratch, true);
+  Require(log.Threads().size() == 3 && log.Threads()[2] == 99,
+          "added thread is merged");
+
+  // Nested PID namespace: renames still register even when no thread was added.
+  const auto nested_link = std::format("{}/pidns_nested", root);
+  std::filesystem::create_symlink("pid:[4026532999]", nested_link);
+  log.Watch(logger, kmsg.c_str(), nested_link.c_str());
+  wire::Record renamed{};
+  renamed.tid_ = 10;
+  std::ranges::copy(std::string_view{"alpha"}, renamed.comm_.begin());
+  log.Note(std::span{&renamed, 1}, scratch, true);
+  renamed.comm_ = {};
+  std::ranges::copy(std::string_view{"beta"}, renamed.comm_.begin());
+  log.Note(std::span{&renamed, 1}, scratch, false);
+  Require(log.Names().size() == 2,
+          "nested namespace still tracks renamed threads on steady ticks");
+  std::filesystem::remove_all(root);
+}
+
+// ParseHex fast-path (<=16 digits) and fallback (>16 digits) plus raw-wchan
+// prefix/suffix edge cases.
+void TestParseHexAndWchanEdgeCases()
+{
+  Require(ParseHex("0") == 0 &&
+              ParseHex("0xffffffffffffffff") ==
+                  std::numeric_limits<std::uint64_t>::max() &&
+              ParseHex("0XAbCdEf0123456789") == 0xABCDEF0123456789ULL &&
+              ParseHex("00000000000000001") == 1 &&
+              !ParseHex("10000000000000000") && !ParseHex("") &&
+              !ParseHex("0x") && !ParseHex("12g4"),
+          "ParseHex fast path and fallback match on boundary inputs");
+  const FakeThread fake;
+  Thread thread{2, true, fake.Root()};
+  fake.Write("wchan", "do_wait");
+  Require(SampledUtime(fake, thread, 'S', 1) == 1, "initial full read");
+  Require(SampledUtime(fake, thread, 'S', 2) == 1,
+          "exact raw wchan without newline hits fast path");
+  fake.Write("wchan", "do_wait.isra.0\n");
+  Require(SampledUtime(fake, thread, 'S', 3) == 1,
+          "compiler suffix falls back to ParseWchan and still matches kept");
+  fake.Write("wchan", "do_wait_extra");
+  Require(SampledUtime(fake, thread, 'S', 4) == 4,
+          "longer wchan sharing kept prefix forces full read");
+  fake.Write("wchan", "do_wait");
+  Require(SampledUtime(fake, thread, 'S', 5) == 5,
+          "shorter prefix of kept wchan forces full read");
+}
+
 int main()
 {
   try
@@ -3034,8 +3177,10 @@ int main()
     TestDiscoveryIgnoresChildren();
     TestDirectoryReadErrors();
     TestUncertainIdentity();
+    TestFindTargetTaskFallback();
     TestThreadRescanReadFailure();
     TestQuietThreadSkip();
+    TestParseHexAndWchanEdgeCases();
     TestFullReadEveryTick();
     TestExitedThreadIsSilent();
     TestSharedDescriptorBudget();
@@ -3057,11 +3202,13 @@ int main()
     TestMemoryParsing();
     TestMemoryProbe();
     TestMemoryProbePartialMaps();
+    TestSharedMemoryStateIsolation();
     TestProcessInfoParsing();
     TestProcessInfoProbe();
     TestNextDeadline();
     TestHeavySchedule();
     TestExitMessages();
+    TestKernelLogNoteSkipAndNestedNames();
     TestExitStatus();
     std::puts(
         "C++ sampler tests passed (parsing, configuration, discovery, wire "

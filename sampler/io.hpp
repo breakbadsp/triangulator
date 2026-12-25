@@ -44,6 +44,11 @@ class FixedString
   template <typename... TArgs>
   explicit FixedString(std::format_string<TArgs...> p_format, TArgs&&... p_args)
   {
+    Format(p_format, std::forward<TArgs>(p_args)...);
+  }
+  template <typename... TArgs>
+  void Format(std::format_string<TArgs...> p_format, TArgs&&... p_args)
+  {
     const auto result = std::format_to_n(text_.data(), kCapacity - 1, p_format,
                                          std::forward<TArgs>(p_args)...);
     const auto length = static_cast<std::size_t>(result.size);
@@ -60,7 +65,10 @@ class FixedString
   }
 
  private:
-  std::array<char, kCapacity> text_{};
+  // Uninitialized on purpose: Format() writes text_[0..length_] and the
+  // terminating NUL before any reader sees it, avoiding a 4 KiB zero-fill on
+  // every /proc path construction.
+  std::array<char, kCapacity> text_;
   std::size_t length_ = 0;
 };
 
@@ -127,7 +135,9 @@ class Directory
 
  private:
   FileDescriptor fd_;
-  std::array<char, 8192> buffer_{};
+  // Uninitialized on purpose: Next() only reads bytes written by getdents64
+  // within [offset_, length_), avoiding an 8 KiB zero-fill on every Rescan().
+  std::array<char, 8192> buffer_;
   std::size_t offset_ = 0;
   std::size_t length_ = 0;
 };

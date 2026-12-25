@@ -246,7 +246,9 @@ int main()
   runtime.endpoint_ = std::move(*endpoint);
   DescriptorBudget budget{1024};
   const std::array<char, 64> host{'t', 'e', 's', 't'};
-  auto sampler = std::make_unique<TargetSampler>(runtime, budget, logger, host);
+  auto scratch = std::make_unique<SamplerScratch>();
+  auto sampler =
+      std::make_unique<TargetSampler>(runtime, budget, logger, host, *scratch);
   Require(sampler->Initialize().has_value(), "real sampler startup");
   Require(watch.Watching(), "config watch");
 

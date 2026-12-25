@@ -322,7 +322,8 @@ class HostMemoryProbe
   }
 
  private:
-  std::array<char, 8192> buffer_{};
+  // Uninitialized on purpose: ReadAtStart only exposes bytes written by pread.
+  std::array<char, 8192> buffer_;
   resource_wire::SummaryValues values_ = resource_wire::EmptySummary();
   Nanoseconds read_at_{0};
   bool read_ = false;
@@ -422,7 +423,7 @@ class ResourceProbe
     }
     // Copy the path: it views buffer_, which the next Read() overwrites. A
     // path too long for FixedString becomes empty, and is skipped.
-    cgroup_ = FixedString{"{}", *path};
+    cgroup_.Format("{}", *path);
     p_sample.cgroup_ = cgroup_.View();
     if (p_sample.cgroup_.empty())
     {
@@ -464,7 +465,7 @@ class ResourceProbe
     }
     std::uint64_t open = 0;
     std::uint64_t sockets = 0;
-    std::array<char, 64> link{};
+    std::array<char, 64> link;
     for (;;)
     {
       const auto next = directory.Next();
@@ -616,9 +617,32 @@ class ResourceProbe
          {"cancelled_write_bytes", Field("io_cancelled_write_bytes")}}};
     for (const auto& [key, field] : kKeys)
     {
-      p_sample.summary_[field] =
-          FindKeyValue(*text, key).value_or(resource_wire::kUnavailable);
+      p_sample.summary_[field] = resource_wire::kUnavailable;
     }
+    std::array<bool, kKeys.size()> seen{};
+    ForEachLine(*text,
+                [&](std::string_view p_line)
+                {
+                  const auto colon = p_line.find(':');
+                  if (colon == std::string_view::npos)
+                  {
+                    return;
+                  }
+                  const auto key = p_line.substr(0, colon);
+                  for (std::size_t index = 0; index < kKeys.size(); ++index)
+                  {
+                    if (!seen[index] && key == kKeys[index].first)
+                    {
+                      if (const auto value = ParseNumber<std::uint64_t>(
+                              Trim(p_line.substr(colon + 1))))
+                      {
+                        p_sample.summary_[kKeys[index].second] = *value;
+                        seen[index] = true;
+                      }
+                      return;
+                    }
+                  }
+                });
   }
 
   // nullopt when either namespace link is unreadable; the inode match then
@@ -665,25 +689,48 @@ class ResourceProbe
         }
         diag_.emplace(std::move(*opened));
       }
+      // Cache the matched fd between the inode pre-filter and the full
+      // attribute decode, avoiding a second binary search per matched socket.
+      std::uint32_t matched_fd = 0;
+      const auto match_inode = [&](std::uint64_t p_inode) noexcept -> bool
+      {
+        const auto found = std::ranges::lower_bound(socket_fds_, p_inode, {},
+                                                    &SocketFd::inode_);
+        if (found != socket_fds_.end() && found->inode_ == p_inode)
+        {
+          matched_fd = found->fd_;
+          return true;
+        }
+        return false;
+      };
       const auto keep = [&](resource_wire::Socket p_socket)
       {
-        const auto found = std::ranges::lower_bound(
-            socket_fds_, p_socket.inode_, {}, &SocketFd::inode_);
-        if (found != socket_fds_.end() && found->inode_ == p_socket.inode_)
-        {
-          p_socket.fd_ = found->fd_;
-          ++matched;
-          CountSocket(totals, p_socket);
-          fullest_.Add(p_socket);
-        }
+        p_socket.fd_ = matched_fd;
+        ++matched;
+        CountSocket(totals, p_socket);
+        fullest_.Add(p_socket);
       };
-      for (const auto& [family, protocol] :
-           {std::pair{AF_INET, IPPROTO_TCP}, std::pair{AF_INET6, IPPROTO_TCP},
-            std::pair{AF_INET, IPPROTO_UDP}, std::pair{AF_INET6, IPPROTO_UDP}})
+      // Dump cheap families first (UNIX ~0.17 ms, UDP ~0.02 ms) before TCP4
+      // and TCP6 (~1.2-1.7 ms each for the kernel ehash table walk). Once
+      // every deduplicated socket inode of the target has been matched, skip
+      // the remaining families.
+      if (auto dumped = diag_->DumpUnixFiltered(match_inode, keep);
+          !dumped && dumped.error() != ENOENT)
       {
-        if (auto dumped =
-                diag_->DumpInet(static_cast<std::uint8_t>(family),
-                                static_cast<std::uint8_t>(protocol), keep);
+        Fail(p_sample, "unix dump", dumped.error());
+        return;
+      }
+      for (const auto& [family, protocol] :
+           {std::pair{AF_INET, IPPROTO_UDP}, std::pair{AF_INET6, IPPROTO_UDP},
+            std::pair{AF_INET, IPPROTO_TCP}, std::pair{AF_INET6, IPPROTO_TCP}})
+      {
+        if (matched >= socket_fds_.size())
+        {
+          break;
+        }
+        if (auto dumped = diag_->DumpInetFiltered(
+                static_cast<std::uint8_t>(family),
+                static_cast<std::uint8_t>(protocol), match_inode, keep);
             !dumped)
         {
           // EAFNOSUPPORT/ENOENT: no IPv6 or no UDP diag module; nothing of
@@ -694,12 +741,6 @@ class ResourceProbe
             return;
           }
         }
-      }
-      if (auto dumped = diag_->DumpUnix(keep);
-          !dumped && dumped.error() != ENOENT)
-      {
-        Fail(p_sample, "unix dump", dumped.error());
-        return;
       }
     }
     totals[Field("sockets_matched")] = matched;
@@ -807,10 +848,82 @@ class ResourceProbe
                              .value_or(resource_wire::kUnavailable);
       }
     }
-    if (const auto page = ::sysconf(_SC_PAGESIZE); page > 0)
+    static const auto kPageSize = ::sysconf(_SC_PAGESIZE);
+    if (kPageSize > 0)
     {
-      summary[Field("page_size")] = static_cast<std::uint64_t>(page);
+      summary[Field("page_size")] = static_cast<std::uint64_t>(kPageSize);
     }
+  }
+
+  // Parses all requested counters from a /proc/PID/net/{snmp,netstat} table
+  // in a single pass instead of re-tokenizing every section per counter.
+  template <std::size_t kCount>
+  static void ParseTableCounters(
+      std::string_view p_text,
+      const std::array<resource_counters::Counter, kCount>& p_counters,
+      resource_wire::SummaryValues& p_summary)
+  {
+    for (const auto& counter : p_counters)
+    {
+      p_summary[counter.field_] = resource_wire::kUnavailable;
+    }
+    std::array<bool, kCount> seen{};
+    std::string_view pending_section;
+    std::string_view pending_names;
+    ForEachLine(
+        p_text,
+        [&](std::string_view p_line)
+        {
+          const auto colon = p_line.find(':');
+          if (colon == std::string_view::npos)
+          {
+            return;
+          }
+          const auto section = p_line.substr(0, colon);
+          const auto fields = p_line.substr(colon + 1);
+          if (pending_section.empty() || section != pending_section)
+          {
+            const bool wanted = std::ranges::any_of(
+                p_counters,
+                [section](const resource_counters::Counter& p_counter)
+                {
+                  return p_counter.section_ == section;
+                });
+            if (wanted)
+            {
+              pending_section = section;
+              pending_names = fields;
+            }
+            else
+            {
+              pending_section = {};
+              pending_names = {};
+            }
+            return;
+          }
+          auto name_tokens = pending_names;
+          auto value_tokens = fields;
+          for (auto name = NextToken(name_tokens); !name.empty();
+               name = NextToken(name_tokens))
+          {
+            const auto value = NextToken(value_tokens);
+            for (std::size_t index = 0; index < kCount; ++index)
+            {
+              if (!seen[index] && p_counters[index].section_ == section &&
+                  p_counters[index].name_ == name)
+              {
+                if (const auto parsed = ParseNumber<std::uint64_t>(value))
+                {
+                  p_summary[p_counters[index].field_] = *parsed;
+                  seen[index] = true;
+                }
+                break;
+              }
+            }
+          }
+          pending_section = {};
+          pending_names = {};
+        });
   }
 
   // Counters of the target's network namespace, through /proc/PID/net, so
@@ -820,40 +933,47 @@ class ResourceProbe
     auto& summary = p_sample.summary_;
     if (const auto text = Read(FixedString{"/proc/{}/net/snmp", p_pid}.CStr()))
     {
-      for (const auto& counter : resource_counters::kSnmp)
-      {
-        summary[counter.field_] =
-            FindTableCounter(*text, counter.section_, counter.name_)
-                .value_or(resource_wire::kUnavailable);
-      }
+      ParseTableCounters(*text, resource_counters::kSnmp, summary);
     }
     // IPv6 UDP counters are separate; add them to IPv4's. A host without
     // IPv6 has no file, and IPv4 alone is the whole count.
     if (const auto text = Read(FixedString{"/proc/{}/net/snmp6", p_pid}.CStr()))
     {
-      for (const auto& counter : resource_counters::kSnmp)
-      {
-        if (counter.ipv6_key_.empty())
-        {
-          continue;
-        }
-        const auto ipv6 = FindKeyValue(*text, counter.ipv6_key_);
-        auto& value = summary[counter.field_];
-        if (ipv6 && value != resource_wire::kUnavailable)
-        {
-          value += *ipv6;
-        }
-      }
+      std::array<bool, resource_counters::kSnmp.size()> seen{};
+      ForEachLine(
+          *text,
+          [&](std::string_view p_line)
+          {
+            auto rest = p_line;
+            const auto key = NextToken(rest);
+            if (!key.starts_with("Udp6"))
+            {
+              return;
+            }
+            for (std::size_t index = 0; index < resource_counters::kSnmp.size();
+                 ++index)
+            {
+              const auto& counter = resource_counters::kSnmp[index];
+              if (!seen[index] && key == counter.ipv6_key_)
+              {
+                if (const auto ipv6 = ParseNumber<std::uint64_t>(Trim(rest)))
+                {
+                  seen[index] = true;
+                  auto& value = summary[counter.field_];
+                  if (value != resource_wire::kUnavailable)
+                  {
+                    value += *ipv6;
+                  }
+                }
+                return;
+              }
+            }
+          });
     }
     if (const auto text =
             Read(FixedString{"/proc/{}/net/netstat", p_pid}.CStr()))
     {
-      for (const auto& counter : resource_counters::kNetstat)
-      {
-        summary[counter.field_] =
-            FindTableCounter(*text, counter.section_, counter.name_)
-                .value_or(resource_wire::kUnavailable);
-      }
+      ParseTableCounters(*text, resource_counters::kNetstat, summary);
     }
     if (const auto text = Read(FixedString{"/proc/{}/net/dev", p_pid}.CStr())
                               .and_then(ParseNetDev))
@@ -866,22 +986,61 @@ class ResourceProbe
     if (const auto text =
             Read(FixedString{"/proc/{}/net/sockstat", p_pid}.CStr()))
     {
-      for (const auto& [protocol, name, field] :
-           {std::tuple{"TCP", "inuse", Field("sockstat_tcp_inuse")},
-            std::tuple{"TCP", "orphan", Field("sockstat_tcp_orphan")},
-            std::tuple{"TCP", "tw", Field("sockstat_tcp_tw")},
-            std::tuple{"TCP", "alloc", Field("sockstat_tcp_alloc")},
-            std::tuple{"TCP", "mem", Field("sockstat_tcp_mem")},
-            std::tuple{"UDP", "inuse", Field("sockstat_udp_inuse")},
-            std::tuple{"UDP", "mem", Field("sockstat_udp_mem")}})
+      constexpr std::array<
+          std::tuple<std::string_view, std::string_view, std::size_t>, 7>
+          kSockstat{{
+              {"TCP", "inuse", Field("sockstat_tcp_inuse")},
+              {"TCP", "orphan", Field("sockstat_tcp_orphan")},
+              {"TCP", "tw", Field("sockstat_tcp_tw")},
+              {"TCP", "alloc", Field("sockstat_tcp_alloc")},
+              {"TCP", "mem", Field("sockstat_tcp_mem")},
+              {"UDP", "inuse", Field("sockstat_udp_inuse")},
+              {"UDP", "mem", Field("sockstat_udp_mem")},
+          }};
+      for (const auto& [protocol, name, field] : kSockstat)
       {
-        summary[field] = FindSockstat(*text, protocol, name)
-                             .value_or(resource_wire::kUnavailable);
+        summary[field] = resource_wire::kUnavailable;
       }
+      std::array<bool, kSockstat.size()> seen{};
+      ForEachLine(
+          *text,
+          [&](std::string_view p_line)
+          {
+            const auto colon = p_line.find(':');
+            if (colon == std::string_view::npos)
+            {
+              return;
+            }
+            const auto protocol = p_line.substr(0, colon);
+            if (protocol != "TCP" && protocol != "UDP")
+            {
+              return;
+            }
+            auto rest = p_line.substr(colon + 1);
+            for (auto name = NextToken(rest); !name.empty();
+                 name = NextToken(rest))
+            {
+              const auto value = NextToken(rest);
+              for (std::size_t index = 0; index < kSockstat.size(); ++index)
+              {
+                if (!seen[index] && std::get<0>(kSockstat[index]) == protocol &&
+                    std::get<1>(kSockstat[index]) == name)
+                {
+                  if (const auto parsed = ParseNumber<std::uint64_t>(value))
+                  {
+                    summary[std::get<2>(kSockstat[index])] = *parsed;
+                    seen[index] = true;
+                  }
+                  break;
+                }
+              }
+            }
+          });
     }
   }
 
-  std::array<char, 32768> buffer_{};
+  // Uninitialized on purpose: ReadAtStart only exposes bytes written by pread.
+  std::array<char, 32768> buffer_;
   FixedString cgroup_{""};
   std::vector<std::byte> diag_buffer_;
   std::optional<SocketDiag> diag_;
