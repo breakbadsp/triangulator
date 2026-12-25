@@ -55,17 +55,24 @@ export function scanPass(
     const cached = resourceDbs.get(path);
     if (cached) return cached;
     const db = new DatabaseSync(path, { readOnly: true });
-    const hasSessionTarget = Boolean(
-      db
-        .prepare("SELECT name FROM sqlite_master WHERE name='session_target'")
-        .get(),
-    );
-    const entry = { db, hasSessionTarget };
-    resourceDbs.set(path, entry);
-    return entry;
+    try {
+      const hasSessionTarget = Boolean(
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE name='session_target'")
+          .get(),
+      );
+      const entry = { db, hasSessionTarget };
+      resourceDbs.set(path, entry);
+      return entry;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
   };
 
-  const catchingUp = new Set<string>();
+  // Sources that are mid-catchup or failed this pass have unknown progress and
+  // must not have their active incidents closed as stale.
+  const skipStale = new Set<string>();
   try {
     for (const root of roots) {
       try {
@@ -94,6 +101,8 @@ export function scanPass(
           if (!rows.length) continue;
 
           store.exec("BEGIN IMMEDIATE");
+          let applied = 0;
+          let inWrite = false;
           try {
             for (const row of rows) {
               // Non-numeric timestamps cannot be ordered on the recording timeline.
@@ -105,11 +114,14 @@ export function scanPass(
                   throw Error("Invalid snapshot");
                 view = parseView(JSON.parse(row.snapshot));
               } catch (error) {
+                inWrite = true;
                 store
                   .prepare(
                     "INSERT INTO cursor VALUES(?,?,?) ON CONFLICT(source,target) DO UPDATE SET ts=excluded.ts",
                   )
                   .run(root.target, at, root.target);
+                inWrite = false;
+                applied++;
                 after = at;
                 log(
                   `tri-scout recording ${file} at ${String(at)}: ${String(error)}`,
@@ -173,6 +185,7 @@ export function scanPass(
                 },
               ]);
               const hasExit = incidents.some(isTerminalExit);
+              inWrite = true;
               const active = store
                 .prepare(
                   "SELECT id,key,last FROM incident WHERE target=? AND source=? AND active=1",
@@ -188,15 +201,19 @@ export function scanPass(
                   root.target,
                 );
               for (const incident of incidents) {
-                // A session change ends continuity.
-                const previous = active.find(
-                  (item) => item.key === `${session}|${incident.key}`,
-                );
-                const id =
-                  typeof previous?.id === "string"
+                const terminal = isTerminalExit(incident);
+                // A session change ends continuity. Terminal exits use a stable
+                // per-session key ID so repeated absent recordings update one row.
+                const previous = terminal
+                  ? undefined
+                  : active.find(
+                      (item) => item.key === `${session}|${incident.key}`,
+                    );
+                const id = terminal
+                  ? JSON.stringify([root.target, session, incident.key])
+                  : typeof previous?.id === "string"
                     ? previous.id
                     : JSON.stringify([root.target, session, incident.id]);
-                const terminal = isTerminalExit(incident);
                 const peak =
                   typeof incident.item.magnitude === "number" &&
                   Number.isFinite(incident.item.magnitude)
@@ -249,20 +266,28 @@ export function scanPass(
                   "INSERT INTO cursor VALUES(?,?,?) ON CONFLICT(source,target) DO UPDATE SET ts=excluded.ts",
                 )
                 .run(target, at, root.target);
+              inWrite = false;
+              applied++;
               after = row.ts;
             }
             store.exec("COMMIT");
           } catch (error) {
-            store.exec("ROLLBACK");
+            if (!inWrite && applied > 0) {
+              // Preserve the valid prefix processed before a read/parse error.
+              store.exec("COMMIT");
+            } else {
+              store.exec("ROLLBACK");
+            }
             throw error;
           }
           // Finish an older day before advancing the target cursor into the next.
           if (rows.length === 256) {
-            catchingUp.add(root.target);
+            skipStale.add(root.target);
             break;
           }
         }
       } catch (error) {
+        skipStale.add(root.target);
         log(`tri-scout source ${root.path}: ${String(error)}`);
       }
     }
@@ -273,7 +298,7 @@ export function scanPass(
   // Close orphaned active incidents whose targets stopped recording past STALE_INCIDENT_S.
   if (typeof now === "number" && Number.isFinite(now)) {
     const staleBefore = now - STALE_INCIDENT_S;
-    if (catchingUp.size === 0) {
+    if (skipStale.size === 0) {
       store
         .prepare(
           "UPDATE incident SET active=0, close_reason='stale' WHERE active=1 AND last<?",
@@ -287,7 +312,7 @@ export function scanPass(
         .all(staleBefore);
       const toClose = candidates.filter(
         (row) =>
-          !(typeof row.source === "string" && catchingUp.has(row.source)) &&
+          !(typeof row.source === "string" && skipStale.has(row.source)) &&
           typeof row.target === "string" &&
           typeof row.id === "string",
       );

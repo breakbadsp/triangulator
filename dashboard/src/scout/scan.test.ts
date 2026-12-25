@@ -532,33 +532,125 @@ test("closes terminal exit events immediately and marks stale active incidents c
     store.prepare("SELECT active,close_reason FROM incident").get(),
   ).toEqual({ active: 0, close_reason: "stale" });
 
-  // Snapshot 2: recorded process exit must not remain active=1 forever.
-  db.prepare("INSERT INTO process_snapshot VALUES(?,?)").run(
-    base + 200,
+  // Snapshot 2..4: repeated recordings of the same exited target update one row
+  // rather than inserting duplicate process_ended incidents.
+  for (const offset of [200, 202, 204]) {
+    db.prepare("INSERT INTO process_snapshot VALUES(?,?)").run(
+      base + offset,
+      JSON.stringify({
+        recorded_at: base + offset,
+        health: {
+          session: "s2",
+          pid: 0,
+          last_seen: base + offset,
+          target_absent: true,
+          sample_interval_ms: 1000,
+        },
+        threads: [],
+        exit: {
+          pid: 9,
+          name: "app",
+          ended_at: base + 199,
+          reason: "exit",
+          next_session: "s2",
+        },
+      }),
+    );
+  }
+  scanPass(dir, store, -1, () => {}, base + 206);
+  const exitRows = store
+    .prepare(
+      "SELECT first,last,count,active,close_reason FROM incident WHERE first>=?",
+    )
+    .all(base + 200);
+  expect(exitRows).toEqual([
+    {
+      first: base + 200,
+      last: base + 204,
+      count: 3,
+      active: 0,
+      close_reason: "process_ended",
+    },
+  ]);
+  store.close();
+  db.close();
+});
+
+test("keeps active incidents open during 256-row catch-up and on source errors, and preserves good prefix", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-catchup-"));
+  dirs.push(dir);
+  const replay = join(dir, "replay");
+  mkdirSync(replay, { recursive: true });
+  const db = new DatabaseSync(join(replay, "2026-10-29.sqlite3"));
+  db.exec("CREATE TABLE process_snapshot(ts REAL PRIMARY KEY,snapshot TEXT)");
+  const base = Date.parse("2026-10-29T12:00:00Z") / 1000;
+  const spinRow = (at: number, session = "s1") =>
     JSON.stringify({
-      recorded_at: base + 200,
+      recorded_at: at,
       health: {
-        session: "s2",
-        pid: 0,
-        last_seen: base + 200,
-        target_absent: true,
+        session,
+        pid: 9,
+        last_seen: at,
         sample_interval_ms: 1000,
       },
-      threads: [],
-      exit: {
-        pid: 9,
-        name: "app",
-        ended_at: base + 199,
-        reason: "exit",
-        next_session: "s2",
-      },
-    }),
+      threads: [
+        {
+          tid: 9,
+          name: "worker",
+          generation: 1,
+          last_sample: at,
+          state: "running",
+          cpu_pct: 99,
+          run_delay_pct: 0,
+        },
+      ],
+    });
+  for (let i = 0; i < 260; i++)
+    db.prepare("INSERT INTO process_snapshot VALUES(?,?)").run(
+      base + i,
+      spinRow(base + i),
+    );
+  const store = openIncidentStore(join(dir, "scout/incidents.sqlite3"));
+  // Pass 1 processes 256 rows (still catching up) -> must NOT close as stale even though now is far ahead.
+  scanPass(dir, store, -1, () => {}, base + 1000);
+  expect(
+    store.prepare("SELECT count,active,close_reason FROM incident").get(),
+  ).toEqual({ count: 256, active: 1, close_reason: null });
+
+  // Pass 2 finishes remaining 4 rows -> now catch-up is done and incident closes as stale.
+  scanPass(dir, store, -1, () => {}, base + 1000);
+  expect(
+    store.prepare("SELECT count,active,close_reason FROM incident").get(),
+  ).toEqual({ count: 260, active: 0, close_reason: "stale" });
+
+  // Failing source must not have its active incident closed as stale, and good prefix before a bad resource row is kept.
+  const res = new DatabaseSync(join(dir, "2026-10-29.sqlite3"));
+  res.exec(
+    "CREATE TABLE resource_sample(ts REAL,pid INTEGER,session TEXT,elapsed_s REAL,rss_bytes REAL)",
   );
-  scanPass(dir, store, -1, () => {}, base + 202);
-  const exitRow = store
-    .prepare("SELECT active,close_reason FROM incident WHERE first=?")
-    .get(base + 200);
-  expect(exitRow).toEqual({ active: 0, close_reason: "process_ended" });
+  // Row at base+2000 (s2) is valid; row at base+2001 (s3) hits invalid resource row (NULL pid).
+  res
+    .prepare("INSERT INTO resource_sample VALUES(?,NULL,'s3',10,100)")
+    .run(base + 2001);
+  res.close();
+  db.prepare("INSERT INTO process_snapshot VALUES(?,?)").run(
+    base + 2000,
+    spinRow(base + 2000, "s2"),
+  );
+  db.prepare("INSERT INTO process_snapshot VALUES(?,?)").run(
+    base + 2001,
+    spinRow(base + 2001, "s3"),
+  );
+  const logs: string[] = [];
+  scanPass(dir, store, -1, (line) => logs.push(line), base + 3000);
+  expect(logs).toHaveLength(1);
+  // Prefix row at base+2000 committed and stays active=1 because source errored on base+2001.
+  expect(store.prepare("SELECT ts FROM cursor").get()?.ts).toBe(base + 2000);
+  expect(
+    store
+      .prepare("SELECT active,close_reason FROM incident WHERE first=?")
+      .get(base + 2000),
+  ).toEqual({ active: 1, close_reason: null });
   store.close();
   db.close();
 });
