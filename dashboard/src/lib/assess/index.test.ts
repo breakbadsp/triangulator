@@ -201,6 +201,9 @@ test("info and good memory findings stay out of the overview assessment", () => 
   expect(levels(input(live, { memoryLayout: grown }))).toEqual([
     "warning: Main stack is at 87.5% of its limit",
   ]);
+  expect(
+    assess(input(live, { memoryLayout: grown }))[0]?.magnitude,
+  ).toBeCloseTo(87.5);
 });
 
 test("without usable memory samples the overview ignores the memory map", () => {

@@ -286,6 +286,8 @@ export function assessMemory(
       share >= 75 ? "warning" : "info",
       `Main stack is at ${pct(share)} of its limit`,
       `[stack] is ${memoryBytes(stack.size)}; RLIMIT_STACK is ${memoryBytes(v.stack_limit_bytes)}. Going deeper than the limit ends in SIGSEGV. Common pthread stacks reserve a fixed range and are not counted here.`,
+      undefined,
+      share,
     );
   }
   if (!findings.some((item) => item.level !== "info"))

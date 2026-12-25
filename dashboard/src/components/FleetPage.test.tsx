@@ -1003,16 +1003,20 @@ test("fleet observations ignore duplicates and break at gaps or mismatched sampl
 
 test("Active Issues panel lists affected targets worst-first without extra API calls", async () => {
   const now = Date.now() / 1000;
+  // fleetTargets lists h/api before h/busy; make the later target (h/busy) critical
+  // and the earlier target (h/api) serious so server order alone cannot pass.
   respond = (url) => {
     if (url === "/api/targets") return Response.json({ targets: fleetTargets });
     if (url === "/api/live?target=h%2Fapi")
+      return Response.json(fleetView(10, "api", 99));
+    if (url === "/api/live?target=h%2Fbusy")
       return Response.json({
-        ...fleetView(10, "api", 5),
+        ...fleetView(20, "busy", 5),
         threads: [
           {
-            tid: 10,
+            tid: 20,
             generation: 1,
-            name: "api",
+            name: "busy",
             last_sample: now,
             cpu_pct: 0,
             run_delay_pct: 0,
@@ -1020,8 +1024,6 @@ test("Active Issues panel lists affected targets worst-first without extra API c
           },
         ],
       });
-    if (url === "/api/live?target=h%2Fbusy")
-      return Response.json(fleetView(20, "busy", 99));
     if (url === "/api/live?target=h%2Fgone")
       return Response.json({}, { status: 503 });
     throw new Error("Unexpected request: " + url);
@@ -1030,21 +1032,21 @@ test("Active Issues panel lists affected targets worst-first without extra API c
   const panel = element("#fleet-attention");
   const rows = Array.from(panel.querySelectorAll("li"));
   expect(rows).toHaveLength(2);
-  // Critical (h/api stopped) must appear before serious (h/busy saturating)
-  expect(rows[0]?.textContent).toContain("api");
+  // Critical (h/busy stopped) must appear before serious (h/api saturating)
+  expect(rows[0]?.textContent).toContain("busy");
   expect(rows[0]?.textContent).toContain("Process is stopped");
   expect(rows[0]?.querySelector("a")?.getAttribute("href")).toBe(
-    "?target=h%2Fapi",
+    "?target=h%2Fbusy",
   );
-  expect(rows[1]?.textContent).toContain("busy");
-  expect(rows[1]?.textContent).toContain("busy is saturating a core");
+  expect(rows[1]?.textContent).toContain("api");
+  expect(rows[1]?.textContent).toContain("api is saturating a core");
   expect(requests.filter((url) => url === "/api/fleet")).toHaveLength(1);
   expect(requests.some((url) => url.startsWith("/api/live"))).toBe(false);
 
   // Search filter narrows the Active Issues panel as well.
-  filterFleet("busy");
+  filterFleet("api");
   expect(panel.querySelectorAll("li")).toHaveLength(1);
-  expect(panel.textContent).toContain("busy");
+  expect(panel.textContent).toContain("api");
 });
 
 test("Active Issues panel is hidden when all active targets are healthy", async () => {
