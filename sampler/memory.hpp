@@ -271,24 +271,117 @@ class LayoutBuilder
   return ParseNumber<std::uint64_t>(NextToken(fields));
 }
 
-// The soft limit in row p_row of /proc/PID/limits, such as "Max stack
-// size". Unlimited, or a missing row, is kUnavailable.
-[[nodiscard]] constexpr std::uint64_t FindSoftLimit(std::string_view p_text,
-                                                    std::string_view p_row)
+// The virtual-memory fields of /proc/PID/status, in bytes, in a single pass.
+constexpr void ParseMemoryStatus(std::string_view p_text,
+                                 memory_wire::SummaryValues& p_summary)
 {
-  std::uint64_t result = memory_wire::kUnavailable;
+  using memory_wire::Field;
+  constexpr std::array<std::pair<std::string_view, std::size_t>, 8> kKeys{{
+      {"VmSize", Field("vm_size_bytes")},
+      {"VmPeak", Field("vm_peak_bytes")},
+      {"VmData", Field("vm_data_bytes")},
+      {"VmStk", Field("vm_stack_bytes")},
+      {"VmExe", Field("vm_exe_bytes")},
+      {"VmLib", Field("vm_lib_bytes")},
+      {"VmPTE", Field("vm_pte_bytes")},
+      {"VmLck", Field("vm_locked_bytes")},
+  }};
+  for (const auto& [key, field] : kKeys)
+  {
+    p_summary[field] = memory_wire::kUnavailable;
+  }
+  std::array<bool, kKeys.size()> seen{};
   ForEachLine(p_text,
               [&](std::string_view p_line)
               {
-                if (!p_line.starts_with(p_row))
+                if (!p_line.starts_with("Vm"))
                 {
                   return;
                 }
-                auto rest = p_line.substr(p_row.size());
-                result = ParseNumber<std::uint64_t>(NextToken(rest))
-                             .value_or(memory_wire::kUnavailable);
+                const auto colon = p_line.find(':');
+                if (colon == std::string_view::npos)
+                {
+                  return;
+                }
+                const auto key = p_line.substr(0, colon);
+                for (std::size_t index = 0; index < kKeys.size(); ++index)
+                {
+                  if (!seen[index] && key == kKeys[index].first)
+                  {
+                    if (const auto bytes =
+                            ParseKilobytesValue(p_line.substr(colon + 1)))
+                    {
+                      p_summary[kKeys[index].second] = *bytes;
+                      seen[index] = true;
+                    }
+                    return;
+                  }
+                }
               });
-  return result;
+}
+
+// Minor (field 10) and major (field 12) page faults from /proc/PID/stat in one
+// pass.
+constexpr void ParseMemoryFaults(std::string_view p_text,
+                                 memory_wire::SummaryValues& p_summary)
+{
+  using memory_wire::Field;
+  p_summary[Field("minor_faults")] = memory_wire::kUnavailable;
+  p_summary[Field("major_faults")] = memory_wire::kUnavailable;
+  const auto last = p_text.rfind(')');
+  if (last == std::string_view::npos)
+  {
+    return;
+  }
+  auto fields = p_text.substr(last + 1);
+  for (int field = 3; field <= 12; ++field)
+  {
+    const auto token = NextToken(fields);
+    if (token.empty())
+    {
+      return;
+    }
+    if (field == 10)
+    {
+      p_summary[Field("minor_faults")] =
+          ParseNumber<std::uint64_t>(token).value_or(memory_wire::kUnavailable);
+    }
+    else if (field == 12)
+    {
+      p_summary[Field("major_faults")] =
+          ParseNumber<std::uint64_t>(token).value_or(memory_wire::kUnavailable);
+    }
+  }
+}
+
+// Soft address-space and stack limits from /proc/PID/limits in a single pass.
+// Unlimited, or a missing row, stays kUnavailable.
+constexpr void ParseMemoryLimits(std::string_view p_text,
+                                 memory_wire::SummaryValues& p_summary)
+{
+  using memory_wire::Field;
+  p_summary[Field("address_space_limit_bytes")] = memory_wire::kUnavailable;
+  p_summary[Field("stack_limit_bytes")] = memory_wire::kUnavailable;
+  ForEachLine(p_text,
+              [&](std::string_view p_line)
+              {
+                constexpr std::string_view kAddressSpace = "Max address space";
+                constexpr std::string_view kStackSize = "Max stack size";
+                if (p_line.starts_with(kAddressSpace))
+                {
+                  auto rest = p_line.substr(kAddressSpace.size());
+                  p_summary[Field("address_space_limit_bytes")] =
+                      ParseNumber<std::uint64_t>(NextToken(rest))
+                          .value_or(memory_wire::kUnavailable);
+                }
+                else if (p_line.starts_with(kStackSize))
+                {
+                  auto rest = p_line.substr(kStackSize.size());
+                  p_summary[Field("stack_limit_bytes")] =
+                      ParseNumber<std::uint64_t>(NextToken(rest))
+                          .value_or(memory_wire::kUnavailable);
+                }
+              });
 }
 
 // The checks below make the compiler run the helpers on fixed input.
@@ -316,10 +409,26 @@ static_assert(Fnv1a({}) == 14695981039346656037ull &&
               Fnv1a(std::array{std::byte{'a'}}) == 0xaf63dc4c8601ec8cull);
 static_assert(FindStatField("1 (a) S 7 8", 4) == 7 &&
               !FindStatField("1 (a) S 7 8", 9) && !FindStatField("1 (a", 4));
-static_assert(FindSoftLimit("Max stack size 8388608 unlimited bytes\n",
-                            "Max stack size") == 8388608 &&
-              FindSoftLimit("Max stack size unlimited unlimited bytes\n",
-                            "Max stack size") == memory_wire::kUnavailable);
+static_assert(
+    []
+    {
+      memory_wire::SummaryValues summary{};
+      ParseMemoryLimits(
+          "Max stack size 8388608 unlimited bytes\n"
+          "Max address space unlimited unlimited bytes\n",
+          summary);
+      ParseMemoryStatus("VmSize:\t 12 kB\nVmPeak:\t 24 kB\n", summary);
+      ParseMemoryFaults("1 (a) S 4 5 6 7 8 9 100 11 200 13", summary);
+      return summary[memory_wire::Field("stack_limit_bytes")] == 8388608 &&
+             summary[memory_wire::Field("address_space_limit_bytes")] ==
+                 memory_wire::kUnavailable &&
+             summary[memory_wire::Field("vm_size_bytes")] == 12 * 1024 &&
+             summary[memory_wire::Field("vm_peak_bytes")] == 24 * 1024 &&
+             summary[memory_wire::Field("vm_lib_bytes")] ==
+                 memory_wire::kUnavailable &&
+             summary[memory_wire::Field("minor_faults")] == 100 &&
+             summary[memory_wire::Field("major_faults")] == 200;
+    }());
 
 // A finished sample. A summary-only sample has its map-derived values
 // (vma_count and maps_*) unavailable. regions_ views the probe's storage and
@@ -456,95 +565,15 @@ class MemoryProbe
     auto& summary = sample_.summary_;
     if (const auto text = Read(FixedString{"/proc/{}/status", p_pid}.CStr()))
     {
-      constexpr std::array<std::pair<std::string_view, std::size_t>, 8> kKeys{
-          {{"VmSize", Field("vm_size_bytes")},
-           {"VmPeak", Field("vm_peak_bytes")},
-           {"VmData", Field("vm_data_bytes")},
-           {"VmStk", Field("vm_stack_bytes")},
-           {"VmExe", Field("vm_exe_bytes")},
-           {"VmLib", Field("vm_lib_bytes")},
-           {"VmPTE", Field("vm_pte_bytes")},
-           {"VmLck", Field("vm_locked_bytes")}}};
-      std::array<bool, kKeys.size()> seen{};
-      ForEachLine(*text,
-                  [&](std::string_view p_line)
-                  {
-                    if (!p_line.starts_with("Vm"))
-                    {
-                      return;
-                    }
-                    const auto colon = p_line.find(':');
-                    if (colon == std::string_view::npos)
-                    {
-                      return;
-                    }
-                    const auto key = p_line.substr(0, colon);
-                    for (std::size_t index = 0; index < kKeys.size(); ++index)
-                    {
-                      if (!seen[index] && key == kKeys[index].first)
-                      {
-                        if (const auto bytes =
-                                ParseKilobytesValue(p_line.substr(colon + 1)))
-                        {
-                          summary[kKeys[index].second] = *bytes;
-                          seen[index] = true;
-                        }
-                        return;
-                      }
-                    }
-                  });
+      ParseMemoryStatus(*text, summary);
     }
     if (const auto text = Read(FixedString{"/proc/{}/stat", p_pid}.CStr()))
     {
-      const auto last = text->rfind(')');
-      if (last != std::string_view::npos)
-      {
-        auto fields = text->substr(last + 1);
-        for (int field = 3; field <= 12; ++field)
-        {
-          const auto token = NextToken(fields);
-          if (token.empty())
-          {
-            break;
-          }
-          if (field == 10)
-          {
-            summary[Field("minor_faults")] =
-                ParseNumber<std::uint64_t>(token).value_or(
-                    memory_wire::kUnavailable);
-          }
-          else if (field == 12)
-          {
-            summary[Field("major_faults")] =
-                ParseNumber<std::uint64_t>(token).value_or(
-                    memory_wire::kUnavailable);
-          }
-        }
-      }
+      ParseMemoryFaults(*text, summary);
     }
     if (const auto text = Read(FixedString{"/proc/{}/limits", p_pid}.CStr()))
     {
-      ForEachLine(*text,
-                  [&](std::string_view p_line)
-                  {
-                    constexpr std::string_view kAddressSpace =
-                        "Max address space";
-                    constexpr std::string_view kStackSize = "Max stack size";
-                    if (p_line.starts_with(kAddressSpace))
-                    {
-                      auto rest = p_line.substr(kAddressSpace.size());
-                      summary[Field("address_space_limit_bytes")] =
-                          ParseNumber<std::uint64_t>(NextToken(rest))
-                              .value_or(memory_wire::kUnavailable);
-                    }
-                    else if (p_line.starts_with(kStackSize))
-                    {
-                      auto rest = p_line.substr(kStackSize.size());
-                      summary[Field("stack_limit_bytes")] =
-                          ParseNumber<std::uint64_t>(NextToken(rest))
-                              .value_or(memory_wire::kUnavailable);
-                    }
-                  });
+      ParseMemoryLimits(*text, summary);
     }
     if (const auto text = Read("/proc/sys/vm/max_map_count"))
     {

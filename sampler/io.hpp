@@ -475,4 +475,40 @@ class LifecycleLogger
   BurstLimiter limiter_;
 };
 
+// Sends every datagram in p_messages via p_send(messages, count), which has
+// the same return/errno contract as ::sendmmsg(). Advances past sent messages
+// on partial returns, retries EINTR within a bounded attempt cap, and on any
+// other error warns (unless EAGAIN/EWOULDBLOCK/ENOBUFS), skips that single
+// datagram, and continues with the remaining messages.
+template <typename TSend>
+void SendDatagramBatch(std::span<mmsghdr> p_messages,
+                       RateLimitedLogger& p_logger, TSend&& p_send)
+{
+  const auto total = p_messages.size();
+  const auto max_attempts = total * 2;
+  std::size_t sent = 0;
+  std::size_t attempts = 0;
+  while (sent < total && attempts < max_attempts)
+  {
+    ++attempts;
+    const int result = p_send(p_messages.data() + sent,
+                              static_cast<unsigned int>(total - sent));
+    if (result > 0)
+    {
+      sent += std::min(static_cast<std::size_t>(result), total - sent);
+      continue;
+    }
+    if (result < 0 && errno == EINTR)
+    {
+      continue;
+    }
+    if (result < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+        errno != ENOBUFS)
+    {
+      p_logger.Warn("UDP send failed; samples dropped");
+    }
+    ++sent;
+  }
+}
+
 }  // namespace triangulator

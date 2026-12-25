@@ -31,103 +31,6 @@ namespace triangulator
 
 using resource_wire::Field;
 
-// Kernel counters of a network namespace, found by section and name, not by
-// position: the kernel may add or reorder columns.
-namespace resource_counters
-{
-struct Counter
-{
-  std::string_view section_;
-  std::string_view name_;
-  std::size_t field_;
-  // The matching key in /proc/PID/net/snmp6, or empty when the counter has
-  // none. IPv6 is added to the IPv4 value.
-  std::string_view ipv6_key_ = {};
-};
-
-inline constexpr std::array<Counter, 16> kSnmp{{
-    {"Tcp", "ActiveOpens", Field("net_tcp_active_opens")},
-    {"Tcp", "PassiveOpens", Field("net_tcp_passive_opens")},
-    {"Tcp", "AttemptFails", Field("net_tcp_attempt_fails")},
-    {"Tcp", "EstabResets", Field("net_tcp_estab_resets")},
-    {"Tcp", "InSegs", Field("net_tcp_in_segs")},
-    {"Tcp", "OutSegs", Field("net_tcp_out_segs")},
-    {"Tcp", "RetransSegs", Field("net_tcp_retrans_segs")},
-    {"Tcp", "InErrs", Field("net_tcp_in_errs")},
-    {"Tcp", "OutRsts", Field("net_tcp_out_rsts")},
-    {"Udp", "InDatagrams", Field("net_udp_in_datagrams"), "Udp6InDatagrams"},
-    {"Udp", "NoPorts", Field("net_udp_no_ports"), "Udp6NoPorts"},
-    {"Udp", "InErrors", Field("net_udp_in_errors"), "Udp6InErrors"},
-    {"Udp", "OutDatagrams", Field("net_udp_out_datagrams"), "Udp6OutDatagrams"},
-    {"Udp", "RcvbufErrors", Field("net_udp_rcvbuf_errors"), "Udp6RcvbufErrors"},
-    {"Udp", "SndbufErrors", Field("net_udp_sndbuf_errors"), "Udp6SndbufErrors"},
-    {"Udp", "MemErrors", Field("net_udp_mem_errors"), "Udp6MemErrors"},
-}};
-
-inline constexpr std::array<Counter, 14> kNetstat{{
-    {"TcpExt", "ListenOverflows", Field("net_listen_overflows")},
-    {"TcpExt", "ListenDrops", Field("net_listen_drops")},
-    {"TcpExt", "TCPBacklogDrop", Field("net_tcp_backlog_drop")},
-    {"TcpExt", "TCPRcvQDrop", Field("net_tcp_rcvq_drop")},
-    {"TcpExt", "TCPZeroWindowDrop", Field("net_tcp_zero_window_drop")},
-    {"TcpExt", "PruneCalled", Field("net_prune_called")},
-    {"TcpExt", "RcvPruned", Field("net_rcv_pruned")},
-    {"TcpExt", "OfoPruned", Field("net_ofo_pruned")},
-    {"TcpExt", "TCPTimeouts", Field("net_tcp_timeouts")},
-    {"TcpExt", "TCPAbortOnMemory", Field("net_tcp_abort_on_memory")},
-    {"TcpExt", "TCPAbortOnTimeout", Field("net_tcp_abort_on_timeout")},
-    {"TcpExt", "TCPMemoryPressures", Field("net_tcp_memory_pressures")},
-    {"TcpExt", "TCPReqQFullDrop", Field("net_tcp_req_q_full_drop")},
-    {"TcpExt", "SyncookiesSent", Field("net_syncookies_sent")},
-}};
-
-// Every UDP counter, and only UDP, has an IPv6 key, "Udp6" plus its name.
-[[nodiscard]] consteval bool Ipv6KeysMatch()
-{
-  for (const auto& counter : kSnmp)
-  {
-    const bool udp = counter.section_ == "Udp";
-    if (counter.ipv6_key_.empty() == udp ||
-        (udp && (!counter.ipv6_key_.starts_with("Udp6") ||
-                 counter.ipv6_key_.substr(4) != counter.name_)))
-    {
-      return false;
-    }
-  }
-  for (const auto& counter : kNetstat)
-  {
-    if (!counter.ipv6_key_.empty())
-    {
-      return false;
-    }
-  }
-  return true;
-}
-static_assert(Ipv6KeysMatch());
-
-// No two counters write one summary field, which would hide the first.
-[[nodiscard]] consteval bool FieldsAreDistinct()
-{
-  std::array<bool, resource_wire::kSummaryFields.size()> used{};
-  for (const auto& counter : kSnmp)
-  {
-    if (std::exchange(used[counter.field_], true))
-    {
-      return false;
-    }
-  }
-  for (const auto& counter : kNetstat)
-  {
-    if (std::exchange(used[counter.field_], true))
-    {
-      return false;
-    }
-  }
-  return true;
-}
-static_assert(FieldsAreDistinct());
-}  // namespace resource_counters
-
 // Pressure stall files. The host paths are fixed, so they are built here,
 // not on each sample. The cgroup paths depend on the target's cgroup.
 namespace pressure_files
@@ -607,42 +510,7 @@ class ResourceProbe
     {
       return;
     }
-    constexpr std::array<std::pair<std::string_view, std::size_t>, 7> kKeys{
-        {{"rchar", Field("io_rchar")},
-         {"wchar", Field("io_wchar")},
-         {"syscr", Field("io_syscr")},
-         {"syscw", Field("io_syscw")},
-         {"read_bytes", Field("io_read_bytes")},
-         {"write_bytes", Field("io_write_bytes")},
-         {"cancelled_write_bytes", Field("io_cancelled_write_bytes")}}};
-    for (const auto& [key, field] : kKeys)
-    {
-      p_sample.summary_[field] = resource_wire::kUnavailable;
-    }
-    std::array<bool, kKeys.size()> seen{};
-    ForEachLine(*text,
-                [&](std::string_view p_line)
-                {
-                  const auto colon = p_line.find(':');
-                  if (colon == std::string_view::npos)
-                  {
-                    return;
-                  }
-                  const auto key = p_line.substr(0, colon);
-                  for (std::size_t index = 0; index < kKeys.size(); ++index)
-                  {
-                    if (!seen[index] && key == kKeys[index].first)
-                    {
-                      if (const auto value = ParseNumber<std::uint64_t>(
-                              Trim(p_line.substr(colon + 1))))
-                      {
-                        p_sample.summary_[kKeys[index].second] = *value;
-                        seen[index] = true;
-                      }
-                      return;
-                    }
-                  }
-                });
+    ParseProcessIo(*text, p_sample.summary_);
   }
 
   // nullopt when either namespace link is unreadable; the inode match then
@@ -855,77 +723,6 @@ class ResourceProbe
     }
   }
 
-  // Parses all requested counters from a /proc/PID/net/{snmp,netstat} table
-  // in a single pass instead of re-tokenizing every section per counter.
-  template <std::size_t kCount>
-  static void ParseTableCounters(
-      std::string_view p_text,
-      const std::array<resource_counters::Counter, kCount>& p_counters,
-      resource_wire::SummaryValues& p_summary)
-  {
-    for (const auto& counter : p_counters)
-    {
-      p_summary[counter.field_] = resource_wire::kUnavailable;
-    }
-    std::array<bool, kCount> seen{};
-    std::string_view pending_section;
-    std::string_view pending_names;
-    ForEachLine(
-        p_text,
-        [&](std::string_view p_line)
-        {
-          const auto colon = p_line.find(':');
-          if (colon == std::string_view::npos)
-          {
-            return;
-          }
-          const auto section = p_line.substr(0, colon);
-          const auto fields = p_line.substr(colon + 1);
-          if (pending_section.empty() || section != pending_section)
-          {
-            const bool wanted = std::ranges::any_of(
-                p_counters,
-                [section](const resource_counters::Counter& p_counter)
-                {
-                  return p_counter.section_ == section;
-                });
-            if (wanted)
-            {
-              pending_section = section;
-              pending_names = fields;
-            }
-            else
-            {
-              pending_section = {};
-              pending_names = {};
-            }
-            return;
-          }
-          auto name_tokens = pending_names;
-          auto value_tokens = fields;
-          for (auto name = NextToken(name_tokens); !name.empty();
-               name = NextToken(name_tokens))
-          {
-            const auto value = NextToken(value_tokens);
-            for (std::size_t index = 0; index < kCount; ++index)
-            {
-              if (!seen[index] && p_counters[index].section_ == section &&
-                  p_counters[index].name_ == name)
-              {
-                if (const auto parsed = ParseNumber<std::uint64_t>(value))
-                {
-                  p_summary[p_counters[index].field_] = *parsed;
-                  seen[index] = true;
-                }
-                break;
-              }
-            }
-          }
-          pending_section = {};
-          pending_names = {};
-        });
-  }
-
   // Counters of the target's network namespace, through /proc/PID/net, so
   // they are right even when the target is in a container.
   void ReadNamespaceCounters(int p_pid, ResourceSample& p_sample)
@@ -939,36 +736,7 @@ class ResourceProbe
     // IPv6 has no file, and IPv4 alone is the whole count.
     if (const auto text = Read(FixedString{"/proc/{}/net/snmp6", p_pid}.CStr()))
     {
-      std::array<bool, resource_counters::kSnmp.size()> seen{};
-      ForEachLine(
-          *text,
-          [&](std::string_view p_line)
-          {
-            auto rest = p_line;
-            const auto key = NextToken(rest);
-            if (!key.starts_with("Udp6"))
-            {
-              return;
-            }
-            for (std::size_t index = 0; index < resource_counters::kSnmp.size();
-                 ++index)
-            {
-              const auto& counter = resource_counters::kSnmp[index];
-              if (!seen[index] && key == counter.ipv6_key_)
-              {
-                if (const auto ipv6 = ParseNumber<std::uint64_t>(Trim(rest)))
-                {
-                  seen[index] = true;
-                  auto& value = summary[counter.field_];
-                  if (value != resource_wire::kUnavailable)
-                  {
-                    value += *ipv6;
-                  }
-                }
-                return;
-              }
-            }
-          });
+      ParseSnmp6(*text, resource_counters::kSnmp, summary);
     }
     if (const auto text =
             Read(FixedString{"/proc/{}/net/netstat", p_pid}.CStr()))
@@ -986,56 +754,7 @@ class ResourceProbe
     if (const auto text =
             Read(FixedString{"/proc/{}/net/sockstat", p_pid}.CStr()))
     {
-      constexpr std::array<
-          std::tuple<std::string_view, std::string_view, std::size_t>, 7>
-          kSockstat{{
-              {"TCP", "inuse", Field("sockstat_tcp_inuse")},
-              {"TCP", "orphan", Field("sockstat_tcp_orphan")},
-              {"TCP", "tw", Field("sockstat_tcp_tw")},
-              {"TCP", "alloc", Field("sockstat_tcp_alloc")},
-              {"TCP", "mem", Field("sockstat_tcp_mem")},
-              {"UDP", "inuse", Field("sockstat_udp_inuse")},
-              {"UDP", "mem", Field("sockstat_udp_mem")},
-          }};
-      for (const auto& [protocol, name, field] : kSockstat)
-      {
-        summary[field] = resource_wire::kUnavailable;
-      }
-      std::array<bool, kSockstat.size()> seen{};
-      ForEachLine(
-          *text,
-          [&](std::string_view p_line)
-          {
-            const auto colon = p_line.find(':');
-            if (colon == std::string_view::npos)
-            {
-              return;
-            }
-            const auto protocol = p_line.substr(0, colon);
-            if (protocol != "TCP" && protocol != "UDP")
-            {
-              return;
-            }
-            auto rest = p_line.substr(colon + 1);
-            for (auto name = NextToken(rest); !name.empty();
-                 name = NextToken(rest))
-            {
-              const auto value = NextToken(rest);
-              for (std::size_t index = 0; index < kSockstat.size(); ++index)
-              {
-                if (!seen[index] && std::get<0>(kSockstat[index]) == protocol &&
-                    std::get<1>(kSockstat[index]) == name)
-                {
-                  if (const auto parsed = ParseNumber<std::uint64_t>(value))
-                  {
-                    summary[std::get<2>(kSockstat[index])] = *parsed;
-                    seen[index] = true;
-                  }
-                  break;
-                }
-              }
-            }
-          });
+      ParseSockstat(*text, summary);
     }
   }
 

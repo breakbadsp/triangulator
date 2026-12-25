@@ -300,11 +300,13 @@ class TargetSampler final
     const auto pid = p_target ? p_target->pid_ : 0;
     std::size_t count = 0;
     std::size_t sleeping_without_wchan = 0;
-    bool threads_added = false;
     last_main_comm_ = {};
     if (p_target)
     {
-      threads_added = threads_.Rescan(pid, logger_);
+      if (threads_.Rescan(pid, logger_))
+      {
+        kernel_log_tids_dirty_ = true;
+      }
       const auto main_tid = static_cast<std::uint32_t>(pid);
       for (auto& thread : threads_.Threads())
       {
@@ -332,7 +334,14 @@ class TargetSampler final
     SendTick(pid, monotonic, wall, records);
     if (p_target)
     {
-      kernel_log_.Note(records, scratch_.kernel_log_, threads_added);
+      kernel_log_.Note(records, scratch_.kernel_log_, kernel_log_tids_dirty_);
+      // Clear dirty only when every cached thread was sampled in this tick;
+      // if a newly added thread failed TakeSample(), keep merging on later
+      // ticks until it appears in records.
+      if (count == threads_.Threads().size())
+      {
+        kernel_log_tids_dirty_ = false;
+      }
     }
     if (exit_report_sends_ > 0)
     {
@@ -603,6 +612,7 @@ class TargetSampler final
           std::format("getrandom: {}", session.error().message()));
     }
     threads_.Clear();
+    kernel_log_tids_dirty_ = true;
     session_ = *session;
     sequence_ = 0;
     resource_sequence_ = 0;
@@ -674,13 +684,13 @@ class TargetSampler final
         header.msg_iov = &iovs[index * 2];
         header.msg_iovlen = iov_count;
       }
-      if (::sendmmsg(endpoint.socket_.Get(), messages.data(),
-                     static_cast<unsigned int>(batch), MSG_DONTWAIT) < 0 &&
-          errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS)
-      {
-        logger_.Warn("UDP send failed; samples dropped");
-        break;
-      }
+      SendDatagramBatch(std::span{messages}.first(batch), logger_,
+                        [socket = endpoint.socket_.Get()](
+                            mmsghdr* p_batch, unsigned int p_count) noexcept
+                        {
+                          return ::sendmmsg(socket, p_batch, p_count,
+                                            MSG_DONTWAIT);
+                        });
     }
     ++sequence_;
   }
@@ -698,6 +708,7 @@ class TargetSampler final
   ThreadCache threads_;
   std::array<char, 16> last_main_comm_{};
   KernelLog kernel_log_;
+  bool kernel_log_tids_dirty_ = true;
   ExitStatusWatch exit_status_;
   exit_wire::Report exit_report_{};
   int exit_report_sends_ = 0;

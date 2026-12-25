@@ -1500,43 +1500,91 @@ void TestResourceParsing()
   const std::string_view io =
       "rchar: 11\nwchar: 22\nsyscr: 3\nsyscw: 4\nread_bytes: 5\n"
       "write_bytes: 6\ncancelled_write_bytes: 7\n";
+  auto io_summary = resource_wire::EmptySummary();
+  ParseProcessIo(io, io_summary);
+  Require(io_summary[Field("io_rchar")] == 11 &&
+              io_summary[Field("io_wchar")] == 22 &&
+              io_summary[Field("io_syscr")] == 3 &&
+              io_summary[Field("io_syscw")] == 4 &&
+              io_summary[Field("io_read_bytes")] == 5 &&
+              io_summary[Field("io_write_bytes")] == 6 &&
+              io_summary[Field("io_cancelled_write_bytes")] == 7,
+          "process io single-pass parser");
+  ParseProcessIo("read_bytes_extra: 1\n", io_summary);
+  Require(io_summary[Field("io_read_bytes")] == resource_wire::kUnavailable,
+          "a longer io key is not the key");
   Require(FindKeyValue(io, "write_bytes") == 6 &&
-              FindKeyValue(io, "cancelled_write_bytes") == 7,
-          "process io keys");
-  Require(!FindKeyValue("read_bytes_extra: 1\n", "read_bytes"),
-          "a longer key is not the key");
-  Require(FindKeyValue("Udp6InErrors                     \t42\n",
-                       "Udp6InErrors") == 42,
-          "snmp6 key and value separated by blanks");
+              !FindKeyValue("read_bytes_extra: 1\n", "read_bytes"),
+          "FindKeyValue prefix check");
 
   const std::string_view snmp =
       "Tcp: RtoAlgorithm MaxConn ActiveOpens RetransSegs\n"
       "Tcp: 1 -1 607048 4246\n"
       "Udp: InDatagrams RcvbufErrors\nUdp: 9 1297\n";
+  const std::string_view snmp6 =
+      "Udp6InDatagrams                  \t10\n"
+      "Udp6InErrors                     \t42\n"
+      "Udp6RcvbufErrors                 \t3\n";
   const std::string_view netstat =
       "TcpExt: SyncookiesSent ListenOverflows ListenDrops\n"
       "TcpExt: 0 12 13\n"
       "IpExt: InNoRoutes\nIpExt: 5\n";
-  Require(FindTableCounter(snmp, "Tcp", "RetransSegs") == 4246 &&
-              FindTableCounter(snmp, "Udp", "RcvbufErrors") == 1297,
-          "snmp counters");
-  Require(!FindTableCounter(snmp, "Tcp", "MaxConn"),
-          "a signed value is not a counter");
-  Require(FindTableCounter(netstat, "TcpExt", "ListenOverflows") == 12,
-          "netstat counters");
-  Require(!FindTableCounter(netstat, "Tcp", "ListenOverflows"),
-          "TcpExt is not the Tcp section");
-  Require(!FindTableCounter(netstat, "TcpExt", "TCPRcvQDrop"),
-          "a counter this kernel lacks is unavailable");
+  auto net_summary = resource_wire::EmptySummary();
+  ParseTableCounters(snmp, resource_counters::kSnmp, net_summary);
+  Require(net_summary[Field("net_tcp_active_opens")] == 607048 &&
+              net_summary[Field("net_tcp_retrans_segs")] == 4246 &&
+              net_summary[Field("net_udp_in_datagrams")] == 9 &&
+              net_summary[Field("net_udp_rcvbuf_errors")] == 1297 &&
+              net_summary[Field("net_udp_in_errors")] ==
+                  resource_wire::kUnavailable,
+          "snmp single-pass counters");
+  ParseSnmp6(snmp6, resource_counters::kSnmp, net_summary);
+  Require(net_summary[Field("net_udp_in_datagrams")] == 19 &&
+              net_summary[Field("net_udp_rcvbuf_errors")] == 1300 &&
+              net_summary[Field("net_udp_in_errors")] ==
+                  resource_wire::kUnavailable,
+          "snmp6 adds IPv6 UDP counters only to available IPv4 values");
+  // Signed value (-1) must not parse as a counter; TcpExt must not match Tcp.
+  auto signed_summary = resource_wire::EmptySummary();
+  ParseTableCounters(
+      "Tcp: ActiveOpens\nTcp: -1\nTcpExt: ActiveOpens\nTcpExt: 9\n",
+      resource_counters::kSnmp, signed_summary);
+  Require(signed_summary[Field("net_tcp_active_opens")] ==
+              resource_wire::kUnavailable,
+          "signed counter rejected and TcpExt does not match Tcp");
+  ParseTableCounters(netstat, resource_counters::kNetstat, net_summary);
+  Require(net_summary[Field("net_syncookies_sent")] == 0 &&
+              net_summary[Field("net_listen_overflows")] == 12 &&
+              net_summary[Field("net_listen_drops")] == 13 &&
+              net_summary[Field("net_tcp_rcvq_drop")] ==
+                  resource_wire::kUnavailable,
+          "netstat single-pass counters; missing stays unavailable");
+  auto wrong_section = resource_wire::EmptySummary();
+  ParseTableCounters("Tcp: ListenOverflows\nTcp: 99\n",
+                     resource_counters::kNetstat, wrong_section);
+  Require(wrong_section[Field("net_listen_overflows")] ==
+              resource_wire::kUnavailable,
+          "Tcp section does not match TcpExt");
 
   const std::string_view sockstat =
       "sockets: used 1214\nTCP: inuse 23 orphan 0 tw 773 alloc 49 mem 151\n"
-      "UDP: inuse 12 mem 263\n";
-  Require(FindSockstat(sockstat, "TCP", "mem") == 151 &&
-              FindSockstat(sockstat, "UDP", "mem") == 263 &&
-              FindSockstat(sockstat, "TCP", "tw") == 773,
-          "sockstat values");
-  Require(!FindSockstat(sockstat, "UDPLITE", "mem"), "missing protocol");
+      "UDP: inuse 12 mem 263\nUDPLITE: inuse 5 mem 99\n";
+  auto sock_summary = resource_wire::EmptySummary();
+  ParseSockstat(sockstat, sock_summary);
+  Require(sock_summary[Field("sockstat_tcp_inuse")] == 23 &&
+              sock_summary[Field("sockstat_tcp_orphan")] == 0 &&
+              sock_summary[Field("sockstat_tcp_tw")] == 773 &&
+              sock_summary[Field("sockstat_tcp_alloc")] == 49 &&
+              sock_summary[Field("sockstat_tcp_mem")] == 151 &&
+              sock_summary[Field("sockstat_udp_inuse")] == 12 &&
+              sock_summary[Field("sockstat_udp_mem")] == 263,
+          "sockstat single-pass values");
+  ParseSockstat("UDPLITE: inuse 5 mem 99\n", sock_summary);
+  Require(
+      sock_summary[Field("sockstat_udp_mem")] == resource_wire::kUnavailable &&
+          sock_summary[Field("sockstat_tcp_mem")] ==
+              resource_wire::kUnavailable,
+      "missing TCP/UDP protocols stay unavailable");
 
   Require(ParseCgroupPath("12:cpu:/x\n0::/system.slice/app.service\n") ==
               "/system.slice/app.service",
@@ -1553,9 +1601,14 @@ void TestMemoryCgroupAndInterfaceParsing()
       "Name:\tworker\nVmPeak:\t 9000 kB\nVmHWM:\t 2048 kB\nVmRSS:\t 1024 kB\n"
       "RssAnon:\t 512 kB\nRssFile:\t 400 kB\nRssShmem:\t 112 kB\n"
       "VmSwap:\t 0 kB\n";
-  Require(FindKilobytes(status, "VmRSS") == 1024 * 1024 &&
-              FindKilobytes(status, "VmHWM") == 2048 * 1024 &&
-              FindKilobytes(status, "VmSwap") == 0,
+  resource_wire::SummaryValues full_status = resource_wire::EmptySummary();
+  ParseProcessMemory(status, full_status);
+  Require(full_status[Field("rss_bytes")] == 1024 * 1024 &&
+              full_status[Field("rss_anon_bytes")] == 512 * 1024 &&
+              full_status[Field("rss_file_bytes")] == 400 * 1024 &&
+              full_status[Field("rss_shmem_bytes")] == 112 * 1024 &&
+              full_status[Field("rss_peak_bytes")] == 2048 * 1024 &&
+              full_status[Field("swap_bytes")] == 0,
           "status memory lines are in bytes");
   resource_wire::SummaryValues parsed = resource_wire::EmptySummary();
   ParseProcessMemory(
@@ -1589,11 +1642,14 @@ void TestMemoryCgroupAndInterfaceParsing()
   Require(
       host[Field("host_mem_available_bytes")] == resource_wire::kUnavailable,
       "an old kernel without MemAvailable leaves it unavailable");
-  Require(!FindKilobytes("VmRSS:\t12 MB\n", "VmRSS"),
+  ParseProcessMemory("VmRSS:\t12 MB\n", parsed);
+  Require(parsed[Field("rss_bytes")] == resource_wire::kUnavailable,
           "a line that is not in kB is unavailable");
-  Require(!FindKilobytes("Name:\tx\n", "VmRSS"),
+  ParseProcessMemory("Name:\tx\n", parsed);
+  Require(parsed[Field("rss_bytes")] == resource_wire::kUnavailable,
           "a kernel thread has no VmRSS");
-  Require(!FindKilobytes("VmRSSX:\t1 kB\n", "VmRSS"),
+  ParseProcessMemory("VmRSSX:\t1 kB\n", parsed);
+  Require(parsed[Field("rss_bytes")] == resource_wire::kUnavailable,
           "a longer key is not the key");
   Require(ParseCgroupNumber("1073741824\n") == 1073741824, "cgroup number");
   Require(!ParseCgroupNumber("max\n"), "no limit has no headroom");
@@ -1963,6 +2019,31 @@ void TestMemoryParsing()
   Require(FindStatField(stat, 10) == 10u && FindStatField(stat, 12) == 12u &&
               !FindStatField(stat, 60),
           "stat fields by number");
+  auto mem_summary = memory_wire::EmptySummary();
+  ParseMemoryFaults(stat, mem_summary);
+  Require(mem_summary[memory_wire::Field("minor_faults")] == 10u &&
+              mem_summary[memory_wire::Field("major_faults")] == 12u,
+          "memory fault single-pass parser");
+  ParseMemoryFaults("42 (a b) S 4 5", mem_summary);
+  Require(mem_summary[memory_wire::Field("minor_faults")] ==
+                  memory_wire::kUnavailable &&
+              mem_summary[memory_wire::Field("major_faults")] ==
+                  memory_wire::kUnavailable,
+          "truncated stat leaves faults unavailable");
+  ParseMemoryStatus(
+      "Name:\tworker\nVmPeak:\t 9000 kB\nVmSize:\t 8000 kB\nVmLck:\t 16 kB\n"
+      "VmData:\t 3000 kB\nVmStk:\t 132 kB\nVmExe:\t 44 kB\nVmLib:\t 500 kB\n"
+      "VmPTE:\t 28 kB\n",
+      mem_summary);
+  Require(mem_summary[memory_wire::Field("vm_peak_bytes")] == 9000 * 1024 &&
+              mem_summary[memory_wire::Field("vm_size_bytes")] == 8000 * 1024 &&
+              mem_summary[memory_wire::Field("vm_locked_bytes")] == 16 * 1024 &&
+              mem_summary[memory_wire::Field("vm_data_bytes")] == 3000 * 1024 &&
+              mem_summary[memory_wire::Field("vm_stack_bytes")] == 132 * 1024 &&
+              mem_summary[memory_wire::Field("vm_exe_bytes")] == 44 * 1024 &&
+              mem_summary[memory_wire::Field("vm_lib_bytes")] == 500 * 1024 &&
+              mem_summary[memory_wire::Field("vm_pte_bytes")] == 28 * 1024,
+          "memory status single-pass parser");
   const std::string_view limits =
       "Limit                     Soft Limit           Hard Limit           "
       "Units\n"
@@ -1970,12 +2051,17 @@ void TestMemoryParsing()
       "bytes\n"
       "Max address space         unlimited            unlimited            "
       "bytes\n";
-  Require(FindSoftLimit(limits, "Max stack size") == 8388608 &&
-              FindSoftLimit(limits, "Max address space") ==
-                  memory_wire::kUnavailable &&
-              FindSoftLimit(limits, "Max locked memory") ==
+  ParseMemoryLimits(limits, mem_summary);
+  Require(mem_summary[memory_wire::Field("stack_limit_bytes")] == 8388608 &&
+              mem_summary[memory_wire::Field("address_space_limit_bytes")] ==
                   memory_wire::kUnavailable,
-          "soft limits; unlimited and missing are unavailable");
+          "soft limits single-pass parser; unlimited is unavailable");
+  ParseMemoryLimits("Max locked memory 65536 65536 bytes\n", mem_summary);
+  Require(mem_summary[memory_wire::Field("stack_limit_bytes")] ==
+                  memory_wire::kUnavailable &&
+              mem_summary[memory_wire::Field("address_space_limit_bytes")] ==
+                  memory_wire::kUnavailable,
+          "missing limits stay unavailable");
 }
 
 // Samples this test process: a deadline in the past stops before the first
@@ -3115,6 +3201,33 @@ void TestKernelLogNoteSkipAndNestedNames()
   Require(log.Threads().size() == 3 && log.Threads()[2] == 99,
           "added thread is merged");
 
+  // Simulate a failed first TakeSample(): Rescan added a thread (dirty=true),
+  // tick 1 sampled fewer records than cached threads (count < cached) so
+  // dirty stays true; tick 2 has Rescan=false but dirty is still true so the
+  // previously failed thread's TID is merged on tick 2.
+  bool dirty = true;
+  const std::size_t cached_threads = 3;
+  records[0].tid_ = 10;
+  records[1].tid_ = 20;
+  const std::size_t tick1_count = 2;  // TID 77 failed TakeSample on tick 1
+  log.Note(std::span{records}.first(tick1_count), scratch, dirty);
+  if (tick1_count == cached_threads)
+  {
+    dirty = false;
+  }
+  Require(dirty, "failed first sample keeps kernel_log_tids_dirty_ set");
+  std::array<wire::Record, 3> tick2{};
+  tick2[0].tid_ = 10;
+  tick2[1].tid_ = 20;
+  tick2[2].tid_ = 77;
+  log.Note(tick2, scratch, dirty);
+  if (tick2.size() == cached_threads)
+  {
+    dirty = false;
+  }
+  Require(!dirty && std::ranges::binary_search(log.Threads(), 77u),
+          "thread missed on tick 1 is merged on tick 2 even without rescan");
+
   // Nested PID namespace: renames still register even when no thread was added.
   const auto nested_link = std::format("{}/pidns_nested", root);
   std::filesystem::create_symlink("pid:[4026532999]", nested_link);
@@ -3160,6 +3273,115 @@ void TestParseHexAndWchanEdgeCases()
           "shorter prefix of kept wchan forces full read");
 }
 
+// SendDatagramBatch must advance on partial sendmmsg returns, retry EINTR
+// within bounds, skip a failing datagram and continue the rest of the batch,
+// and warn only on hard errors (not EAGAIN/EWOULDBLOCK/ENOBUFS).
+void TestSendDatagramBatch()
+{
+  // 1. Partial return: 2 sent, then remaining 3 sent.
+  {
+    std::array<mmsghdr, 5> messages{};
+    std::vector<std::size_t> sent_indices;
+    RateLimitedLogger logger;
+    SendDatagramBatch(messages, logger,
+                      [&](mmsghdr* p_batch, unsigned int p_count) -> int
+                      {
+                        const auto offset =
+                            static_cast<std::size_t>(p_batch - messages.data());
+                        const unsigned int take = offset == 0 ? 2 : p_count;
+                        for (unsigned int index = 0; index < take; ++index)
+                        {
+                          sent_indices.push_back(offset + index);
+                        }
+                        return static_cast<int>(take);
+                      });
+    Require(sent_indices == std::vector<std::size_t>{0, 1, 2, 3, 4} &&
+                !logger.Warned(),
+            "partial sendmmsg delivers every remaining datagram");
+  }
+  // 2. Mid-batch hard error (EPERM): datagram 0 succeeds, 1 fails with EPERM
+  //    (warns and skips), datagrams 2 and 3 still go out.
+  {
+    std::array<mmsghdr, 4> messages{};
+    std::vector<std::size_t> sent_indices;
+    RateLimitedLogger logger;
+    SendDatagramBatch(messages, logger,
+                      [&](mmsghdr* p_batch, unsigned int p_count) -> int
+                      {
+                        const auto offset =
+                            static_cast<std::size_t>(p_batch - messages.data());
+                        if (offset == 0)
+                        {
+                          sent_indices.push_back(0);
+                          return 1;
+                        }
+                        if (offset == 1)
+                        {
+                          errno = EPERM;
+                          return -1;
+                        }
+                        for (unsigned int index = 0; index < p_count; ++index)
+                        {
+                          sent_indices.push_back(offset + index);
+                        }
+                        return static_cast<int>(p_count);
+                      });
+    Require(
+        sent_indices == std::vector<std::size_t>{0, 2, 3} && logger.Warned(),
+        "mid-batch hard error warns, skips failed datagram, and sends rest");
+  }
+  // 3. EAGAIN on first datagram skips without warning and continues; EINTR
+  //    retries the same datagram.
+  {
+    std::array<mmsghdr, 3> messages{};
+    std::vector<std::size_t> sent_indices;
+    bool injected_eintr = false;
+    RateLimitedLogger logger;
+    SendDatagramBatch(messages, logger,
+                      [&](mmsghdr* p_batch, unsigned int p_count) -> int
+                      {
+                        const auto offset =
+                            static_cast<std::size_t>(p_batch - messages.data());
+                        if (offset == 0)
+                        {
+                          errno = EAGAIN;
+                          return -1;
+                        }
+                        if (offset == 1 && !injected_eintr)
+                        {
+                          injected_eintr = true;
+                          errno = EINTR;
+                          return -1;
+                        }
+                        for (unsigned int index = 0; index < p_count; ++index)
+                        {
+                          sent_indices.push_back(offset + index);
+                        }
+                        return static_cast<int>(p_count);
+                      });
+    Require(
+        sent_indices == std::vector<std::size_t>{1, 2} && !logger.Warned(),
+        "EAGAIN skips silently, EINTR retries, and remaining datagrams send");
+  }
+}
+
+// /proc/PID/comm pre-filter must match ParseStat's 15-byte truncation for long
+// kernel thread names and fall back to /proc/PID/stat on escaped characters.
+void TestDiscoveryCommPreFilterParity()
+{
+  const auto long_comm = NormalizeCommPreFilter("kworker/0:0H-kblockd\n");
+  const auto stat = ParseStat(FakeStat(11, "kworker/0:0H-kblockd", 'S', 1));
+  Require(long_comm && stat && *long_comm == Text(stat->name_),
+          "long kernel-thread comm truncates to 15 bytes like ParseStat");
+  Config config;
+  config.process_patterns_ = {"kworker/0:0H-kb"};
+  Require(Selection(config, *long_comm) == target_wire::kOtherRuleSelected,
+          "15-byte rule matches normalized long kernel-thread comm");
+  Require(!NormalizeCommPreFilter("has\\slash\n") &&
+              !NormalizeCommPreFilter("has\nnewline\n"),
+          "comm with backslash or embedded newline forces /proc/PID/stat read");
+}
+
 int main()
 {
   try
@@ -3175,12 +3397,14 @@ int main()
     TestDiscoveryTransitions();
     TestDiscoveryCapacity();
     TestDiscoveryIgnoresChildren();
+    TestDiscoveryCommPreFilterParity();
     TestDirectoryReadErrors();
     TestUncertainIdentity();
     TestFindTargetTaskFallback();
     TestThreadRescanReadFailure();
     TestQuietThreadSkip();
     TestParseHexAndWchanEdgeCases();
+    TestSendDatagramBatch();
     TestFullReadEveryTick();
     TestExitedThreadIsSilent();
     TestSharedDescriptorBudget();

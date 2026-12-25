@@ -88,6 +88,34 @@ struct DiscoverySlot
   return std::ranges::contains(p_config.critical_names_, Text(p_slot.name_));
 }
 
+// Normalizes /proc/PID/comm text to match what ParseStat() extracts from
+// /proc/PID/stat: strips the single trailing newline and truncates to
+// kMaxRuleBytes (15) bytes (kernel threads can have longer comm names).
+// Returns nullopt if the text contains an embedded newline or backslash where
+// stat escaping could differ, telling the caller to fall back to
+// /proc/PID/stat.
+[[nodiscard]] constexpr std::optional<std::string_view> NormalizeCommPreFilter(
+    std::string_view p_raw) noexcept
+{
+  if (p_raw.ends_with('\n'))
+  {
+    p_raw.remove_suffix(1);
+  }
+  if (p_raw.find('\n') != std::string_view::npos ||
+      p_raw.find('\\') != std::string_view::npos)
+  {
+    return std::nullopt;
+  }
+  return p_raw.substr(0, std::min(p_raw.size(), kMaxRuleBytes));
+}
+
+static_assert(NormalizeCommPreFilter("kworker/0:0H-kblockd\n") ==
+                  "kworker/0:0H-kb" &&
+              NormalizeCommPreFilter("orders-api\n") == "orders-api" &&
+              NormalizeCommPreFilter("\n") == "" &&
+              !NormalizeCommPreFilter("a\\b\n") &&
+              !NormalizeCommPreFilter("a\nb\n"));
+
 // The ID text for a process name: bytes that an ID cannot hold become '_'.
 [[nodiscard]] constexpr std::array<char, 32> IdBase(std::string_view p_name)
 {
@@ -358,14 +386,12 @@ class Discovery final
       {
         return {};
       }
-      auto comm = *comm_text;
-      if (comm.ends_with('\n'))
+      if (const auto comm = NormalizeCommPreFilter(*comm_text))
       {
-        comm.remove_suffix(1);
-      }
-      if (comm.empty() || Selection(p_config, comm) == 0)
-      {
-        return {};
+        if (comm->empty() || Selection(p_config, *comm) == 0)
+        {
+          return {};
+        }
       }
     }
     const auto descriptor =
