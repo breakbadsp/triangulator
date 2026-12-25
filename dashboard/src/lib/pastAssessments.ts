@@ -128,7 +128,15 @@ export function episodes(samples: readonly Sample[]): Episode[] {
       }
       episode.last = sample.at;
       episode.count++;
-      if (rank(item.level) < rank(episode.level))
+      const worseRank = rank(item.level) < rank(episode.level);
+      const worseMagnitude =
+        rank(item.level) === rank(episode.level) &&
+        typeof item.magnitude === "number" &&
+        Number.isFinite(item.magnitude) &&
+        (typeof episode.item.magnitude !== "number" ||
+          !Number.isFinite(episode.item.magnitude) ||
+          item.magnitude > episode.item.magnitude);
+      if (worseRank || worseMagnitude)
         Object.assign(episode, { level: item.level, item, at: sample.at });
     }
     for (const [key, episode] of open)

@@ -12,6 +12,8 @@ export interface Finding {
   hint?: string;
   /** Names one ongoing condition when the title wording changes with it. */
   key?: string;
+  /** Numeric severity measure used to keep the worst observation at one level. */
+  magnitude?: number;
   action?: {
     tid?: number;
     state?: string;

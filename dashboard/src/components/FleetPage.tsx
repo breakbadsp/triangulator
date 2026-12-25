@@ -33,7 +33,7 @@ import {
   tileModel,
   type TileModel,
 } from "../lib/fleet";
-import { LEVEL_ICONS } from "../lib/findings";
+import { LEVEL_ICONS, LEVEL_ORDER } from "../lib/findings";
 import { ErrorBanner } from "./ErrorBanner";
 import { TopBar } from "./TopBar";
 import "./fleet.css";
@@ -288,6 +288,26 @@ export function FleetPage() {
   const attention = counts.critical + counts.serious + counts.warning;
   const matchesSearch = (tile: TileModel) =>
     tile.search.includes(query.trim().toLowerCase());
+  const attentionTiles = active
+    .filter(
+      (tile) =>
+        matchesSearch(tile) &&
+        (tile.level === "critical" ||
+          tile.level === "serious" ||
+          tile.level === "warning") &&
+        tile.card !== null,
+    )
+    .sort((a, b) => {
+      const aRank =
+        a.level === "unknown"
+          ? LEVEL_ORDER.length
+          : LEVEL_ORDER.indexOf(a.level);
+      const bRank =
+        b.level === "unknown"
+          ? LEVEL_ORDER.length
+          : LEVEL_ORDER.indexOf(b.level);
+      return aRank - bRank;
+    });
   const shown = tiles.filter(matchesSearch).length;
   const filtered = !!query.trim();
   const inactiveShown = inactive.filter(matchesSearch).length;
@@ -531,6 +551,66 @@ export function FleetPage() {
             <p className="fleet-capacity warn">{notice}</p>
           </div>
         ))}
+        {attentionTiles.length > 0 && (
+          <section
+            id="fleet-attention"
+            className="fleet-attention"
+            aria-labelledby="fleet-attention-title"
+          >
+            <div className="fa-head">
+              <h3 id="fleet-attention-title">
+                Active issues ({attentionTiles.length})
+              </h3>
+              <small className="muted">
+                Sorted by severity across active targets
+              </small>
+            </div>
+            <ul>
+              {attentionTiles.map((tile) => {
+                const top = tile.card?.findings[0];
+                const extra =
+                  (tile.card?.findings.length ?? 0) -
+                  1 +
+                  (tile.card?.more ?? 0);
+                return (
+                  <li key={tile.key} className={"fa-row lvl-" + tile.level}>
+                    <span className="ic" aria-hidden="true">
+                      {tile.level !== "unknown" ? LEVEL_ICONS[tile.level] : "?"}
+                    </span>
+                    <div className="fa-body">
+                      <div className="fa-top">
+                        <a
+                          className="fa-link"
+                          href={targetHref(tile.key, query)}
+                        >
+                          {tile.name}
+                        </a>
+                        <span className="fa-key muted">
+                          {tile.host} · {tile.id}
+                        </span>
+                        <span className="fa-verdict">{tile.verdict}</span>
+                      </div>
+                      {top && (
+                        <div className="fa-finding">
+                          <strong>{top.title}</strong>
+                          {top.detail && (
+                            <span className="muted"> — {top.detail}</span>
+                          )}
+                          {extra > 0 && (
+                            <span className="fa-more muted">
+                              {" "}
+                              (+{extra} more)
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
         <div id="fleet-grid" className="fleet-grid">
           {active.map(renderTile)}
           {(control.enabled || control.reason) && (

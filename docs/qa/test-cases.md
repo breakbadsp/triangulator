@@ -10,6 +10,8 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-156 | NOT_RUN | - | - | - |
+| QA-155 | NOT_RUN | - | - | - |
 | QA-154 | FAILED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060003Z-v031-bugbench/index.md) | [Evidence](runs/20261225T060003Z-v031-bugbench/index.md) |
 | QA-153 | NOT_RUN | - | - | - |
 | QA-152 | NOT_RUN | - | - | - |
@@ -964,3 +966,17 @@
 - Driver: judged
 - Test: During QA-108, keep Targets visible in a second tab for at least 70 seconds. Compare the tile and warning count with the process assessment while resident memory keeps growing. Check the process identity in both tabs.
 - Expected: The same target warns on both pages once the overview has at least six distinct readings spanning 30 seconds of steady growth. The warning count includes that process. The pages can show different slopes because they sample at different intervals.
+
+## QA-155: Frozen process severity and lost thread visibility
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Stop all threads of a monitored process with `SIGSTOP` and inspect both Targets and the process dashboard, then resume with `SIGCONT`. Separately monitor a process owned by another user where most or all thread wait states are unreadable (`no_access`).
+- Expected: Stopping every active thread raises a critical finding ("All N threads are stopped" or "Process is stopped") and "Needs attention now" on both views, and returns to Healthy after `SIGCONT`. When more than half of active threads are unreadable, both views warn of lost visibility instead of showing Healthy.
+
+## QA-156: Active issues summary on Targets
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Monitor at least two active targets where one has a critical condition and another has a serious or warning condition alongside a healthy target. Open Targets, inspect the Active issues panel, filter by target name, then return all targets to Healthy.
+- Expected: Active issues lists only warning, serious, and critical active targets sorted worst-first with a direct link to each dashboard, narrows with the search box, makes no extra API requests beyond `/api/fleet`, and disappears once all active targets are healthy.

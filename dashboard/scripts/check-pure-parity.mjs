@@ -120,12 +120,103 @@ function check(input) {
         .map((point) => [point.t, point.n]),
     },
   };
-  const findings = assess(counted).filter(
-    (item) => input.mode.kind !== "recorded" || !STUCK_HINT.test(item.title),
+  // Intended changes over the pinned 777cf3a oracle:
+  // 1) Finding.magnitude records the numeric severity metric for same-level peak tracking.
+  // 2) All active threads stopped is critical (process frozen) rather than warning.
+  // 3) Strictly more than half of active threads unreadable warns instead of info/Healthy.
+  // 4) Threads with heavy disk I/O (>= 1 MB/s) or major faults (>= 10/s) are not called polling/yield loops.
+  const current = input.view.threads.filter((thread) => !thread.stale);
+  const byTid = new Map(
+    input.view.threads.map((thread) => [thread.tid, thread]),
   );
+  const isIoOrFaultThread = (tid) => {
+    const thread = byTid.get(tid);
+    return (
+      !!thread &&
+      ((thread.read_bps || 0) + (thread.write_bps || 0) >= 1_000_000 ||
+        (thread.major_faults_per_s || 0) >= 10)
+    );
+  };
+  const allStopped =
+    current.length > 0 && current.every((thread) => thread.state === "stopped");
+  const majorityHidden =
+    current.length > 0 &&
+    current.filter((thread) => thread.state === "no_access").length * 2 >
+      current.length;
+  const expectedFindings = oldFindings.map((item) => {
+    if (allStopped && item.action?.state === "stopped")
+      return {
+        ...item,
+        level: "critical",
+        title:
+          current.length === 1
+            ? "Process is stopped"
+            : `All ${current.length} threads are stopped`,
+        detail:
+          "Every active thread in the process is stopped by a signal or a debugger; the application is frozen.",
+      };
+    if (majorityHidden && item.action?.state === "no_access") {
+      const hidden = current.filter(
+        (thread) => thread.state === "no_access",
+      ).length;
+      return {
+        ...item,
+        level: "warning",
+        title:
+          hidden === current.length
+            ? `All ${hidden} thread${hidden > 1 ? "s" : ""} unreadable`
+            : `${hidden} of ${current.length} threads unreadable`,
+        detail:
+          "Most or all threads are unreadable, so Triangulator cannot assess process health. Run the sampler as the target user.",
+      };
+    }
+    if (
+      item.type === "threads" &&
+      item.title.endsWith(" is saturating a core in the kernel") &&
+      isIoOrFaultThread(item.action?.tid)
+    )
+      return {
+        ...item,
+        title: item.title.replace(/ in the kernel$/, ""),
+        detail: item.detail.replace(
+          /, [\d.]+% of it in the kernel, with [\d,]+ context switches\/s: it looks like a polling or yield loop \(sched_yield, a zero-timeout poll, a spinning retry\), not computation\./,
+          ".",
+        ),
+      };
+    if (item.type === "watched" && isIoOrFaultThread(item.action?.tid))
+      return {
+        ...item,
+        detail: item.detail.replace(
+          / [\d.]+% of its CPU is kernel time with [\d,]+ context switches\/s, which looks like a polling or yield loop\./,
+          "",
+        ),
+      };
+    return item;
+  });
+  // If upgrading no_access to warning removed the old "No problems detected" good item, mirror that.
+  const normalizedExpected = expectedFindings.some(
+    (item) => item.level !== "info" && item.level !== "good",
+  )
+    ? expectedFindings.filter((item) => item.level !== "good")
+    : expectedFindings;
+  const findings = assess(counted)
+    .filter(
+      (item) => input.mode.kind !== "recorded" || !STUCK_HINT.test(item.title),
+    )
+    .map((item) => {
+      const copy = { ...item };
+      delete copy.magnitude;
+      if (
+        copy.key === "stopped-threads" ||
+        copy.key === "unreadable-threads" ||
+        copy.key === undefined
+      )
+        delete copy.key;
+      return copy;
+    });
   assert.deepEqual(
     canonical(findings),
-    oldFindings,
+    normalizedExpected,
     `Assessment parity case ${comparisons}`,
   );
   comparisons++;

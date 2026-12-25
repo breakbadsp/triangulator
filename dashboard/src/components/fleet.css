@@ -435,3 +435,90 @@
 .fleet-inactive p {
   margin: 12px 0;
 }
+.fleet-attention {
+  margin: 0 0 18px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--line));
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.fa-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.fa-head h3 {
+  margin: 0;
+  font-size: 15px;
+  letter-spacing: -0.015em;
+}
+.fleet-attention ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.fa-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 92%, var(--line));
+}
+.fa-row .ic {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+  flex: none;
+  margin-top: 2px;
+}
+.fa-body {
+  min-width: 0;
+  flex: 1;
+}
+.fa-top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fa-link {
+  font-weight: 600;
+  color: inherit;
+  text-decoration: none;
+}
+.fa-link:hover,
+.fa-link:focus-visible {
+  text-decoration: underline;
+  color: var(--accent-ink);
+}
+.fa-key {
+  font-size: 12px;
+}
+.fa-verdict {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.fa-finding {
+  margin-top: 3px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.fa-more {
+  font-size: 12px;
+  white-space: nowrap;
+}

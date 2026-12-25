@@ -37,8 +37,19 @@ export const peerWindowZero = (item: ResourceSocket) =>
 export function assessResources(r: Resources | null | undefined, now: number) {
   const findings: Finding[] = [];
   if (!r?.available) return findings;
-  const add = (level: Level, title: string, detail: string) =>
-    findings.push({ type: "resources", level, title, detail });
+  const add = (
+    level: Level,
+    title: string,
+    detail: string,
+    magnitude?: number | null,
+  ) =>
+    findings.push({
+      type: "resources",
+      level,
+      title,
+      detail,
+      magnitude: magnitude ?? undefined,
+    });
   if (r.stale)
     add(
       "warning",
@@ -56,24 +67,28 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "serious",
       `I/O is stalling all work ${pct(stall(io.full))} of the time`,
       `Every non-idle task ${where} was waiting for I/O at once. Look at disk latency, fsync-heavy code, or a noisy neighbour on the device.`,
+      stall(io.full),
     );
   else if ((stall(io.some) ?? 0) >= 10)
     add(
       "warning",
       `Tasks wait for I/O ${pct(stall(io.some))} of the time`,
       `Some tasks ${where} were stalled on I/O. Storage reads ${perSec(r.io?.read_bps)}, writes ${perSec(r.io?.write_bps)} by this process.`,
+      stall(io.some),
     );
   if ((stall(memory.full) ?? 0) >= 2)
     add(
       "serious",
       `Memory is thrashing (${pct(stall(memory.full))} full stall)`,
       `All tasks ${where} were waiting on reclaim or swap at once. The workload needs more memory or a higher memory.high.`,
+      stall(memory.full),
     );
   else if ((stall(memory.some) ?? 0) >= 5)
     add(
       "warning",
       `Tasks wait for memory ${pct(stall(memory.some))} of the time`,
       `Reclaim, swap-in or refaults ${where}. Check memory limits and growth.`,
+      stall(memory.some),
     );
   // Name the quota only when cpu.max sets one; "max" has a period and no quota.
   const cpuLimit = r.cgroup_limits?.cpu || {},
@@ -87,6 +102,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
         : noQuota
           ? "More tasks are runnable than the cores can run. The cgroup has no CPU quota (cpu.max is max)."
           : "CPU contention or the cgroup’s CPU quota (cpu.max) is throttling the target.",
+      stall(cpu.some),
     );
   const fds = r.fds || {};
   if (isNum(fds.open) && isNum(fds.soft_limit) && fds.soft_limit > 0) {
@@ -96,6 +112,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
         used >= 90 ? "critical" : "warning",
         `${pct(used)} of file descriptors in use`,
         `${String(fds.open)} of ${String(fds.soft_limit)} (soft RLIMIT_NOFILE). At the limit, accept(), open() and socket() fail with EMFILE. Look for a descriptor leak or raise LimitNOFILE.`,
+        used,
       );
   }
   const network = r.network || {},
@@ -112,12 +129,14 @@ export function assessResources(r: Resources | null | undefined, now: number) {
         ? `Accept queue of ${String(overflowing[0].local)} is ${pct(overflowing[0].accept_fill_pct)} full. `
         : "") +
         "A listener’s accept queue overflowed in the last interval (namespace-wide counter). The app is not accepting fast enough, or the backlog is too small.",
+      grew("listen_drops") || grew("listen_overflows"),
     );
   else if (overflowing[0])
     add(
       "warning",
       `Accept backlog of ${String(overflowing[0].local)} is ${pct(overflowing[0].accept_fill_pct)} full`,
       `${String(overflowing[0].rx_queue)} connections wait for accept() with a backlog of ${String(overflowing[0].tx_queue)}.`,
+      overflowing[0].accept_fill_pct,
     );
   const reading = top
     .filter((item) => !item.listener && (item.rx_fill_pct || 0) >= 80)
@@ -134,6 +153,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
         (reading.length > 1
           ? ` ${String(reading.length - 1)} more socket${reading.length > 2 ? "s" : ""} likewise.`
           : ""),
+      (item.drops_delta || 0) > 0 ? item.drops_delta : item.rx_fill_pct,
     );
   }
   const stuck = top
@@ -154,6 +174,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
           ? "; the peer advertises a zero window, so it is not reading."
           : `; send buffer ${pct(item.tx_fill_pct)} full.`) +
         " Writers to this socket will block or see EAGAIN.",
+      item.tx_queue,
     );
   }
   const udp = grew("udp_rcvbuf_errors");
@@ -162,6 +183,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "serious",
       `${String(udp)} UDP datagrams dropped: receive buffers full`,
       "A UDP reader in the target’s namespace is too slow or its SO_RCVBUF is too small (net.core.rmem_max caps it).",
+      udp,
     );
   const queued = queueDrops.reduce((sum, key) => sum + grew(key), 0);
   if (queued)
@@ -169,6 +191,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "warning",
       `${String(queued)} TCP packets dropped at full socket queues`,
       "Receive buffers or socket backlogs were full in the last interval: a reader is too slow.",
+      queued,
     );
   const sent = grew("tcp_out_segs"),
     retrans = grew("tcp_retrans_segs");
@@ -177,6 +200,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "warning",
       `${pct((100 * retrans) / sent)} of TCP segments retransmitted`,
       "Packet loss or congestion on some path; expect latency spikes. Check the sockets with retransmits below.",
+      (100 * retrans) / sent,
     );
   const tcpMemory = r.sockstat?.tcp_mem,
     pressureAt = r.limits?.tcp_mem?.[1];
@@ -198,6 +222,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "warning",
       `${String(closeWait)} connections in CLOSE-WAIT`,
       "Peers closed these connections but the app never closed its end. Usually a missing close() on an error path: a descriptor leak.",
+      closeWait,
     );
   const cg = r.cgroup_limits || {},
     mem = cg.memory || {},
@@ -208,12 +233,14 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "critical",
       `${String(mem.oom_kill_delta)} process${(mem.oom_kill_delta ?? 0) > 1 ? "es" : ""} killed by the OOM killer`,
       `The target’s cgroup reached its memory limit (${bytes(mem.max)}) and the kernel killed a process in it. Raise memory.max or find what grew.`,
+      mem.oom_kill_delta,
     );
   else if ((mem.max_events_delta ?? 0) > 0)
     add(
       "warning",
       "Memory limit reached",
       `The cgroup hit memory.max ${String(mem.max_events_delta)} time${(mem.max_events_delta ?? 0) > 1 ? "s" : ""} in the last interval, forcing reclaim before allocations could continue (${bytes(mem.current)} of ${bytes(mem.max)}).`,
+      mem.max_events_delta,
     );
   else if (
     isNum(mem.current) &&
@@ -225,12 +252,14 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "warning",
       `Cgroup memory is ${pct((100 * mem.current) / mem.max)} of its limit`,
       `${bytes(mem.current)} of ${bytes(mem.max)}. This includes reclaimable page cache; it is a problem if the process’s own memory (RSS ${bytes(r.memory?.rss)}) is most of it.`,
+      (100 * mem.current) / mem.max,
     );
   if ((quota.throttled_pct ?? 0) >= 5)
     add(
       (quota.throttled_pct ?? 0) >= 25 ? "serious" : "warning",
       `CPU quota throttled ${pct(quota.throttled_pct)} of periods`,
       `The cgroup’s CPU quota (${num((quota.quota_us ?? 0) / (quota.period_us ?? 0), 2)} cores) ran out, so runnable threads waited for the next period even if cores were idle. Raise cpu.max or reduce CPU use.`,
+      quota.throttled_pct,
     );
   if (
     isNum(pids.current) &&
@@ -242,6 +271,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "warning",
       `${String(pids.current)} of ${String(pids.max)} processes and threads in use`,
       "At the cgroup’s pids.max, fork() and thread creation fail with EAGAIN.",
+      (100 * pids.current) / pids.max,
     );
   const dropped =
       (network.if_rx_dropped?.delta || 0) + (network.if_tx_dropped?.delta || 0),
@@ -252,6 +282,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "warning",
       `Network interfaces dropped ${String(dropped)} and reported ${String(errored)} errors`,
       "Counted at the network card, before any socket (namespace-wide, last interval). Check interface queues, driver and cabling.",
+      dropped + errored,
     );
   const flags = r.flags || {};
   if (flags.other_network_namespace)

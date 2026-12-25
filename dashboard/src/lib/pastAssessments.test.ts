@@ -143,6 +143,67 @@ describe("past-assessment episodes", () => {
     expect(new Set(found.map((episode) => episode.key)).size).toBe(3);
     expect(scan.done).toBe(true);
   });
+
+  it("keeps the highest magnitude observation when severity stays the same", () => {
+    const samples: Sample[] = [
+      {
+        at: 10,
+        findings: [
+          {
+            type: "resources",
+            level: "warning",
+            title: "76.0% of file descriptors in use",
+            detail: "228 of 300",
+            magnitude: 76,
+          },
+        ],
+      },
+      {
+        at: 20,
+        findings: [
+          {
+            type: "resources",
+            level: "critical",
+            title: "92.0% of file descriptors in use",
+            detail: "276 of 300",
+            magnitude: 92,
+          },
+        ],
+      },
+      {
+        at: 30,
+        findings: [
+          {
+            type: "resources",
+            level: "critical",
+            title: "100% of file descriptors in use",
+            detail: "300 of 300",
+            magnitude: 100,
+          },
+        ],
+      },
+      {
+        at: 40,
+        findings: [
+          {
+            type: "resources",
+            level: "critical",
+            title: "95.0% of file descriptors in use",
+            detail: "285 of 300",
+            magnitude: 95,
+          },
+        ],
+      },
+    ];
+    const [episode] = episodes(samples);
+    expect(episode?.level).toBe("critical");
+    expect(episode?.at).toBe(30);
+    expect(episode?.item.title).toBe("100% of file descriptors in use");
+    expect(episode?.item.magnitude).toBe(100);
+    expect(episode?.first).toBe(10);
+    expect(episode?.last).toBe(40);
+    expect(episode?.count).toBe(4);
+  });
 });
 
 describe("checked periods", () => {
