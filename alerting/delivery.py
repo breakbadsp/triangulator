@@ -1,3 +1,4 @@
+import datetime as dt
 import email.message
 import json
 import logging
@@ -17,6 +18,8 @@ class Delivery:
         self.stopped = threading.Event()
         self.failures = 0
         self.dropped = 0
+        self.last_error = None
+        self.last_success_ts = None
         self.thread = threading.Thread(target=self.run, name="alert-delivery", daemon=True)
         self.thread.start()
 
@@ -38,8 +41,24 @@ class Delivery:
         message["From"] = config["from"]
         recipients = config["to"]
         message["To"] = ", ".join(recipients) if isinstance(recipients, list) else recipients
-        message["Subject"] = f"Triangulator: {event['status']} {event['rule']} {event['name']}"
-        message.set_content(json.dumps(event, indent=2))
+        message["Subject"] = (
+            f"[Triangulator {event['severity'].upper()}] "
+            f"{event['status']}: {event['rule']} ({event['name']})"
+        )
+        when = dt.datetime.fromtimestamp(event["ts"], dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        lines = [
+            f"Status:   {event['status']}",
+            f"Severity: {event['severity']}",
+            f"Rule:     {event['rule']}",
+            f"Target:   {event.get('target', event['group'])}",
+            f"Subject:  {event['name']} (TID {event['tid']})",
+            f"Time:     {when}",
+            "",
+            event["detail"],
+        ]
+        if event.get("dashboard_url"):
+            lines.extend(["", f"Dashboard: {event['dashboard_url']}"])
+        message.set_content("\n".join(lines) + "\n")
         with smtplib.SMTP(config["host"], config.get("port", 587), timeout=5) as client:
             if config.get("starttls", True):
                 client.starttls(context=ssl.create_default_context())
@@ -53,8 +72,10 @@ class Delivery:
             if self.config.get("deadman_url") and time.monotonic() >= next_ping:
                 try:
                     self.post(self.config["deadman_url"])
-                except Exception:
+                    self.last_success_ts = time.time()
+                except Exception as exc:
                     self.failures += 1
+                    self.last_error = str(exc)
                     logging.exception("Dead-man heartbeat failed")
                 next_ping = time.monotonic() + 60
             try:
@@ -71,9 +92,11 @@ class Delivery:
                 for attempt in range(3):
                     try:
                         send()
+                        self.last_success_ts = time.time()
                         break
-                    except Exception:
+                    except Exception as exc:
                         self.failures += 1
+                        self.last_error = str(exc)
                         logging.exception("Alert delivery failed (attempt %d/3)", attempt + 1)
                         if self.stopped.wait(min(2 ** attempt, 4)):
                             break

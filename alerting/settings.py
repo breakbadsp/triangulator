@@ -6,6 +6,7 @@ are saved to alert-settings.json in the data directory, layered over the TOML.
 import json
 import math
 import os
+import tomllib
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -14,6 +15,7 @@ DEFAULT_ALERTS = {
     "cpu_warn_pct": 50, "cpu_crit_pct": 90, "starve_run_delay_pct": 20,
     "cpu_sustain_secs": 5, "kernel_wait_secs": 5, "sampler_silent_secs": 10,
     "target_absent_secs": 5, "packet_loss_pct": 20, "reminder_secs": 1800,
+    "fd_warn_pct": 75, "fd_crit_pct": 90, "collector_silent_secs": 15,
 }
 
 # Alert rules the dashboard can switch on and off, with the settings each one
@@ -35,6 +37,20 @@ RULES = (
      "description": "Estimated datagram loss over the last minute above this."},
     {"rule": "access_lost", "label": "Access lost", "settings": (),
      "description": "Most threads report a hidden wait channel."},
+    {"rule": "process_frozen", "label": "Process frozen", "settings": (),
+     "description": "Every active thread in the process is stopped by a signal or debugger."},
+    {"rule": "process_exited", "label": "Process exited", "settings": (),
+     "description": "Target process exited or was killed."},
+    {"rule": "fd_exhaustion", "label": "File descriptor exhaustion", "settings": ("fd_warn_pct", "fd_crit_pct"),
+     "description": "Open file descriptors approach the soft RLIMIT_NOFILE limit."},
+    {"rule": "cgroup_oom", "label": "Cgroup OOM kill", "settings": (),
+     "description": "Kernel OOM killer terminated a process in the target's cgroup."},
+    {"rule": "socket_drops", "label": "Socket / queue drops", "settings": (),
+     "description": "Listen accept queue overflows or UDP receive buffer drops detected."},
+    {"rule": "watched_stuck", "label": "Watched thread stuck or spinning", "settings": (),
+     "description": "A watched thread stopped waking on schedule or saturated a core."},
+    {"rule": "collector_unreachable", "label": "Collector unreachable", "settings": ("collector_silent_secs",),
+     "description": "Alerting daemon cannot reach the collector HTTP API."},
 )
 RULE_NAMES = tuple(rule["rule"] for rule in RULES)
 # Editable settings: (label, unit, minimum, maximum).
@@ -48,6 +64,9 @@ SETTINGS = {
     "target_absent_secs": ("Absent for", "s", 1, 3600),
     "packet_loss_pct": ("Loss above", "%", 1, 100),
     "reminder_secs": ("Remind open alerts every", "s", 60, 604800),
+    "fd_warn_pct": ("FD warning threshold", "%", 1, 99),
+    "fd_crit_pct": ("FD critical threshold", "%", 2, 100),
+    "collector_silent_secs": ("Collector unreachable for", "s", 2, 3600),
 }
 SETTINGS_FILE = "alert-settings.json"
 
@@ -65,6 +84,8 @@ def validate_alerts(alerts):
         raise ValueError("window_s must be 5..10")
     if alerts["cpu_warn_pct"] >= alerts["cpu_crit_pct"]:
         raise ValueError("CPU warning threshold must be below the critical threshold")
+    if alerts["fd_warn_pct"] >= alerts["fd_crit_pct"]:
+        raise ValueError("FD warning threshold must be below the critical threshold")
     enabled = alerts.get("enabled", {})
     if not isinstance(enabled, dict) or set(enabled) - set(RULE_NAMES) or \
             any(type(value) is not bool for value in enabled.values()):
@@ -127,3 +148,36 @@ def validate_delivery(alerts, deadman_url=None):
     if smtp := alerts.get("smtp"):
         if not all(smtp.get(key) for key in ("host", "from", "to")):
             raise ValueError("SMTP requires host, from and to")
+
+
+def load_collector_config(config_path):
+    """Load alerting configuration from collector.toml and optional alert-settings.json."""
+    path = Path(config_path).resolve()
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    http_host = raw.get("http_host", "127.0.0.1")
+    if http_host in ("0.0.0.0", "::", ""):
+        http_host = "127.0.0.1"
+    http_port = int(raw.get("http_port", 9401))
+    if not 1 <= http_port <= 65535:
+        raise ValueError("http_port must be 1..65535")
+    base_dir = Path(os.environ.get("TRIANGULATOR_HOME") or path.parent)
+    data_dir = (base_dir / raw.get("data_dir", "./data")).resolve()
+    alert_dir = data_dir / "alerts"
+    raw_alerts = raw.get("alerts") or {}
+    if not isinstance(raw_alerts, dict):
+        raise ValueError("[alerts] must be a table")
+    merged_alerts = {**DEFAULT_ALERTS, **raw_alerts}
+    validate_alerts(merged_alerts)
+    deadman_url = raw.get("deadman_url")
+    validate_delivery(merged_alerts, deadman_url)
+    defaults = json.loads(json.dumps(merged_alerts))
+    config = {
+        "collector_url": f"http://{http_host}:{http_port}",
+        "data_dir": str(alert_dir),
+        "deadman_url": deadman_url,
+        "alerts": merged_alerts,
+        "alert_defaults": defaults,
+        "config_path": str(path),
+    }
+    load_settings(config)
+    return config
