@@ -22,6 +22,9 @@ import { HelpGuideProvider } from "../help/HelpGuide";
 import { Help } from "../help/Help";
 import { usePoll } from "../hooks/usePoll";
 import {
+  FLEET_POLL_MS,
+  type FleetRss,
+  observeRss,
   fleetCounts,
   fleetQuery,
   mergeOrder,
@@ -216,6 +219,22 @@ const loadLastTarget = async (signal: AbortSignal) => {
   return view;
 };
 
+function fleetLoader() {
+  let previous = new Map<string, FleetRss>();
+  return async (signal: AbortSignal) => {
+    const fleet = await loadFleet(signal);
+    const rss = new Map<string, FleetRss>();
+    for (const target of fleet.targets) {
+      const view = fleet.views.get(target.key);
+      if (!view || target.archived) continue;
+      const trend = observeRss(view, previous.get(target.key));
+      if (trend) rss.set(target.key, trend);
+    }
+    if (!signal.aborted) previous = rss;
+    return { ...fleet, rss };
+  };
+}
+
 export function FleetPage() {
   // The target page was left a moment ago. Keep its series growing, at its
   // own 1 Hz rate and also in a hidden tab, so its charts have no gap when the
@@ -224,7 +243,8 @@ export function FleetPage() {
   // The overview is a snapshot, so it may pause in a hidden tab. The target
   // page must not: its charts and findings are built from every 1 Hz reply,
   // and a pause would leave a gap in them.
-  const fleet = usePoll(loadFleet, 5000, { pauseWhenHidden: true });
+  const [load] = useState(fleetLoader);
+  const fleet = usePoll(load, FLEET_POLL_MS, { pauseWhenHidden: true });
   const control = fleet.data?.control ?? {
     enabled: false as const,
     reason: "",
@@ -250,6 +270,7 @@ export function FleetPage() {
           target,
           fleet.data?.views.get(target.key),
           fleet.data?.now ?? 0,
+          fleet.data?.rss.get(target.key)?.points,
         ),
   );
   const rank = new Map(

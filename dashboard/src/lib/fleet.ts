@@ -1,6 +1,11 @@
 import type { LiveResponse, Target } from "../api/types";
 import { fleetAssessment } from "./assess";
 import { VERDICTS, type Finding, type Level } from "./findings";
+import {
+  asResourcePoints,
+  RSS_TREND_WINDOWS,
+  type ResourcePoint,
+} from "./assess/memory";
 import { ago, isNum } from "./format";
 import { endedTarget } from "./exit";
 import { fleetName } from "./target";
@@ -25,12 +30,64 @@ export interface TileModel {
   waiting: string | null;
 }
 
+export const FLEET_POLL_MS = 5000;
+
+export interface FleetRss {
+  session: string;
+  points: readonly ResourcePoint[];
+}
+
+export function observeRss(
+  view: LiveResponse,
+  previous?: FleetRss,
+): FleetRss | undefined {
+  const { health, resources } = view;
+  const rss = resources?.memory?.rss;
+  const at = resources?.updated;
+  if (
+    !health.session ||
+    health.sampler_silent ||
+    health.target_absent ||
+    !resources?.available ||
+    resources.stale ||
+    resources.session !== health.session ||
+    resources.pid !== health.pid ||
+    !isNum(rss) ||
+    !isNum(at)
+  )
+    return;
+
+  const last = previous?.points.at(-1);
+  // A poll can see the same resource sample twice. A long pause breaks the trend.
+  const gap = 2 * Math.max(FLEET_POLL_MS / 1000, resources.interval_s ?? 0);
+  const continuous =
+    previous?.session === health.session &&
+    last?.pid === health.pid &&
+    at >= last.t &&
+    at - last.t <= gap;
+  if (continuous && at === last.t) return previous;
+  const start = at - Math.max(...RSS_TREND_WINDOWS);
+  const kept = continuous
+    ? previous.points.filter((point) => point.t >= start)
+    : [];
+  const sample = asResourcePoints([
+    {
+      ts: at,
+      pid: health.pid,
+      elapsed_s: resources.elapsed_s ?? null,
+      rss_bytes: rss,
+    },
+  ]);
+  return { session: health.session, points: [...kept, ...sample] };
+}
+
 export function tileModel(
   target: Target,
   view: LiveResponse | null | undefined,
   now: number,
+  points?: readonly ResourcePoint[],
 ): TileModel {
-  const assessment = fleetAssessment(view, now);
+  const assessment = fleetAssessment(view, now, points);
   const level =
     target.archived && assessment?.level === "good"
       ? "unknown"

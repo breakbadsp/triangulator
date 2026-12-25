@@ -10,6 +10,7 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-154 | FAILED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060003Z-v031-bugbench/index.md) | [Evidence](runs/20261225T060003Z-v031-bugbench/index.md) |
 | QA-153 | NOT_RUN | - | - | - |
 | QA-152 | NOT_RUN | - | - | - |
 | QA-147 | NOT_RUN | - | - | - |
@@ -35,11 +36,11 @@
 | QA-131 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T034910Z-source-97ed406-scout/index.md) | [Evidence](runs/20261030T034910Z-source-97ed406-scout/index.md) |
 | QA-132 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T034910Z-source-97ed406-scout/index.md) | [Evidence](runs/20261030T034910Z-source-97ed406-scout/index.md) |
 | QA-133 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T034910Z-source-97ed406-scout/index.md) | [Evidence](runs/20261030T034910Z-source-97ed406-scout/index.md) |
-| QA-001 | NOT_RUN | - | - | - |
-| QA-002 | NOT_RUN | - | - | - |
-| QA-003 | NOT_RUN | - | - | - |
+| QA-001 | PASSED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060000Z-v031-sanity/index.md) | [Evidence](runs/20261225T060000Z-v031-sanity/index.md) |
+| QA-002 | PASSED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060000Z-v031-sanity/index.md) | [Evidence](runs/20261225T060000Z-v031-sanity/index.md) |
+| QA-003 | PASSED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060000Z-v031-sanity/index.md) | [Evidence](runs/20261225T060000Z-v031-sanity/index.md) |
 | QA-004 | NOT_RUN | - | - | - |
-| QA-005 | NOT_RUN | - | - | - |
+| QA-005 | BLOCKED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060000Z-v031-sanity/index.md) | [Evidence](runs/20261225T060000Z-v031-sanity/index.md) |
 | QA-006 | NOT_RUN | - | - | - |
 | QA-007 | NOT_RUN | - | - | - |
 | QA-008 | NOT_RUN | - | - | - |
@@ -127,17 +128,17 @@
 | QA-098 | NOT_RUN | - | - | - |
 | QA-099 | NOT_RUN | - | - | - |
 | QA-100 | NOT_RUN | - | - | - |
-| QA-101 | PASSED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
+| QA-101 | PASSED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060003Z-v031-bugbench/index.md) | [Evidence](runs/20261225T060003Z-v031-bugbench/index.md) |
 | QA-102 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-103 | PASSED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-104 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-105 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-106 | PASSED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-107 | NOT_RUN | - | - | - |
-| QA-108 | FAILED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
+| QA-108 | PASSED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060003Z-v031-bugbench/index.md) | [Evidence](runs/20261225T060003Z-v031-bugbench/index.md) |
 | QA-109 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-110 | PASSED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
-| QA-111 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
+| QA-111 | PASSED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060003Z-v031-bugbench/index.md) | [Evidence](runs/20261225T060003Z-v031-bugbench/index.md) |
 | QA-112 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-113 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-114 | PASSED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
@@ -145,8 +146,8 @@
 | QA-116 | PASSED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-117 | PASSED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
 | QA-118 | BLOCKED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
-| QA-119 | FAILED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
-| QA-120 | PASSED | source 97ed406 (0.1.0) | [Run](runs/20261030T035838Z-isolated-97ed406-scout/index.md) | [Evidence](runs/20261030T035838Z-isolated-97ed406-scout/index.md) |
+| QA-119 | PASSED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060003Z-v031-bugbench/index.md) | [Evidence](runs/20261225T060003Z-v031-bugbench/index.md) |
+| QA-120 | PASSED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060003Z-v031-bugbench/index.md) | [Evidence](runs/20261225T060003Z-v031-bugbench/index.md) |
 | QA-121 | NOT_RUN | - | - | - |
 | QA-122 | NOT_RUN | - | - | - |
 
@@ -956,3 +957,10 @@
 - Driver: judged
 - Test: Open a target with recordings and resource history. Hover over Process load, pin it, drag across Thread activity, and pan the pin. Check both intervals, inspect a recorded moment, resume Live, then rejoin the pin. Try a historical range with no churn coverage. Pin a thread CPU graph and change the drawer range. Repeat with keyboard controls, narrow and wide windows, and light and dark themes.
 - Expected: Linked graphs share the time axis and cursor. The pin shows its own interval and survives Live. Health and the thread table stay live until a recording is selected. Missing history leaves a gap. Replay identifies sampled values. A busy thread reads High utilization. Markers have text equivalents. Rounded panels keep controls and focus rings visible.
+
+## QA-154: Sustained memory growth on Targets
+
+- Case revision: 1
+- Driver: judged
+- Test: During QA-108, keep Targets visible in a second tab for at least 70 seconds. Compare the tile and warning count with the process assessment while resident memory keeps growing. Check the process identity in both tabs.
+- Expected: The same target warns on both pages once the overview has at least six distinct readings spanning 30 seconds of steady growth. The warning count includes that process. The pages can show different slopes because they sample at different intervals.
