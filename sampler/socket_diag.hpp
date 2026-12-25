@@ -87,13 +87,15 @@ class SocketDiag
     return SocketDiag{std::move(socket), p_buffer};
   }
 
-  // Calls p_visit(socket) for every TCP or UDP socket of p_family. TIME_WAIT
-  // and pending SYN_RECV entries belong to no descriptor and are skipped.
-  // Error: errno.
-  template <typename TVisit>
-  [[nodiscard]] std::expected<void, int> DumpInet(std::uint8_t p_family,
-                                                  std::uint8_t p_protocol,
-                                                  TVisit&& p_visit)
+  // Calls p_visit(socket) for every TCP or UDP socket of p_family whose inode
+  // satisfies p_match(inode). Filtering before attribute decoding skips
+  // tcp_info and sk_meminfo parsing for sockets owned by other processes.
+  // TIME_WAIT and pending SYN_RECV entries belong to no descriptor and are
+  // skipped. Error: errno.
+  template <typename TMatch, typename TVisit>
+  [[nodiscard]] std::expected<void, int> DumpInetFiltered(
+      std::uint8_t p_family, std::uint8_t p_protocol, TMatch&& p_match,
+      TVisit&& p_visit)
   {
     struct
     {
@@ -127,6 +129,10 @@ class SocketDiag
           }
           inet_diag_msg header{};
           std::memcpy(&header, p_payload.data(), sizeof(header));
+          if (!p_match(header.idiag_inode))
+          {
+            return true;
+          }
           resource_wire::Socket socket;
           socket.kind_ = kind;
           socket.state_ = header.idiag_state;
@@ -157,9 +163,25 @@ class SocketDiag
         });
   }
 
-  // Calls p_visit(socket) for every unix socket. Error: errno.
   template <typename TVisit>
-  [[nodiscard]] std::expected<void, int> DumpUnix(TVisit&& p_visit)
+  [[nodiscard]] std::expected<void, int> DumpInet(std::uint8_t p_family,
+                                                  std::uint8_t p_protocol,
+                                                  TVisit&& p_visit)
+  {
+    return DumpInetFiltered(
+        p_family, p_protocol,
+        [](std::uint64_t) noexcept
+        {
+          return true;
+        },
+        std::forward<TVisit>(p_visit));
+  }
+
+  // Calls p_visit(socket) for every unix socket whose inode satisfies
+  // p_match(inode). Error: errno.
+  template <typename TMatch, typename TVisit>
+  [[nodiscard]] std::expected<void, int> DumpUnixFiltered(TMatch&& p_match,
+                                                          TVisit&& p_visit)
   {
     struct
     {
@@ -184,6 +206,10 @@ class SocketDiag
           }
           unix_diag_msg header{};
           std::memcpy(&header, p_payload.data(), sizeof(header));
+          if (!p_match(header.udiag_ino))
+          {
+            return true;
+          }
           resource_wire::Socket socket;
           switch (header.udiag_type)
           {
@@ -225,6 +251,17 @@ class SocketDiag
           p_visit(socket);
           return true;
         });
+  }
+
+  template <typename TVisit>
+  [[nodiscard]] std::expected<void, int> DumpUnix(TVisit&& p_visit)
+  {
+    return DumpUnixFiltered(
+        [](std::uint64_t) noexcept
+        {
+          return true;
+        },
+        std::forward<TVisit>(p_visit));
   }
 
  private:

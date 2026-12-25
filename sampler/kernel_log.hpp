@@ -340,6 +340,20 @@ class ExitMessages
   std::size_t matched_ = 0;
 };
 
+// Scratch storage shared across targets for KernelLog::Note() and Collect().
+// Single-threaded sampling uses it for one target at a time.
+struct KernelLogScratch
+{
+  std::array<ExitMessages::ThreadName, ExitMessages::kMaxNames>
+      current_names_{};
+  std::array<std::uint32_t, wire::kMaxThreads> current_{};
+  std::array<std::uint32_t, 2 * wire::kMaxThreads> merged_{};
+  // One record per read(). The kernel limits a message to 1 KiB before
+  // escaping; this leaves room for escapes and the KEY=VALUE lines.
+  // Uninitialized on purpose: Collect() only reads bytes written by read().
+  std::array<char, 8192> record_;
+};
+
 class KernelLog
 {
  public:
@@ -357,6 +371,7 @@ class KernelLog
              const char* p_pid_namespace = kPidNamespacePath)
   {
     tid_count_ = 0;
+    tids_dirty_ = true;
     name_count_ = 0;
     by_name_ = !InInitialPidNamespace(p_pid_namespace);
     log_ = FileDescriptor{::open(p_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)};
@@ -382,31 +397,58 @@ class KernelLog
   // when the union would not fit, only this tick's IDs stay: the threads
   // alive now are always kept. In a nested PID namespace, the thread names
   // are kept the same way. Allocates nothing.
-  void Note(std::span<const wire::Record> p_records) noexcept
+  void Note(std::span<const wire::Record> p_records,
+            KernelLogScratch& p_scratch, bool p_threads_added = true,
+            std::optional<std::size_t> p_cached_threads = std::nullopt) noexcept
   {
     if (by_name_)
     {
-      NoteNames(p_records);
+      NoteNames(p_records, p_scratch);
     }
-    const auto count = std::min(p_records.size(), current_.size());
-    for (std::size_t index = 0; index < count; ++index)
+    if (p_threads_added)
     {
-      current_[index] = p_records[index].tid_;
+      tids_dirty_ = true;
     }
-    const auto now = std::span{current_}.first(count);
-    std::ranges::sort(now);
-    const auto merged_end = std::ranges::set_union(
-        std::span{tids_}.first(tid_count_), now, merged_.begin());
-    const auto merged_count =
-        static_cast<std::size_t>(merged_end.out - merged_.begin());
-    if (merged_count <= tids_.size())
+    // When no new threads appeared since the last complete merge, this tick's
+    // TIDs are a subset of tids_ and need no sort/merge.
+    if (!tids_dirty_ && tid_count_ > 0)
     {
-      std::copy_n(merged_.begin(), merged_count, tids_.begin());
-      tid_count_ = merged_count;
       return;
     }
-    std::ranges::copy(now, tids_.begin());
-    tid_count_ = count;
+    const auto count = std::min(p_records.size(), p_scratch.current_.size());
+    for (std::size_t index = 0; index < count; ++index)
+    {
+      p_scratch.current_[index] = p_records[index].tid_;
+    }
+    const auto now = std::span{p_scratch.current_}.first(count);
+    std::ranges::sort(now);
+    const auto merged_end = std::ranges::set_union(
+        std::span{tids_}.first(tid_count_), now, p_scratch.merged_.begin());
+    const auto merged_count =
+        static_cast<std::size_t>(merged_end.out - p_scratch.merged_.begin());
+    if (merged_count <= tids_.size())
+    {
+      std::copy_n(p_scratch.merged_.begin(), merged_count, tids_.begin());
+      tid_count_ = merged_count;
+    }
+    else
+    {
+      std::ranges::copy(now, tids_.begin());
+      tid_count_ = count;
+    }
+    // Clear dirty only when every cached thread was sampled in this tick;
+    // if a newly added thread failed TakeSample(), keep merging on later
+    // ticks until it appears in p_records.
+    if (!p_cached_threads || p_records.size() >= *p_cached_threads)
+    {
+      tids_dirty_ = false;
+    }
+  }
+
+  void Note(std::span<const wire::Record> p_records) noexcept
+  {
+    KernelLogScratch scratch;
+    Note(p_records, scratch, true);
   }
 
   // The thread IDs remembered by Note(), sorted.
@@ -422,28 +464,26 @@ class KernelLog
     return std::span{names_}.first(name_count_);
   }
 
-  // The report for p_target, which has ended. p_threads is the last
-  // tick's records, used for the process name. Ends the watch. Reads the log
-  // for at most p_budget; a backlog that takes longer is cut off, oldest
-  // records first, so the report can miss the newest messages. The sampler's
-  // tick cadence matters more than a complete report, and the cut is logged.
-  [[nodiscard]] exit_wire::Report Collect(
-      const TargetIdentity& p_target, std::span<const wire::Record> p_threads,
-      Nanoseconds p_wall, RateLimitedLogger& p_logger,
-      Nanoseconds p_budget = kDefaultBudget)
+  // The report for p_target, which has ended. p_main_comm is the main
+  // thread's last observed comm name. Ends the watch. Reads the log for at
+  // most p_budget; a backlog that takes longer is cut off, oldest records
+  // first, so the report can miss the newest messages. The sampler's tick
+  // cadence matters more than a complete report, and the cut is logged.
+  [[nodiscard]] exit_wire::Report Collect(const TargetIdentity& p_target,
+                                          std::string_view p_main_comm,
+                                          Nanoseconds p_wall,
+                                          RateLimitedLogger& p_logger,
+                                          KernelLogScratch& p_scratch,
+                                          Nanoseconds p_budget = kDefaultBudget)
   {
     exit_wire::Report report{
         .pid_ = static_cast<std::uint32_t>(p_target.pid_),
         .process_start_ = p_target.starttime_,
         .wall_ns_ = static_cast<std::uint64_t>(p_wall.count()),
     };
-    const auto main_thread =
-        std::ranges::find(p_threads, static_cast<std::uint32_t>(p_target.pid_),
-                          &wire::Record::tid_);
-    if (main_thread != p_threads.end())
+    if (!p_main_comm.empty())
     {
-      std::ranges::copy(main_thread->comm_ | std::views::take(15),
-                        report.comm_.begin());
+      std::ranges::copy(p_main_comm.substr(0, 15), report.comm_.begin());
     }
     if (!log_)
     {
@@ -469,10 +509,12 @@ class KernelLog
             p_target.pid_);
         break;
       }
-      const auto length = ::read(log_.Get(), record_.data(), record_.size());
+      const auto length = ::read(log_.Get(), p_scratch.record_.data(),
+                                 p_scratch.record_.size());
       if (length > 0)
       {
-        messages.Offer({record_.data(), static_cast<std::size_t>(length)});
+        messages.Offer(
+            {p_scratch.record_.data(), static_cast<std::size_t>(length)});
         continue;
       }
       // EPIPE: the kernel overwrote records we had not read yet; the next
@@ -485,26 +527,45 @@ class KernelLog
     return report;
   }
 
+  [[nodiscard]] exit_wire::Report Collect(
+      const TargetIdentity& p_target, std::span<const wire::Record> p_threads,
+      Nanoseconds p_wall, RateLimitedLogger& p_logger,
+      Nanoseconds p_budget = kDefaultBudget)
+  {
+    std::string_view main_comm;
+    const auto main_thread =
+        std::ranges::find(p_threads, static_cast<std::uint32_t>(p_target.pid_),
+                          &wire::Record::tid_);
+    if (main_thread != p_threads.end())
+    {
+      const auto& comm = main_thread->comm_;
+      main_comm = {comm.data(), ::strnlen(comm.data(), comm.size())};
+    }
+    KernelLogScratch scratch;
+    return Collect(p_target, main_comm, p_wall, p_logger, scratch, p_budget);
+  }
+
  private:
   // Note() for the thread names: the distinct names seen since Watch(), or,
   // when they would not fit, the first ones of this tick.
-  void NoteNames(std::span<const wire::Record> p_records) noexcept
+  void NoteNames(std::span<const wire::Record> p_records,
+                 KernelLogScratch& p_scratch) noexcept
   {
     std::size_t count = 0;
     for (const auto& record : p_records)
     {
-      if (count == current_names_.size())
+      if (count == p_scratch.current_names_.size())
       {
         break;
       }
       if (record.comm_.front() != '\0' &&
-          !std::ranges::contains(std::span{current_names_}.first(count),
-                                 record.comm_))
+          !std::ranges::contains(
+              std::span{p_scratch.current_names_}.first(count), record.comm_))
       {
-        current_names_[count++] = record.comm_;
+        p_scratch.current_names_[count++] = record.comm_;
       }
     }
-    const auto now = std::span{current_names_}.first(count);
+    const auto now = std::span{p_scratch.current_names_}.first(count);
     const auto known = std::span{names_}.first(name_count_);
     auto merged_count = name_count_;
     for (const auto& name : now)
@@ -527,21 +588,13 @@ class KernelLog
   FileDescriptor log_;
   int error_ = EBADF;
   bool by_name_ = false;
-  // Distinct thread names seen since Watch(), in a nested PID namespace;
-  // current_names_ is scratch space for NoteNames().
+  // Distinct thread names seen since Watch(), in a nested PID namespace.
   std::array<ExitMessages::ThreadName, ExitMessages::kMaxNames> names_{};
   std::size_t name_count_ = 0;
-  std::array<ExitMessages::ThreadName, ExitMessages::kMaxNames>
-      current_names_{};
-  // Sorted thread IDs seen since Watch(); current_ and merged_ are scratch
-  // space for Note().
+  // Sorted thread IDs seen since Watch().
   std::array<std::uint32_t, wire::kMaxThreads> tids_{};
   std::size_t tid_count_ = 0;
-  std::array<std::uint32_t, wire::kMaxThreads> current_{};
-  std::array<std::uint32_t, 2 * wire::kMaxThreads> merged_{};
-  // One record per read(). The kernel limits a message to 1 KiB before
-  // escaping; this leaves room for escapes and the KEY=VALUE lines.
-  std::array<char, 8192> record_{};
+  bool tids_dirty_ = true;
 };
 
 // Whether p_target has ended: its /proc entry is gone, it is a zombie, or

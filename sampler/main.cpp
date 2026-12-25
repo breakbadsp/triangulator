@@ -98,16 +98,49 @@ extern "C" void OnSignal(int p_number)
   return session == 0 ? 1 : session;
 }
 
+// Scratch storage shared across all TargetSampler slots. The sampler is
+// single-threaded and runs at most one heavy scan (resources or memory maps)
+// at a time, so keeping these buffers once avoids ~570 KiB of duplicated RAM
+// and extra netlink sockets per slot.
+struct SamplerScratch final
+{
+  std::array<wire::Record, wire::kMaxThreads> records_{};
+  KernelLogScratch kernel_log_;
+  ResourceProbe resources_;
+  std::array<std::byte, resource_wire::kMaxPartSize> resource_packet_;
+  MemoryProbe memory_;
+  std::array<std::byte, memory_wire::kMaxPartSize> memory_packet_;
+  ProcessInfoProbe process_info_probe_;
+  process_wire::Packet process_info_{};
+};
+
 class TargetSampler final
 {
  public:
   TargetSampler(RuntimeConfig& p_config, DescriptorBudget& p_budget,
-                RateLimitedLogger& p_logger, const std::array<char, 64>& p_host)
-      : config_(p_config), threads_(p_budget), logger_(p_logger), host_(p_host)
+                RateLimitedLogger& p_logger, const std::array<char, 64>& p_host,
+                SamplerScratch& p_scratch)
+      : config_(p_config),
+        threads_(p_budget),
+        logger_(p_logger),
+        host_(p_host),
+        scratch_(p_scratch)
   {
     // Assign() then never allocates for an ID.
     id_.reserve(target_wire::kMaxIdBytes);
   }
+
+  ~TargetSampler()
+  {
+    if (memory_busy_)
+    {
+      scratch_.memory_.Cancel();
+    }
+  }
+  TargetSampler(const TargetSampler&) = delete;
+  TargetSampler& operator=(const TargetSampler&) = delete;
+  TargetSampler(TargetSampler&&) = delete;
+  TargetSampler& operator=(TargetSampler&&) = delete;
 
   [[nodiscard]] std::expected<void, std::string> Initialize()
   {
@@ -127,7 +160,7 @@ class TargetSampler final
     previous_target_.reset();
     exit_status_.Stop();
     exit_report_sends_ = 0;
-    record_count_ = 0;
+    last_main_comm_ = {};
     flags_ = 0;
     release_previous_session_ = 0;
     return ResetSession();
@@ -175,12 +208,12 @@ class TargetSampler final
   [[nodiscard]] bool MemoryDue(Nanoseconds p_now) const
   {
     return previous_target_ && MemoryInterval() > Nanoseconds{0} &&
-           (memory_.Busy() || p_now + config_.Interval() / 2 >= next_memory_);
+           (memory_busy_ || p_now + config_.Interval() / 2 >= next_memory_);
   }
 
   [[nodiscard]] bool MemoryBusy() const noexcept
   {
-    return memory_.Busy();
+    return memory_busy_;
   }
 
   void ScanMemory(Nanoseconds p_now)
@@ -205,7 +238,7 @@ class TargetSampler final
   {
     if (p_target != previous_target_)
     {
-      // records_ still holds the ended target's last tick here.
+      // last_main_comm_ holds the ended target's last main-thread name here.
       bool reported = false;
       if (previous_target_)
       {
@@ -226,8 +259,8 @@ class TargetSampler final
         {
           // As for StepMemory(): a quarter of a tick, at most 50 ms.
           exit_report_ = kernel_log_.Collect(
-              *previous_target_, std::span{records_}.first(record_count_),
-              ClockNow(CLOCK_REALTIME), logger_,
+              *previous_target_, LastMainComm(), ClockNow(CLOCK_REALTIME),
+              logger_, scratch_.kernel_log_,
               std::max<Nanoseconds>(
                   Nanoseconds{0}, p_exit_deadline - ClockNow(CLOCK_MONOTONIC)));
           if (const auto status = exit_status_.Collect(*previous_target_))
@@ -267,15 +300,22 @@ class TargetSampler final
     const auto pid = p_target ? p_target->pid_ : 0;
     std::size_t count = 0;
     std::size_t sleeping_without_wchan = 0;
+    bool threads_added = false;
+    last_main_comm_ = {};
     if (p_target)
     {
-      threads_.Rescan(pid, logger_);
+      threads_added = threads_.Rescan(pid, logger_);
+      const auto main_tid = static_cast<std::uint32_t>(pid);
       for (auto& thread : threads_.Threads())
       {
         if (auto sample = thread.TakeSample(
                 pid, config_.settings_.status_fallback_, logger_))
         {
-          records_[count++] = sample->record_;
+          if (sample->record_.tid_ == main_tid)
+          {
+            last_main_comm_ = sample->record_.comm_;
+          }
+          scratch_.records_[count++] = sample->record_;
           sleeping_without_wchan +=
               static_cast<std::size_t>(sample->wchan_hidden_);
         }
@@ -287,12 +327,13 @@ class TargetSampler final
             "target's UID");
       }
     }
+    const auto records = std::span{scratch_.records_}.first(count);
     StepAnnouncement(p_target, monotonic);
-    SendTick(pid, monotonic, wall, std::span{records_}.first(count));
-    record_count_ = count;
+    SendTick(pid, monotonic, wall, records);
     if (p_target)
     {
-      kernel_log_.Note(std::span{records_}.first(count));
+      kernel_log_.Note(records, scratch_.kernel_log_, threads_added,
+                       threads_.Threads().size());
     }
     if (exit_report_sends_ > 0)
     {
@@ -372,42 +413,29 @@ class TargetSampler final
     {
       return;
     }
-    process_info_ =
-        process_info_probe_.Read(p_target.pid_, p_target.starttime_);
+    auto& info = scratch_.process_info_;
+    info =
+        scratch_.process_info_probe_.Read(p_target.pid_, p_target.starttime_);
     if (!monitoring_logged_)
     {
       monitoring_logged_ = true;
-      lifecycle_.Log(
-          "target {}: monitoring PID {} ({}){}", id_, p_target.pid_,
-          process_wire::Text(LogName(MainThreadName(p_target), process_info_)),
-          critical_ ? " critical=true" : "");
+      lifecycle_.Log("target {}: monitoring PID {} ({}){}", id_, p_target.pid_,
+                     process_wire::Text(LogName(LastMainComm(), info)),
+                     critical_ ? " critical=true" : "");
     }
-    process_info_.session_ = session_;
-    process_info_.monotonic_ns_ =
-        static_cast<std::uint64_t>(p_monotonic.count());
-    process_info_.wall_ns_ =
+    info.session_ = session_;
+    info.monotonic_ns_ = static_cast<std::uint64_t>(p_monotonic.count());
+    info.wall_ns_ =
         static_cast<std::uint64_t>(ClockNow(CLOCK_REALTIME).count());
-    SendPart(process_wire::Encode(process_info_), "process info");
+    SendPart(process_wire::Encode(info), "process info");
     next_process_info_ =
         NextDeadline(next_process_info_, p_monotonic, kProcessInfoInterval);
   }
 
-  // The process name from this tick's main-thread record, so the log needs
-  // no extra /proc read. Empty when the main thread was not sampled.
-  [[nodiscard]] std::string_view MainThreadName(
-      const TargetIdentity& p_target) const
+  [[nodiscard]] std::string_view LastMainComm() const noexcept
   {
-    const auto records = std::span{records_}.first(record_count_);
-    const auto main_thread =
-        std::ranges::find(records, static_cast<std::uint32_t>(p_target.pid_),
-                          &wire::Record::tid_);
-    if (main_thread == records.end())
-    {
-      return {};
-    }
-    const auto& comm = main_thread->comm_;
-    return {comm.data(), static_cast<std::size_t>(
-                             std::ranges::find(comm, '\0') - comm.begin())};
+    return {last_main_comm_.data(),
+            ::strnlen(last_main_comm_.data(), last_main_comm_.size())};
   }
 
   // Time between memory-map samples, as for ResourceInterval().
@@ -446,7 +474,7 @@ class TargetSampler final
     const auto tick = config_.Interval();
     const auto deadline =
         ClockNow(CLOCK_MONOTONIC) + std::min<Nanoseconds>(tick / 4, 50ms);
-    if (!memory_.Busy())
+    if (!memory_busy_)
     {
       // Half an interval of slack, as for the samples themselves.
       if (p_monotonic + tick / 2 < next_memory_)
@@ -454,18 +482,20 @@ class TargetSampler final
         return;
       }
       // Only a sample that reads maps can carry the layout.
-      const bool refresh_layout =
-          memory_.NextReadsMaps() && p_monotonic + interval / 2 >= next_layout_;
+      const bool refresh_layout = memory_state_.next_reads_maps_ &&
+                                  p_monotonic + interval / 2 >= next_layout_;
       if (refresh_layout)
       {
         next_layout_ =
             NextDeadline(next_layout_, p_monotonic, LayoutRefreshInterval());
       }
-      memory_.Start(p_target.pid_, refresh_layout);
+      scratch_.memory_.Start(p_target.pid_, refresh_layout, memory_state_);
+      memory_busy_ = true;
       next_memory_ = NextDeadline(next_memory_, p_monotonic, interval);
     }
-    if (const auto sample = memory_.Continue(deadline))
+    if (const auto sample = scratch_.memory_.Continue(deadline, memory_state_))
     {
+      memory_busy_ = false;
       SendMemory(p_target, *sample);
     }
   }
@@ -489,14 +519,16 @@ class TargetSampler final
         .process_start_ = p_target.starttime_,
         .flags_ = p_sample.flags_,
     };
-    SendPart(std::span{memory_packet_}.first(memory_wire::EncodeSummary(
-                 memory_packet_, header, p_sample.summary_)),
-             "memory-map sample");
+    SendPart(
+        std::span{scratch_.memory_packet_}.first(memory_wire::EncodeSummary(
+            scratch_.memory_packet_, header, p_sample.summary_)),
+        "memory-map sample");
     for (std::uint8_t part = 1; part < header.parts_; ++part)
     {
-      SendPart(std::span{memory_packet_}.first(memory_wire::EncodeRegions(
-                   memory_packet_, header, p_sample.regions_, part)),
-               "memory-map sample");
+      SendPart(
+          std::span{scratch_.memory_packet_}.first(memory_wire::EncodeRegions(
+              scratch_.memory_packet_, header, p_sample.regions_, part)),
+          "memory-map sample");
     }
   }
 
@@ -535,7 +567,7 @@ class TargetSampler final
   {
     const auto monotonic = ClockNow(CLOCK_MONOTONIC);
     const auto wall = ClockNow(CLOCK_REALTIME);
-    const auto sample = resources_.Sample(p_target.pid_, p_host);
+    const auto sample = scratch_.resources_.Sample(p_target.pid_, p_host);
     const resource_wire::Header header{
         .parts_ = resource_wire::PartCount(sample.sockets_.size()),
         .session_ = session_,
@@ -551,13 +583,14 @@ class TargetSampler final
     };
     const auto send = [this](std::size_t p_length)
     {
-      SendPart(std::span{resource_packet_}.first(p_length), "resource sample");
+      SendPart(std::span{scratch_.resource_packet_}.first(p_length),
+               "resource sample");
     };
-    send(resource_wire::EncodeSummary(resource_packet_, header, sample.summary_,
-                                      sample.cgroup_));
+    send(resource_wire::EncodeSummary(scratch_.resource_packet_, header,
+                                      sample.summary_, sample.cgroup_));
     for (std::uint8_t part = 1; part < header.parts_; ++part)
     {
-      send(resource_wire::EncodeSockets(resource_packet_, header,
+      send(resource_wire::EncodeSockets(scratch_.resource_packet_, header,
                                         sample.sockets_, part));
     }
   }
@@ -574,7 +607,12 @@ class TargetSampler final
     session_ = *session;
     sequence_ = 0;
     resource_sequence_ = 0;
-    memory_.Reset();
+    if (memory_busy_)
+    {
+      scratch_.memory_.Cancel();
+      memory_busy_ = false;
+    }
+    memory_state_ = {};
     memory_sequence_ = 0;
     next_memory_ = Nanoseconds{0};
     next_layout_ = Nanoseconds{0};
@@ -584,45 +622,66 @@ class TargetSampler final
     return {};
   }
 
+  // Sends all chunks of a tick using sendmmsg() with scatter-gather iovecs:
+  // no per-packet Record copy, no unused-slot zero-fill, and fewer syscalls.
   void SendTick(int p_pid, Nanoseconds p_monotonic, Nanoseconds p_wall,
-                std::span<const wire::Record> p_records)
+                std::span<wire::Record> p_records)
   {
+    constexpr std::size_t kBatchLimit = 32;
     const auto chunks = std::max(
         std::size_t{1}, (p_records.size() + wire::kRecordsPerPacket - 1) /
                             wire::kRecordsPerPacket);
-    for (std::size_t chunk = 0; chunk < chunks; ++chunk)
+    const auto flags =
+        (p_pid ? wire::Flags::None : wire::Flags::TargetAbsent) |
+        (config_.settings_.status_fallback_ ? wire::Flags::StatusFallback
+                                            : wire::Flags::None);
+    const auto interval_ms = TickIntervalMs(config_.Interval(), stride_);
+    auto& endpoint = config_.endpoint_;
+    std::array<wire::Header, kBatchLimit> headers;
+    std::array<iovec, kBatchLimit * 2> iovs;
+    std::array<mmsghdr, kBatchLimit> messages{};
+    for (std::size_t base = 0; base < chunks; base += kBatchLimit)
     {
-      const auto offset = chunk * wire::kRecordsPerPacket;
-      const auto count =
-          std::min(p_records.size() - offset, wire::kRecordsPerPacket);
-      const auto flags =
-          (p_pid ? wire::Flags::None : wire::Flags::TargetAbsent) |
-          (config_.settings_.status_fallback_ ? wire::Flags::StatusFallback
-                                              : wire::Flags::None);
-      wire::Packet packet{
-          .header_ = {
-              .flags_ = flags,
-              .chunk_ = static_cast<std::uint8_t>(chunk),
-              .chunks_ = static_cast<std::uint8_t>(chunks),
-              .session_ = session_,
-              .sequence_ = sequence_,
-              .records_ = static_cast<std::uint16_t>(count),
-              .monotonic_ns_ = static_cast<std::uint64_t>(p_monotonic.count()),
-              .wall_ns_ = static_cast<std::uint64_t>(p_wall.count()),
-              .interval_ms_ = TickIntervalMs(config_.Interval(), stride_),
-              .pid_ = static_cast<std::uint32_t>(p_pid),
-          }};
-      std::ranges::copy(p_records.subspan(offset, count),
-                        packet.records_.begin());
-      const auto& endpoint = config_.endpoint_;
-      if (::sendto(endpoint.socket_.Get(), &packet, wire::DatagramSize(count),
-                   MSG_DONTWAIT,
-                   reinterpret_cast<const sockaddr*>(&endpoint.address_),
-                   endpoint.address_length_) < 0 &&
-          errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS)
+      const auto batch = std::min(kBatchLimit, chunks - base);
+      for (std::size_t index = 0; index < batch; ++index)
       {
-        logger_.Warn("UDP send failed; samples dropped");
+        const auto chunk = base + index;
+        const auto offset = chunk * wire::kRecordsPerPacket;
+        const auto count =
+            std::min(p_records.size() - offset, wire::kRecordsPerPacket);
+        headers[index] = wire::Header{
+            .flags_ = flags,
+            .chunk_ = static_cast<std::uint8_t>(chunk),
+            .chunks_ = static_cast<std::uint8_t>(chunks),
+            .session_ = session_,
+            .sequence_ = sequence_,
+            .records_ = static_cast<std::uint16_t>(count),
+            .monotonic_ns_ = static_cast<std::uint64_t>(p_monotonic.count()),
+            .wall_ns_ = static_cast<std::uint64_t>(p_wall.count()),
+            .interval_ms_ = interval_ms,
+            .pid_ = static_cast<std::uint32_t>(p_pid),
+        };
+        iovs[index * 2] = iovec{&headers[index], sizeof(wire::Header)};
+        std::size_t iov_count = 1;
+        if (count > 0)
+        {
+          iovs[index * 2 + 1] =
+              iovec{p_records.data() + offset, count * sizeof(wire::Record)};
+          iov_count = 2;
+        }
+        auto& header = messages[index].msg_hdr;
+        header.msg_name = &endpoint.address_;
+        header.msg_namelen = endpoint.address_length_;
+        header.msg_iov = &iovs[index * 2];
+        header.msg_iovlen = iov_count;
       }
+      SendDatagramBatch(std::span{messages}.first(batch), logger_,
+                        [socket = endpoint.socket_.Get()](
+                            mmsghdr* p_batch, unsigned int p_count) noexcept
+                        {
+                          return ::sendmmsg(socket, p_batch, p_count,
+                                            MSG_DONTWAIT);
+                        });
     }
     ++sequence_;
   }
@@ -638,8 +697,7 @@ class TargetSampler final
   RuntimeConfig& config_;
   std::string id_;
   ThreadCache threads_;
-  std::array<wire::Record, wire::kMaxThreads> records_{};
-  std::size_t record_count_ = 0;  // records_ filled by the last tick
+  std::array<char, 16> last_main_comm_{};
   KernelLog kernel_log_;
   ExitStatusWatch exit_status_;
   exit_wire::Report exit_report_{};
@@ -648,6 +706,7 @@ class TargetSampler final
   LifecycleLogger lifecycle_;
   bool monitoring_logged_ = false;  // for the current session
   std::array<char, 64> host_{};
+  SamplerScratch& scratch_;
   Nanoseconds next_announcement_{0};
   std::uint32_t announced_millihz_ = 0;
   std::uint32_t stride_ = 1;
@@ -657,16 +716,12 @@ class TargetSampler final
   std::uint64_t release_previous_session_ = 0;
   std::uint8_t flags_ = 0;  // target_wire flags; 0 for a target table
   std::uint32_t sequence_ = 0;
-  ResourceProbe resources_;
-  std::array<std::byte, resource_wire::kMaxPartSize> resource_packet_{};
   std::uint32_t resource_sequence_ = 0;
-  MemoryProbe memory_;
-  std::array<std::byte, memory_wire::kMaxPartSize> memory_packet_{};
+  MemoryTargetState memory_state_{};
+  bool memory_busy_ = false;
   std::uint32_t memory_sequence_ = 0;
   Nanoseconds next_memory_{0};
   Nanoseconds next_layout_{0};
-  ProcessInfoProbe process_info_probe_;
-  process_wire::Packet process_info_{};
   Nanoseconds next_process_info_{0};
 };
 
@@ -766,6 +821,8 @@ class Sampler final
   RateLimitedLogger logger_;
   std::array<char, 64> host_{};
   Discovery discovery_;
+  // Shared scratch buffers for all slots (single-threaded, one active scan).
+  std::unique_ptr<SamplerScratch> scratch_ = std::make_unique<SamplerScratch>();
   // One sampler for each discovery slot, made at startup or reload.
   std::vector<std::unique_ptr<TargetSampler>> pool_;
   HeavySchedule heavy_schedule_;
@@ -1028,10 +1085,26 @@ class Sampler final
 
   // A memory turn: the busy memory-map sample continues, or the next due
   // target in turn starts one. The cursor stays on a busy sample, so only
-  // one sample is in progress at a time.
+  // one sample is in progress at a time on scratch_->memory_.
   void ScanMemory(std::span<const bool> p_live, Nanoseconds p_now)
   {
     auto& samplers = pool_;
+    if (scratch_->memory_.Busy())
+    {
+      for (std::size_t index = 0; index < samplers.size(); ++index)
+      {
+        if (samplers[index]->MemoryBusy())
+        {
+          if (p_live[index])
+          {
+            samplers[index]->ScanMemory(p_now);
+            memory_cursor_ = samplers[index]->MemoryBusy() ? index : index + 1;
+          }
+          return;
+        }
+      }
+      scratch_->memory_.Cancel();
+    }
     for (std::size_t checked = 0; checked < samplers.size(); ++checked)
     {
       const auto index = (memory_cursor_ + checked) % samplers.size();
@@ -1061,8 +1134,8 @@ class Sampler final
     for (std::size_t index = pool_.size();
          index < config_.settings_.max_targets_; ++index)
     {
-      auto sampler =
-          std::make_unique<TargetSampler>(config_, budget_, logger_, host_);
+      auto sampler = std::make_unique<TargetSampler>(config_, budget_, logger_,
+                                                     host_, *scratch_);
       if (auto initialized = sampler->Initialize(); !initialized)
       {
         return initialized;

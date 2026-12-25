@@ -12,24 +12,43 @@
 namespace triangulator
 {
 
-[[nodiscard]] constexpr std::string_view Trim(std::string_view p_text)
+[[nodiscard]] constexpr bool IsAsciiWhitespace(char p_character) noexcept
 {
-  const auto first = p_text.find_first_not_of(" \t\r\n");
-  if (first == std::string_view::npos)
-  {
-    return {};
-  }
-  return p_text.substr(first, p_text.find_last_not_of(" \t\r\n") - first + 1);
+  return p_character == ' ' || p_character == '\t' || p_character == '\r' ||
+         p_character == '\n';
 }
 
-[[nodiscard]] constexpr std::string_view NextToken(std::string_view& p_text)
+[[nodiscard]] constexpr std::string_view Trim(std::string_view p_text) noexcept
 {
-  p_text = Trim(p_text);
-  const auto end = p_text.find_first_of(" \t\r\n");
-  const auto token = p_text.substr(0, end);
-  p_text =
-      end == std::string_view::npos ? std::string_view{} : p_text.substr(end);
-  return token;
+  const char* begin = p_text.data();
+  const char* end = begin + p_text.size();
+  while (begin < end && IsAsciiWhitespace(*begin))
+  {
+    ++begin;
+  }
+  while (end > begin && IsAsciiWhitespace(*(end - 1)))
+  {
+    --end;
+  }
+  return {begin, static_cast<std::size_t>(end - begin)};
+}
+
+[[nodiscard]] constexpr std::string_view NextToken(
+    std::string_view& p_text) noexcept
+{
+  const char* cursor = p_text.data();
+  const char* const end = cursor + p_text.size();
+  while (cursor < end && IsAsciiWhitespace(*cursor))
+  {
+    ++cursor;
+  }
+  const char* const start = cursor;
+  while (cursor < end && !IsAsciiWhitespace(*cursor))
+  {
+    ++cursor;
+  }
+  p_text = {cursor, static_cast<std::size_t>(end - cursor)};
+  return {start, static_cast<std::size_t>(cursor - start)};
 }
 
 template <typename Number>
@@ -70,6 +89,25 @@ template <typename Number>
   return value;
 }
 
+inline constexpr std::array<std::uint8_t, 256> kHexDigit = []() consteval
+{
+  std::array<std::uint8_t, 256> table{};
+  table.fill(0xFF);
+  for (std::size_t digit = 0; digit < 10; ++digit)
+  {
+    table[static_cast<std::size_t>('0') + digit] =
+        static_cast<std::uint8_t>(digit);
+  }
+  for (std::size_t letter = 0; letter < 6; ++letter)
+  {
+    table[static_cast<std::size_t>('a') + letter] =
+        static_cast<std::uint8_t>(10 + letter);
+    table[static_cast<std::size_t>('A') + letter] =
+        static_cast<std::uint8_t>(10 + letter);
+  }
+  return table;
+}();
+
 [[nodiscard]] constexpr std::optional<std::uint64_t> ParseHex(
     std::string_view p_text)
 {
@@ -80,6 +118,21 @@ template <typename Number>
   if (p_text.empty())
   {
     return std::nullopt;
+  }
+  // Up to 16 hex digits always fit in uint64_t without an overflow check.
+  if (p_text.size() <= 16) [[likely]]
+  {
+    std::uint64_t value = 0;
+    for (const char character : p_text)
+    {
+      const auto digit = kHexDigit[static_cast<unsigned char>(character)];
+      if (digit == 0xFF) [[unlikely]]
+      {
+        return std::nullopt;
+      }
+      value = (value << 4) | digit;
+    }
+    return value;
   }
   std::uint64_t value{};
   const auto [end, error] =
@@ -117,63 +170,109 @@ struct ThreadStat
   std::ranges::copy(
       p_text.substr(first + 1, std::min(last - first - 1, std::size_t{15})),
       result.name_.begin());
-  auto fields = p_text.substr(last + 2);
-  constexpr std::string_view kWhitespace = " \t\r\n";
-  // Trimming the entire remainder for every token rescans the same suffix.
-  for (int field = 3; field <= 39; ++field)
+  const char* cursor = p_text.data() + last + 2;
+  const char* const end = p_text.data() + p_text.size();
+
+  // Real /proc/stat lines separate fields with a single ASCII space; keep full
+  // whitespace handling for arbitrary input while fast-pathing single spaces.
+  const auto next_field = [&cursor, end]() noexcept -> std::string_view
   {
-    const auto first_non_whitespace = fields.find_first_not_of(kWhitespace);
-    if (first_non_whitespace == std::string_view::npos) [[unlikely]]
+    if (cursor < end && *cursor == ' ') [[likely]]
     {
-      return std::nullopt;
+      ++cursor;
     }
-    fields.remove_prefix(first_non_whitespace);
-    const auto end = fields.find_first_of(kWhitespace);
-    const auto token = fields.substr(0, end);
-    fields =
-        end == std::string_view::npos ? std::string_view{} : fields.substr(end);
-    if (field == 3)
+    while (cursor < end && IsAsciiWhitespace(*cursor)) [[unlikely]]
     {
-      if (token.size() != 1) [[unlikely]]
-      {
-        return std::nullopt;
-      }
-      result.state_ = token.front();
+      ++cursor;
     }
-    if (field == 12 || field == 14 || field == 15 || field == 22)
+    const char* const start = cursor;
+    while (cursor < end && !IsAsciiWhitespace(*cursor))
     {
-      const auto value = ParseNumber<std::uint64_t>(token);
-      if (!value) [[unlikely]]
+      ++cursor;
+    }
+    return {start, static_cast<std::size_t>(cursor - start)};
+  };
+  const auto skip_fields = [&cursor, end](int p_count) noexcept -> bool
+  {
+    for (int skipped = 0; skipped < p_count; ++skipped)
+    {
+      if (cursor < end && *cursor == ' ') [[likely]]
       {
-        return std::nullopt;
+        ++cursor;
       }
-      if (field == 12)
+      while (cursor < end && IsAsciiWhitespace(*cursor)) [[unlikely]]
       {
-        result.major_faults_ = *value;
+        ++cursor;
       }
-      if (field == 14)
+      if (cursor >= end) [[unlikely]]
       {
-        result.utime_ = *value;
+        return false;
       }
-      if (field == 15)
+      while (cursor < end && !IsAsciiWhitespace(*cursor))
       {
-        result.stime_ = *value;
-      }
-      if (field == 22)
-      {
-        result.starttime_ = *value;
+        ++cursor;
       }
     }
-    if (field == 39)
-    {
-      const auto value = ParseNumber<std::uint16_t>(token);
-      if (!value) [[unlikely]]
-      {
-        return std::nullopt;
-      }
-      result.processor_ = *value;
-    }
+    return true;
+  };
+
+  // Field 3: state (single byte).
+  const auto state_token = next_field();
+  if (state_token.size() != 1) [[unlikely]]
+  {
+    return std::nullopt;
   }
+  result.state_ = state_token.front();
+
+  // Skip fields 4..11 (8 fields), then read field 12 (majflt).
+  if (!skip_fields(8)) [[unlikely]]
+  {
+    return std::nullopt;
+  }
+  const auto major_faults = ParseNumber<std::uint64_t>(next_field());
+  if (!major_faults) [[unlikely]]
+  {
+    return std::nullopt;
+  }
+  result.major_faults_ = *major_faults;
+
+  // Skip field 13 (cmajflt), then read fields 14 (utime) and 15 (stime).
+  if (!skip_fields(1)) [[unlikely]]
+  {
+    return std::nullopt;
+  }
+  const auto utime = ParseNumber<std::uint64_t>(next_field());
+  const auto stime = ParseNumber<std::uint64_t>(next_field());
+  if (!utime || !stime) [[unlikely]]
+  {
+    return std::nullopt;
+  }
+  result.utime_ = *utime;
+  result.stime_ = *stime;
+
+  // Skip fields 16..21 (6 fields), then read field 22 (starttime).
+  if (!skip_fields(6)) [[unlikely]]
+  {
+    return std::nullopt;
+  }
+  const auto starttime = ParseNumber<std::uint64_t>(next_field());
+  if (!starttime) [[unlikely]]
+  {
+    return std::nullopt;
+  }
+  result.starttime_ = *starttime;
+
+  // Skip fields 23..38 (16 fields), then read field 39 (processor).
+  if (!skip_fields(16)) [[unlikely]]
+  {
+    return std::nullopt;
+  }
+  const auto processor = ParseNumber<std::uint16_t>(next_field());
+  if (!processor) [[unlikely]]
+  {
+    return std::nullopt;
+  }
+  result.processor_ = *processor;
   return result;
 }
 
@@ -181,16 +280,18 @@ struct ThreadStat
 // Compiler suffixes such as ".constprop.0" or ".isra.0" are dropped.
 using WaitChannel = std::array<char, 32>;
 
-[[nodiscard]] constexpr WaitChannel ParseWchan(std::string_view p_text)
+[[nodiscard]] constexpr WaitChannel ParseWchan(std::string_view p_text) noexcept
 {
   WaitChannel result{};
-  p_text = Trim(p_text);
-  p_text = p_text.substr(0, p_text.find('.'));
-  if (p_text == "0")
+  const auto trimmed = Trim(p_text);
+  const auto dot = trimmed.find('.');
+  const auto name =
+      dot == std::string_view::npos ? trimmed : trimmed.substr(0, dot);
+  if (name == "0")
   {
     return result;
   }
-  std::ranges::copy(p_text.substr(0, result.size()), result.begin());
+  std::ranges::copy(name.substr(0, result.size()), result.begin());
   return result;
 }
 
@@ -219,7 +320,7 @@ struct IoCounters
     {
       read = ParseNumber<std::uint64_t>(Trim(line.substr(kReadKey.size())));
     }
-    if (line.starts_with(kWriteKey))
+    else if (line.starts_with(kWriteKey))
     {
       written = ParseNumber<std::uint64_t>(Trim(line.substr(kWriteKey.size())));
     }
@@ -245,25 +346,25 @@ struct SchedulerCounters
 [[nodiscard]] constexpr std::optional<SchedulerCounters> ParseSchedstat(
     std::string_view p_text)
 {
-  auto next = [&p_text]() -> std::string_view
+  const char* cursor = p_text.data();
+  const char* const end = cursor + p_text.size();
+  const auto next = [&cursor, end]() noexcept -> std::string_view
   {
-    constexpr std::string_view kWhitespace = " \t\r\n";
-    const auto first = p_text.find_first_not_of(kWhitespace);
-    if (first == std::string_view::npos)
+    while (cursor < end && IsAsciiWhitespace(*cursor))
     {
-      p_text = {};
-      return {};
+      ++cursor;
     }
-    p_text.remove_prefix(first);
-    const auto end = p_text.find_first_of(kWhitespace);
-    const auto token = p_text.substr(0, end);
-    p_text.remove_prefix(token.size());
-    return token;
+    const char* const start = cursor;
+    while (cursor < end && !IsAsciiWhitespace(*cursor))
+    {
+      ++cursor;
+    }
+    return {start, static_cast<std::size_t>(cursor - start)};
   };
   const auto runtime = ParseNumber<std::uint64_t>(next());
   const auto delay = ParseNumber<std::uint64_t>(next());
   const auto slices = ParseNumber<std::uint64_t>(next());
-  if (!runtime || !delay || !slices)
+  if (!runtime || !delay || !slices) [[unlikely]]
   {
     return std::nullopt;
   }

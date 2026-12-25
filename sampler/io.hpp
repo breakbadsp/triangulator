@@ -44,6 +44,11 @@ class FixedString
   template <typename... TArgs>
   explicit FixedString(std::format_string<TArgs...> p_format, TArgs&&... p_args)
   {
+    Format(p_format, std::forward<TArgs>(p_args)...);
+  }
+  template <typename... TArgs>
+  void Format(std::format_string<TArgs...> p_format, TArgs&&... p_args)
+  {
     const auto result = std::format_to_n(text_.data(), kCapacity - 1, p_format,
                                          std::forward<TArgs>(p_args)...);
     const auto length = static_cast<std::size_t>(result.size);
@@ -60,7 +65,10 @@ class FixedString
   }
 
  private:
-  std::array<char, kCapacity> text_{};
+  // Uninitialized on purpose: Format() writes text_[0..length_] and the
+  // terminating NUL before any reader sees it, avoiding a 4 KiB zero-fill on
+  // every /proc path construction.
+  std::array<char, kCapacity> text_;
   std::size_t length_ = 0;
 };
 
@@ -127,7 +135,9 @@ class Directory
 
  private:
   FileDescriptor fd_;
-  std::array<char, 8192> buffer_{};
+  // Uninitialized on purpose: Next() only reads bytes written by getdents64
+  // within [offset_, length_), avoiding an 8 KiB zero-fill on every Rescan().
+  std::array<char, 8192> buffer_;
   std::size_t offset_ = 0;
   std::size_t length_ = 0;
 };
@@ -464,5 +474,41 @@ class LifecycleLogger
  private:
   BurstLimiter limiter_;
 };
+
+// Sends every datagram in p_messages via p_send(messages, count), which has
+// the same return/errno contract as ::sendmmsg(). Advances past sent messages
+// on partial returns, retries EINTR within a bounded attempt cap, and on any
+// other error warns (unless EAGAIN/EWOULDBLOCK/ENOBUFS), skips that single
+// datagram, and continues with the remaining messages.
+template <typename TSend>
+void SendDatagramBatch(std::span<mmsghdr> p_messages,
+                       RateLimitedLogger& p_logger, TSend&& p_send)
+{
+  const auto total = p_messages.size();
+  const auto max_attempts = total * 2;
+  std::size_t sent = 0;
+  std::size_t attempts = 0;
+  while (sent < total && attempts < max_attempts)
+  {
+    ++attempts;
+    const int result = p_send(p_messages.data() + sent,
+                              static_cast<unsigned int>(total - sent));
+    if (result > 0)
+    {
+      sent += std::min(static_cast<std::size_t>(result), total - sent);
+      continue;
+    }
+    if (result < 0 && errno == EINTR)
+    {
+      continue;
+    }
+    if (result < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+        errno != ENOBUFS)
+    {
+      p_logger.Warn("UDP send failed; samples dropped");
+    }
+    ++sent;
+  }
+}
 
 }  // namespace triangulator

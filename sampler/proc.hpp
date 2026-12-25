@@ -21,19 +21,12 @@ struct TargetIdentity
 // the target as neither gone nor present: skip the tick, keep the session.
 using TargetLookup = std::expected<std::optional<TargetIdentity>, int>;
 
-// One stat read. Value: the parsed stat, or nullopt when the process is
-// confirmed gone: no /proc entry (ENOENT, or ESRCH from a process that exited
-// after the open), or a zombie or dead state. Error: see TargetLookup. p_root
-// is /proc, or a test directory in the same layout.
-[[nodiscard]] inline std::expected<std::optional<ThreadStat>, int>
-ReadProcessStat(int p_pid, const char* p_root = "/proc")
+// Reads one stat file (either /proc/PID/stat or /proc/PID/task/PID/stat).
+// Value: the parsed stat, or nullopt when gone or zombie/dead. Error: errno.
+[[nodiscard]] inline std::expected<std::optional<ThreadStat>, int> ReadStatFile(
+    const char* p_path)
 {
-  if (p_pid <= 0)
-  {
-    return std::nullopt;
-  }
-  const auto descriptor =
-      OpenReadonly(FixedString{"{}/{}/stat", p_root, p_pid}.CStr());
+  const auto descriptor = OpenReadonly(p_path);
   if (!descriptor)
   {
     if (errno == ENOENT || errno == ESRCH)
@@ -66,9 +59,38 @@ ReadProcessStat(int p_pid, const char* p_root = "/proc")
   return stat;
 }
 
+// One stat read. Value: the parsed stat, or nullopt when the process is
+// confirmed gone: no /proc entry (ENOENT, or ESRCH from a process that exited
+// after the open), or a zombie or dead state. Error: see TargetLookup. p_root
+// is /proc, or a test directory in the same layout.
+[[nodiscard]] inline std::expected<std::optional<ThreadStat>, int>
+ReadProcessStat(int p_pid, const char* p_root = "/proc")
+{
+  if (p_pid <= 0)
+  {
+    return std::nullopt;
+  }
+  return ReadStatFile(FixedString{"{}/{}/stat", p_root, p_pid}.CStr());
+}
+
+// Reads the main thread's task stat first: /proc/PID/stat aggregates every
+// thread in the kernel (do_task_stat(whole=1)), which is 4x slower on a
+// 500-thread process. Falls back to /proc/PID/stat if the main thread is
+// zombie/missing (e.g. pthread_exit on the leader while other threads live,
+// or a minimal test fixture without task/) so thread-group semantics match.
 [[nodiscard]] inline TargetLookup FindTarget(int p_pid,
                                              const char* p_root = "/proc")
 {
+  if (p_pid <= 0)
+  {
+    return std::nullopt;
+  }
+  const auto main_thread = ReadStatFile(
+      FixedString{"{}/{}/task/{}/stat", p_root, p_pid, p_pid}.CStr());
+  if (main_thread && *main_thread) [[likely]]
+  {
+    return TargetIdentity{p_pid, (*main_thread)->starttime_};
+  }
   return ReadProcessStat(p_pid, p_root)
       .transform(
           [p_pid](const std::optional<ThreadStat>& p_stat)
@@ -98,7 +120,7 @@ class Thread
   // costs no descriptors between ticks. p_root is /proc, or a test directory
   // in the same layout.
   Thread(int p_tid, bool p_keep_descriptors, const char* p_root = "/proc")
-      : tid_(p_tid), keep_descriptors_(p_keep_descriptors), root_(p_root)
+      : root_(p_root), tid_(p_tid), keep_descriptors_(p_keep_descriptors)
   {
   }
   [[nodiscard]] int Tid() const noexcept
@@ -131,17 +153,33 @@ class Thread
     std::optional<WaitChannel> wchan;
     if (counters)
     {
-      wchan = ReadWchan(p_pid, buffer);
-      if (kept_ && DidNotRun(*kept_, *counters, *wchan))
+      // Fast path for a sleeping thread whose scheduler counters did not move:
+      // compare raw wchan bytes directly against kept_record_.wchan_ before
+      // constructing a full WaitChannel.
+      if (has_kept_ && kept_record_.state_ == 'S' &&
+          SameKeptCounters(*counters)) [[likely]]
       {
-        auto sample = kept_->sample_;
-        sample.reused_ = true;
-        return sample;
+        const auto raw_wchan = ReadFile(wchan_, p_pid, "wchan", buffer);
+        if (raw_wchan && RawWchanMatchesKept(*raw_wchan, kept_record_.wchan_))
+            [[likely]]
+        {
+          return Sample{kept_record_, kept_wchan_hidden_, true};
+        }
+        wchan = raw_wchan ? ParseWchan(*raw_wchan) : WaitChannel{};
+        if (kept_record_.wchan_.front() != '\0' &&
+            *wchan == kept_record_.wchan_)
+        {
+          return Sample{kept_record_, kept_wchan_hidden_, true};
+        }
+      }
+      else
+      {
+        wchan = ReadWchan(p_pid, buffer);
       }
     }
-    kept_.reset();
+    has_kept_ = false;
     auto contents = ReadFile(stat_, p_pid, "stat", buffer);
-    if (!contents)
+    if (!contents) [[unlikely]]
     {
       stat_.Reset();
       ResetCounterDescriptors();
@@ -149,16 +187,17 @@ class Thread
       contents = ReadFile(stat_, p_pid, "stat", buffer);
     }
     const auto stat = contents.and_then(ParseStat);
-    if (!stat)
+    if (!stat) [[unlikely]]
     {
       return std::nullopt;
     }
-    if (starttime_ && *starttime_ != stat->starttime_)
+    if (has_starttime_ && starttime_ != stat->starttime_) [[unlikely]]
     {
       ResetCounterDescriptors();
       counters.reset();
     }
     starttime_ = stat->starttime_;
+    has_starttime_ = true;
     // Read after stat, the counters cannot show a run during the stat read,
     // so this record is not kept.
     const bool counters_first = counters.has_value();
@@ -167,7 +206,7 @@ class Thread
       counters = ReadCounters(p_pid, p_fallback, buffer);
       wchan.reset();
     }
-    if (!counters)
+    if (!counters) [[unlikely]]
     {
       p_logger.Warn("{}", p_fallback
                               ? "status counters unreadable; sample omitted"
@@ -187,30 +226,40 @@ class Thread
     // for it. The status counters do not show every run.
     if (counters_first && keep_descriptors_ && !p_fallback)
     {
-      kept_ = Kept{sample, *counters};
+      kept_record_ = sample.record_;
+      kept_runtime_ = counters->runtime_;
+      kept_wchan_hidden_ = sample.wchan_hidden_;
+      has_kept_ = true;
     }
     return sample;
   }
 
  private:
-  // The last full read and the schedstat read before it.
-  struct Kept
+  [[nodiscard]] bool SameKeptCounters(
+      const SchedulerCounters& p_counters) const noexcept
   {
-    Sample sample_;
-    SchedulerCounters counters_;
-  };
+    return p_counters.runtime_ == kept_runtime_ &&
+           p_counters.run_delay_ == kept_record_.run_delay_ &&
+           p_counters.timeslices_ == kept_record_.timeslices_ &&
+           p_counters != SchedulerCounters{};
+  }
 
-  // Running changes schedstat. A thread woken but not yet run keeps its
-  // schedstat, but the kernel shows wchan 0 for a running, waking or queued
-  // task (get_wchan), so an unchanged wchan means it still sleeps there.
-  [[nodiscard]] static bool DidNotRun(const Kept& p_kept,
-                                      const SchedulerCounters& p_counters,
-                                      const WaitChannel& p_wchan) noexcept
+  // Linux proc_pid_wchan prints the kernel symbol with no whitespace or
+  // newline. When the raw bytes have no '.' suffix and match the kept
+  // WaitChannel directly, skip Trim + WaitChannel zero-fill + copy.
+  [[nodiscard]] static bool RawWchanMatchesKept(
+      std::string_view p_raw, const WaitChannel& p_kept) noexcept
   {
-    return p_kept.sample_.record_.state_ == 'S' &&
-           p_counters == p_kept.counters_ &&
-           p_counters != SchedulerCounters{} && p_wchan.front() != '\0' &&
-           p_wchan == p_kept.sample_.record_.wchan_;
+    const auto length = p_raw.size();
+    if (length == 0 || length > p_kept.size() || p_kept.front() == '\0')
+    {
+      return false;
+    }
+    if (length < p_kept.size() && p_kept[length] != '\0')
+    {
+      return false;
+    }
+    return std::memcmp(p_raw.data(), p_kept.data(), length) == 0;
   }
 
   [[nodiscard]] std::optional<SchedulerCounters> ReadCounters(
@@ -241,7 +290,7 @@ class Thread
       FileDescriptor& p_descriptor, int p_pid, std::string_view p_name,
       std::span<char> p_buffer) const
   {
-    if (p_descriptor)
+    if (p_descriptor) [[likely]]
     {
       return ReadAtStart(p_descriptor, p_buffer);
     }
@@ -255,16 +304,22 @@ class Thread
     return contents;
   }
 
-  int tid_;
-  bool keep_descriptors_;
+  // Packed layout keeps sizeof(Thread) compact for cache locality across
+  // large thread tables.
+  wire::Record kept_record_{};
+  std::uint64_t starttime_ = 0;
+  std::uint64_t kept_runtime_ = 0;
   const char* root_;
   FileDescriptor stat_;
   FileDescriptor schedstat_;
   FileDescriptor status_;
   FileDescriptor io_;
   FileDescriptor wchan_;
-  std::optional<std::uint64_t> starttime_;
-  std::optional<Kept> kept_;
+  int tid_;
+  bool keep_descriptors_;
+  bool has_starttime_ = false;
+  bool has_kept_ = false;
+  bool kept_wchan_hidden_ = false;
 };
 
 class ThreadCache
@@ -314,7 +369,7 @@ class ThreadCache
     return threads_;
   }
 
-  void Rescan(int p_pid, RateLimitedLogger& p_logger)
+  bool Rescan(int p_pid, RateLimitedLogger& p_logger)
   {
     Directory directory{FixedString{"/proc/{}/task", p_pid}.CStr()};
     if (!directory)
@@ -325,31 +380,41 @@ class ThreadCache
       {
         Clear();
       }
-      return;
+      return false;
     }
-    Rescan(directory, p_logger);
+    return Rescan(directory, p_logger);
   }
 
   // Reconciles the cache with the entries of p_directory, a task directory.
-  // A read error keeps the cache: the entries seen are incomplete.
-  void Rescan(Directory& p_directory, RateLimitedLogger& p_logger)
+  // A read error keeps the cache: the entries seen are incomplete. Returns
+  // true when at least one new thread was added to the cache.
+  bool Rescan(Directory& p_directory, RateLimitedLogger& p_logger)
   {
-    std::array<std::size_t, 8192> lookup{};
+    // 4096 uint16_t slots (8 KiB) fit in L1d cache and hold up to kMaxThreads
+    // (2550, load factor <= 0.62) with 1-based indices.
+    constexpr std::size_t kTableSize = 4096;
+    static_assert(wire::kMaxThreads < kTableSize &&
+                  wire::kMaxThreads <
+                      std::numeric_limits<std::uint16_t>::max());
+    std::array<std::uint16_t, kTableSize> lookup{};
     const auto slot_for = [&lookup, this](int p_tid)
     {
       auto slot = static_cast<std::size_t>(
-          (static_cast<std::uint32_t>(p_tid) * 2654435761U) & 8191U);
+          (static_cast<std::uint32_t>(p_tid) * 2654435761U) &
+          (kTableSize - 1U));
       while (lookup[slot] && threads_[lookup[slot] - 1].Tid() != p_tid)
       {
-        slot = (slot + 1) & 8191U;
+        slot = (slot + 1) & (kTableSize - 1U);
       }
       return slot;
     };
     for (std::size_t index = 0; index < threads_.size(); ++index)
     {
       threads_[index].seen_ = false;
-      lookup[slot_for(threads_[index].Tid())] = index + 1;
+      lookup[slot_for(threads_[index].Tid())] =
+          static_cast<std::uint16_t>(index + 1);
     }
+    bool added = false;
     for (;;)
     {
       const auto entry = p_directory.Next();
@@ -360,7 +425,7 @@ class ThreadCache
         {
           Clear();
         }
-        return;
+        return added;
       }
       if (!*entry)
       {
@@ -394,7 +459,8 @@ class ThreadCache
           shared_budget_->kept_ += static_cast<std::size_t>(keep);
         }
         threads_.emplace_back(*tid, keep);
-        lookup[slot] = threads_.size();
+        lookup[slot] = static_cast<std::uint16_t>(threads_.size());
+        added = true;
       }
       threads_[lookup[slot] - 1].seen_ = true;
     }
@@ -414,6 +480,7 @@ class ThreadCache
                     }
                     return true;
                   });
+    return added;
   }
 
  private:

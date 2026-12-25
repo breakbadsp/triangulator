@@ -84,42 +84,64 @@ struct MapsLine
 [[nodiscard]] constexpr std::optional<MapsLine> ParseMapsLine(
     std::string_view p_line)
 {
-  auto rest = p_line;
-  const auto range = NextToken(rest);
-  const auto permissions = NextToken(rest);
-  const auto offset = NextToken(rest);
-  const auto device = NextToken(rest);
-  const auto inode = NextToken(rest);
+  const char* cursor = p_line.data();
+  const char* const end = cursor + p_line.size();
+  const auto next_token = [&cursor, end]() noexcept -> std::string_view
+  {
+    while (cursor < end && IsAsciiWhitespace(*cursor))
+    {
+      ++cursor;
+    }
+    const char* const start = cursor;
+    while (cursor < end && !IsAsciiWhitespace(*cursor))
+    {
+      ++cursor;
+    }
+    return {start, static_cast<std::size_t>(cursor - start)};
+  };
+  const auto range = next_token();
+  const auto permissions = next_token();
+  const auto offset = next_token();
+  const auto device = next_token();
+  const auto inode = next_token();
   const auto dash = range.find('-');
   if (dash == std::string_view::npos || permissions.size() != 4 ||
-      offset.empty() || device.empty() || inode.empty())
+      offset.empty() || device.empty() || inode.empty()) [[unlikely]]
   {
     return std::nullopt;
   }
   const auto start = ParseHex(range.substr(0, dash));
-  const auto end = ParseHex(range.substr(dash + 1));
-  if (!start || !end || *start >= *end)
+  const auto stop = ParseHex(range.substr(dash + 1));
+  if (!start || !stop || *start >= *stop) [[unlikely]]
   {
     return std::nullopt;
   }
   using memory_wire::Permission;
   std::uint8_t bits = 0;
-  const auto set = [&bits](bool p_on, Permission p_bit)
+  if (permissions[0] == 'r')
   {
-    if (p_on)
-    {
-      bits |= std::to_underlying(p_bit);
-    }
-  };
-  set(permissions[0] == 'r', Permission::Read);
-  set(permissions[1] == 'w', Permission::Write);
-  set(permissions[2] == 'x', Permission::Execute);
-  set(permissions[3] == 's', Permission::Shared);
+    bits |= std::to_underlying(Permission::Read);
+  }
+  if (permissions[1] == 'w')
+  {
+    bits |= std::to_underlying(Permission::Write);
+  }
+  if (permissions[2] == 'x')
+  {
+    bits |= std::to_underlying(Permission::Execute);
+  }
+  if (permissions[3] == 's')
+  {
+    bits |= std::to_underlying(Permission::Shared);
+  }
   // The path starts after the spaces that follow the inode. A path can
   // contain spaces, so the rest of the line is the name.
-  const auto name =
-      rest.substr(std::min(rest.find_first_not_of(' '), rest.size()));
-  return MapsLine{*start, *end, bits, ClassifyMapping(name), name};
+  while (cursor < end && *cursor == ' ')
+  {
+    ++cursor;
+  }
+  const std::string_view name{cursor, static_cast<std::size_t>(end - cursor)};
+  return MapsLine{*start, *stop, bits, ClassifyMapping(name), name};
 }
 
 // FNV-1a over p_bytes.
@@ -249,24 +271,117 @@ class LayoutBuilder
   return ParseNumber<std::uint64_t>(NextToken(fields));
 }
 
-// The soft limit in row p_row of /proc/PID/limits, such as "Max stack
-// size". Unlimited, or a missing row, is kUnavailable.
-[[nodiscard]] constexpr std::uint64_t FindSoftLimit(std::string_view p_text,
-                                                    std::string_view p_row)
+// The virtual-memory fields of /proc/PID/status, in bytes, in a single pass.
+constexpr void ParseMemoryStatus(std::string_view p_text,
+                                 memory_wire::SummaryValues& p_summary)
 {
-  std::uint64_t result = memory_wire::kUnavailable;
+  using memory_wire::Field;
+  constexpr std::array<std::pair<std::string_view, std::size_t>, 8> kKeys{{
+      {"VmSize", Field("vm_size_bytes")},
+      {"VmPeak", Field("vm_peak_bytes")},
+      {"VmData", Field("vm_data_bytes")},
+      {"VmStk", Field("vm_stack_bytes")},
+      {"VmExe", Field("vm_exe_bytes")},
+      {"VmLib", Field("vm_lib_bytes")},
+      {"VmPTE", Field("vm_pte_bytes")},
+      {"VmLck", Field("vm_locked_bytes")},
+  }};
+  for (const auto& [key, field] : kKeys)
+  {
+    p_summary[field] = memory_wire::kUnavailable;
+  }
+  std::array<bool, kKeys.size()> seen{};
   ForEachLine(p_text,
               [&](std::string_view p_line)
               {
-                if (!p_line.starts_with(p_row))
+                if (!p_line.starts_with("Vm"))
                 {
                   return;
                 }
-                auto rest = p_line.substr(p_row.size());
-                result = ParseNumber<std::uint64_t>(NextToken(rest))
-                             .value_or(memory_wire::kUnavailable);
+                const auto colon = p_line.find(':');
+                if (colon == std::string_view::npos)
+                {
+                  return;
+                }
+                const auto key = p_line.substr(0, colon);
+                for (std::size_t index = 0; index < kKeys.size(); ++index)
+                {
+                  if (!seen[index] && key == kKeys[index].first)
+                  {
+                    if (const auto bytes =
+                            ParseKilobytesValue(p_line.substr(colon + 1)))
+                    {
+                      p_summary[kKeys[index].second] = *bytes;
+                      seen[index] = true;
+                    }
+                    return;
+                  }
+                }
               });
-  return result;
+}
+
+// Minor (field 10) and major (field 12) page faults from /proc/PID/stat in one
+// pass.
+constexpr void ParseMemoryFaults(std::string_view p_text,
+                                 memory_wire::SummaryValues& p_summary)
+{
+  using memory_wire::Field;
+  p_summary[Field("minor_faults")] = memory_wire::kUnavailable;
+  p_summary[Field("major_faults")] = memory_wire::kUnavailable;
+  const auto last = p_text.rfind(')');
+  if (last == std::string_view::npos)
+  {
+    return;
+  }
+  auto fields = p_text.substr(last + 1);
+  for (int field = 3; field <= 12; ++field)
+  {
+    const auto token = NextToken(fields);
+    if (token.empty())
+    {
+      return;
+    }
+    if (field == 10)
+    {
+      p_summary[Field("minor_faults")] =
+          ParseNumber<std::uint64_t>(token).value_or(memory_wire::kUnavailable);
+    }
+    else if (field == 12)
+    {
+      p_summary[Field("major_faults")] =
+          ParseNumber<std::uint64_t>(token).value_or(memory_wire::kUnavailable);
+    }
+  }
+}
+
+// Soft address-space and stack limits from /proc/PID/limits in a single pass.
+// Unlimited, or a missing row, stays kUnavailable.
+constexpr void ParseMemoryLimits(std::string_view p_text,
+                                 memory_wire::SummaryValues& p_summary)
+{
+  using memory_wire::Field;
+  p_summary[Field("address_space_limit_bytes")] = memory_wire::kUnavailable;
+  p_summary[Field("stack_limit_bytes")] = memory_wire::kUnavailable;
+  ForEachLine(p_text,
+              [&](std::string_view p_line)
+              {
+                constexpr std::string_view kAddressSpace = "Max address space";
+                constexpr std::string_view kStackSize = "Max stack size";
+                if (p_line.starts_with(kAddressSpace))
+                {
+                  auto rest = p_line.substr(kAddressSpace.size());
+                  p_summary[Field("address_space_limit_bytes")] =
+                      ParseNumber<std::uint64_t>(NextToken(rest))
+                          .value_or(memory_wire::kUnavailable);
+                }
+                else if (p_line.starts_with(kStackSize))
+                {
+                  auto rest = p_line.substr(kStackSize.size());
+                  p_summary[Field("stack_limit_bytes")] =
+                      ParseNumber<std::uint64_t>(NextToken(rest))
+                          .value_or(memory_wire::kUnavailable);
+                }
+              });
 }
 
 // The checks below make the compiler run the helpers on fixed input.
@@ -294,10 +409,26 @@ static_assert(Fnv1a({}) == 14695981039346656037ull &&
               Fnv1a(std::array{std::byte{'a'}}) == 0xaf63dc4c8601ec8cull);
 static_assert(FindStatField("1 (a) S 7 8", 4) == 7 &&
               !FindStatField("1 (a) S 7 8", 9) && !FindStatField("1 (a", 4));
-static_assert(FindSoftLimit("Max stack size 8388608 unlimited bytes\n",
-                            "Max stack size") == 8388608 &&
-              FindSoftLimit("Max stack size unlimited unlimited bytes\n",
-                            "Max stack size") == memory_wire::kUnavailable);
+static_assert(
+    []
+    {
+      memory_wire::SummaryValues summary{};
+      ParseMemoryLimits(
+          "Max stack size 8388608 unlimited bytes\n"
+          "Max address space unlimited unlimited bytes\n",
+          summary);
+      ParseMemoryStatus("VmSize:\t 12 kB\nVmPeak:\t 24 kB\n", summary);
+      ParseMemoryFaults("1 (a) S 4 5 6 7 8 9 100 11 200 13", summary);
+      return summary[memory_wire::Field("stack_limit_bytes")] == 8388608 &&
+             summary[memory_wire::Field("address_space_limit_bytes")] ==
+                 memory_wire::kUnavailable &&
+             summary[memory_wire::Field("vm_size_bytes")] == 12 * 1024 &&
+             summary[memory_wire::Field("vm_peak_bytes")] == 24 * 1024 &&
+             summary[memory_wire::Field("vm_lib_bytes")] ==
+                 memory_wire::kUnavailable &&
+             summary[memory_wire::Field("minor_faults")] == 100 &&
+             summary[memory_wire::Field("major_faults")] == 200;
+    }());
 
 // A finished sample. A summary-only sample has its map-derived values
 // (vma_count and maps_*) unavailable. regions_ views the probe's storage and
@@ -309,6 +440,16 @@ struct MemorySample
   memory_wire::SummaryValues summary_ = memory_wire::EmptySummary();
   memory_wire::Flags flags_ = memory_wire::Flags::None;
   std::span<const memory_wire::Region> regions_;
+};
+
+// Per-target state that survives across memory-map samples, separated from
+// MemoryProbe's large read/layout scratch buffers so one MemoryProbe can
+// serve all targets sequentially (only one maps scan runs at a time).
+struct MemoryTargetState
+{
+  bool next_reads_maps_ = true;
+  memory_wire::Flags maps_flags_ = memory_wire::Flags::None;
+  std::optional<std::uint64_t> last_layout_hash_;
 };
 
 class MemoryProbe
@@ -325,18 +466,22 @@ class MemoryProbe
   // Whether the next Start() reads maps, not only the summary.
   [[nodiscard]] bool NextReadsMaps() const noexcept
   {
-    return next_reads_maps_;
+    return default_state_.next_reads_maps_;
   }
 
-  // Forgets the last layout and any sample in progress, for a new session.
-  // The next sample reads maps.
+  // Forgets any sample in progress and resets default_state_, for a new
+  // session. The next sample reads maps.
   void Reset() noexcept
+  {
+    Cancel();
+    default_state_ = {};
+  }
+
+  // Cancels any in-progress maps read without touching per-target state.
+  void Cancel() noexcept
   {
     maps_ = FileDescriptor{};
     busy_ = false;
-    last_layout_hash_.reset();
-    next_reads_maps_ = true;
-    maps_flags_ = memory_wire::Flags::None;
   }
 
   // Starts a sample of p_pid: reads the summary files, which take no
@@ -345,12 +490,26 @@ class MemoryProbe
   // periodic refresh for a collector that started later or lost a part.
   void Start(int p_pid, bool p_send_layout)
   {
-    Start(p_pid, p_send_layout, FixedString{"/proc/{}/maps", p_pid}.CStr());
+    Start(p_pid, p_send_layout, FixedString{"/proc/{}/maps", p_pid}.CStr(),
+          default_state_);
+  }
+
+  // Start(), with explicit per-target state for a shared MemoryProbe.
+  void Start(int p_pid, bool p_send_layout, MemoryTargetState& p_state)
+  {
+    Start(p_pid, p_send_layout, FixedString{"/proc/{}/maps", p_pid}.CStr(),
+          p_state);
   }
 
   // Start(), with the layout read from p_maps_path instead of
   // /proc/PID/maps. Tests use it for maps text the kernel does not make.
   void Start(int p_pid, bool p_send_layout, const char* p_maps_path)
+  {
+    Start(p_pid, p_send_layout, p_maps_path, default_state_);
+  }
+
+  void Start(int p_pid, bool p_send_layout, const char* p_maps_path,
+             MemoryTargetState& p_state)
   {
     busy_ = true;
     send_layout_ = p_send_layout;
@@ -360,7 +519,8 @@ class MemoryProbe
     read_time_ = Nanoseconds{0};
     longest_read_ = Nanoseconds{0};
     reads_ = 0;
-    reads_maps_ = std::exchange(next_reads_maps_, !next_reads_maps_);
+    reads_maps_ =
+        std::exchange(p_state.next_reads_maps_, !p_state.next_reads_maps_);
     ReadSummary(p_pid);
     if (!reads_maps_)
     {
@@ -377,6 +537,12 @@ class MemoryProbe
   // it is complete, nullopt when more remains for a later call.
   [[nodiscard]] std::optional<MemorySample> Continue(Nanoseconds p_deadline)
   {
+    return Continue(p_deadline, default_state_);
+  }
+
+  [[nodiscard]] std::optional<MemorySample> Continue(Nanoseconds p_deadline,
+                                                     MemoryTargetState& p_state)
+  {
     if (!busy_)
     {
       return std::nullopt;
@@ -389,7 +555,7 @@ class MemoryProbe
       }
       ReadMore();
     }
-    return Finish();
+    return Finish(p_state);
   }
 
  private:
@@ -399,34 +565,15 @@ class MemoryProbe
     auto& summary = sample_.summary_;
     if (const auto text = Read(FixedString{"/proc/{}/status", p_pid}.CStr()))
     {
-      constexpr std::array<std::pair<std::string_view, std::size_t>, 8> kKeys{
-          {{"VmSize", Field("vm_size_bytes")},
-           {"VmPeak", Field("vm_peak_bytes")},
-           {"VmData", Field("vm_data_bytes")},
-           {"VmStk", Field("vm_stack_bytes")},
-           {"VmExe", Field("vm_exe_bytes")},
-           {"VmLib", Field("vm_lib_bytes")},
-           {"VmPTE", Field("vm_pte_bytes")},
-           {"VmLck", Field("vm_locked_bytes")}}};
-      for (const auto& [key, field] : kKeys)
-      {
-        summary[field] =
-            FindKilobytes(*text, key).value_or(memory_wire::kUnavailable);
-      }
+      ParseMemoryStatus(*text, summary);
     }
     if (const auto text = Read(FixedString{"/proc/{}/stat", p_pid}.CStr()))
     {
-      summary[Field("minor_faults")] =
-          FindStatField(*text, 10).value_or(memory_wire::kUnavailable);
-      summary[Field("major_faults")] =
-          FindStatField(*text, 12).value_or(memory_wire::kUnavailable);
+      ParseMemoryFaults(*text, summary);
     }
     if (const auto text = Read(FixedString{"/proc/{}/limits", p_pid}.CStr()))
     {
-      summary[Field("address_space_limit_bytes")] =
-          FindSoftLimit(*text, "Max address space");
-      summary[Field("stack_limit_bytes")] =
-          FindSoftLimit(*text, "Max stack size");
+      ParseMemoryLimits(*text, summary);
     }
     if (const auto text = Read("/proc/sys/vm/max_map_count"))
     {
@@ -491,7 +638,7 @@ class MemoryProbe
     std::memmove(buffer_.data(), buffer_.data() + complete + 1, used_);
   }
 
-  [[nodiscard]] MemorySample Finish()
+  [[nodiscard]] MemorySample Finish(MemoryTargetState& p_state)
   {
     using memory_wire::Field;
     busy_ = false;
@@ -499,7 +646,7 @@ class MemoryProbe
     {
       // The flags still describe the last maps read, which is the layout
       // the collector keeps.
-      sample_.flags_ = maps_flags_;
+      sample_.flags_ = p_state.maps_flags_;
       return sample_;
     }
     auto& summary = sample_.summary_;
@@ -508,7 +655,7 @@ class MemoryProbe
     summary[Field("maps_reads")] = reads_;
     if (memory_wire::HasFlag(sample_.flags_, memory_wire::Flags::MapsHidden))
     {
-      maps_flags_ = sample_.flags_;
+      p_state.maps_flags_ = sample_.flags_;
       return sample_;
     }
     summary[Field("vma_count")] = layout_.VmaCount();
@@ -518,12 +665,12 @@ class MemoryProbe
     }
     // The hash of the regions' bytes tells whether the layout changed.
     const auto hash = Fnv1a(std::as_bytes(layout_.Regions()));
-    if (send_layout_ || hash != last_layout_hash_)
+    if (send_layout_ || hash != p_state.last_layout_hash_)
     {
-      last_layout_hash_ = hash;
+      p_state.last_layout_hash_ = hash;
       sample_.regions_ = layout_.Regions();
     }
-    maps_flags_ = sample_.flags_;
+    p_state.maps_flags_ = sample_.flags_;
     return sample_;
   }
 
@@ -534,22 +681,21 @@ class MemoryProbe
   }
 
   // Large enough for a maps line with a PATH_MAX path, plus one read.
-  std::array<char, 16384> buffer_{};
+  // Uninitialized on purpose: Read/ReadMore only reads bytes written by
+  // pread/read.
+  std::array<char, 16384> buffer_;
   std::size_t used_ = 0;
   FileDescriptor maps_;
   bool busy_ = false;
   bool send_layout_ = false;
-  // Whether the sample in progress, and the next one, read maps.
+  // Whether the sample in progress reads maps.
   bool reads_maps_ = true;
-  bool next_reads_maps_ = true;
-  // The flags of the last sample that read maps.
-  memory_wire::Flags maps_flags_ = memory_wire::Flags::None;
+  MemoryTargetState default_state_;
   MemorySample sample_;
   LayoutBuilder layout_;
   Nanoseconds read_time_{0};
   Nanoseconds longest_read_{0};
   std::uint64_t reads_ = 0;
-  std::optional<std::uint64_t> last_layout_hash_;
 };
 
 }  // namespace triangulator
