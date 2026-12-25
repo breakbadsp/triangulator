@@ -84,6 +84,7 @@ function stuckFinding(stuck: readonly WatchedThread[]): Finding[] {
         level: "serious",
         title: `${worst.name} stopped waking up`,
         help: "watched",
+        magnitude: quietFor(worst),
         action: { tid: worst.tid },
         detail: `TID ${String(worst.tid)} is set to wake at least every ${num(worst.wake_ms, 0)} ms, but it has not run for ${quietText(quietFor(worst))}. It may be ${advice}. ${lastState}`,
       },
@@ -94,6 +95,7 @@ function stuckFinding(stuck: readonly WatchedThread[]): Finding[] {
       level: "serious",
       title: `${String(stuck.length)} watched threads stopped waking up`,
       help: "watched",
+      magnitude: quietFor(worst),
       action: { tid: worst.tid },
       hint: "Open the worst thread",
       detail: `Each is set to wake regularly but has been quiet much longer than its interval. Worst first: ${andMore(
@@ -123,6 +125,7 @@ function busyFinding(busy: readonly WatchedThread[]): Finding[] {
         level: "serious",
         title: `${worst.name} is running instead of sleeping`,
         help: "watched",
+        magnitude: worst.cpu_pct ?? undefined,
         action: { tid: worst.tid },
         detail: `TID ${String(worst.tid)} is expected to sleep and wake every ${num(worst.wake_ms, 0)} ms, but it uses ${pct(worst.cpu_pct)} of one core. ${loop}`,
       },
@@ -133,6 +136,7 @@ function busyFinding(busy: readonly WatchedThread[]): Finding[] {
       level: "serious",
       title: `${String(busy.length)} watched threads are running instead of sleeping`,
       help: "watched",
+      magnitude: worst.cpu_pct ?? undefined,
       action: { tid: worst.tid },
       hint: "Open the busiest thread",
       detail: `They are expected to sleep between wakes, but each uses ${String(SATURATED_PCT)}% of a core or more: ${andMore(

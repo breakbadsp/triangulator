@@ -214,8 +214,19 @@ export function monitorFindings({
 }: Pick<AssessInput, "view" | "mode" | "now">) {
   const health = live.health,
     findings: Finding[] = [];
-  const add = (level: Level, title: string, detail: string) =>
-    findings.push({ type: "monitor", level, title, detail });
+  const add = (
+    level: Level,
+    title: string,
+    detail: string,
+    magnitude?: number | null,
+  ) =>
+    findings.push({
+      type: "monitor",
+      level,
+      title,
+      detail,
+      magnitude: magnitude ?? undefined,
+    });
   if (health.sampler_silent)
     add(
       "critical",
@@ -245,6 +256,7 @@ export function monitorFindings({
       "warning",
       `Packet loss ${pct(health.packet_loss_pct)}`,
       "Some samples were lost between sampler and collector over the last minute; rates may be noisy.",
+      health.packet_loss_pct,
     );
   return findings;
 }
@@ -260,7 +272,18 @@ export function assess(input: AssessInput) {
     title: string,
     detail: string,
     action?: Finding["action"],
-  ) => findings.push({ type: "threads", level, title, detail, action });
+    extra?: { key?: string; magnitude?: number | null },
+  ) =>
+    findings.push({
+      type: "threads",
+      level,
+      title,
+      detail,
+      action,
+      key: extra?.key,
+      magnitude: extra?.magnitude ?? undefined,
+    });
+  const current = threads.filter((thread) => !thread.stale);
   const kernel = threads.filter((thread) => thread.state === "kernel");
   if (kernel.length) {
     const stuck = kernel.filter((thread) =>
@@ -275,6 +298,7 @@ export function assess(input: AssessInput) {
         "Usually disk, NFS or driver I/O: " +
         kernel.slice(0, 3).map(threadLabel).join(", "),
       { state: "kernel" },
+      { magnitude: kernel.length },
     );
   }
   const hot = threads
@@ -293,6 +317,7 @@ export function assess(input: AssessInput) {
         `${thread.name} is saturating a core`,
         `TID ${String(thread.tid)} uses ${pct(thread.cpu_pct)} of one core. Work that needs this thread will queue behind it.`,
         { tid: thread.tid },
+        { magnitude: thread.cpu_pct },
       );
     else
       add(
@@ -300,6 +325,7 @@ export function assess(input: AssessInput) {
         `${thread.name} is saturating a core in the kernel`,
         `TID ${String(thread.tid)} uses ${pct(thread.cpu_pct)} of one core, ${pct(100 * share)} of it in the kernel, with ${num(thread.switches_per_s, 0)} context switches/s: it looks like a polling or yield loop (sched_yield, a zero-timeout poll, a spinning retry), not computation. Work that needs this thread will queue behind it.`,
         { tid: thread.tid },
+        { magnitude: thread.cpu_pct },
       );
   }
   findings.push(
@@ -315,6 +341,8 @@ export function assess(input: AssessInput) {
       "warning",
       "Threads are waiting for CPU",
       `Run delay is ${pct((100 * delay) / cpu)} of CPU time: for every second on a core, threads spent ${(delay / cpu).toFixed(2)} s waiting for one. The host may be oversubscribed.`,
+      undefined,
+      { magnitude: (100 * delay) / cpu },
     );
   else {
     const delayed = threads
@@ -326,6 +354,7 @@ export function assess(input: AssessInput) {
         `${delayed[0].name} waits for CPU`,
         `Runnable but not running ${pct(delayed[0].run_delay_pct)} of the time.`,
         { tid: delayed[0].tid },
+        { magnitude: delayed[0].run_delay_pct },
       );
   }
   const faults = threads.reduce(
@@ -345,18 +374,35 @@ export function assess(input: AssessInput) {
       `${num(faults)} major page faults/s`,
       `Memory is being read back from disk, which stalls the faulting thread. Most: ${worst ? threadLabel(worst) : ""}.`,
       { tid: worst?.tid },
+      { magnitude: faults },
     );
     const added = findings.at(-1);
     if (added) added.topic = "faults";
   }
   const stopped = threads.filter((thread) => thread.state === "stopped");
-  if (stopped.length)
-    add(
-      "warning",
-      `${String(stopped.length)} stopped thread${stopped.length > 1 ? "s" : ""}`,
-      "Stopped by a signal or a debugger.",
-      { state: "stopped" },
+  if (stopped.length) {
+    const currentStopped = current.filter(
+      (thread) => thread.state === "stopped",
     );
+    if (current.length > 0 && currentStopped.length === current.length)
+      add(
+        "critical",
+        currentStopped.length === 1
+          ? "Process is stopped"
+          : `All ${String(currentStopped.length)} threads are stopped`,
+        "Every active thread in the process is stopped by a signal or a debugger; the application is frozen.",
+        { state: "stopped" },
+        { key: "stopped-threads", magnitude: currentStopped.length },
+      );
+    else
+      add(
+        "warning",
+        `${String(stopped.length)} stopped thread${stopped.length > 1 ? "s" : ""}`,
+        "Stopped by a signal or a debugger.",
+        { state: "stopped" },
+        { key: "stopped-threads", magnitude: stopped.length },
+      );
+  }
   const recent = points.filter(
       (point) => point.t >= (points.at(-1)?.t || 0) - 60,
     ),
@@ -394,6 +440,8 @@ export function assess(input: AssessInput) {
               ? `; at this rate it is full in about ${num(eta, 0)} min.`
               : ".")
           : " No cgroup pids.max is known; RLIMIT_NPROC and kernel.threads-max also cap this."),
+      undefined,
+      { magnitude: growth.to },
     );
   }
   const stale = threads.filter((thread) => thread.stale);
@@ -404,13 +452,29 @@ export function assess(input: AssessInput) {
       "Not reported recently; they may have exited.",
     );
   const hidden = threads.filter((thread) => thread.state === "no_access");
-  if (hidden.length)
-    add(
-      "info",
-      `${String(hidden.length)} thread${hidden.length > 1 ? "s" : ""} unreadable`,
-      "The sampler could not read their state; run it as the target user.",
-      { state: "no_access" },
+  if (hidden.length) {
+    const currentHidden = current.filter(
+      (thread) => thread.state === "no_access",
     );
+    if (current.length > 0 && currentHidden.length * 2 > current.length)
+      add(
+        "warning",
+        currentHidden.length === current.length
+          ? `All ${String(currentHidden.length)} thread${currentHidden.length > 1 ? "s" : ""} unreadable`
+          : `${String(currentHidden.length)} of ${String(current.length)} threads unreadable`,
+        "Most or all threads are unreadable, so Triangulator cannot assess process health. Run the sampler as the target user.",
+        { state: "no_access" },
+        { key: "unreadable-threads", magnitude: currentHidden.length },
+      );
+    else
+      add(
+        "info",
+        `${String(hidden.length)} thread${hidden.length > 1 ? "s" : ""} unreadable`,
+        "The sampler could not read their state; run it as the target user.",
+        { state: "no_access" },
+        { key: "unreadable-threads", magnitude: hidden.length },
+      );
+  }
   if (cpu >= 1 && threads.length > 1) {
     const top = threads.reduce((best, thread) =>
       (thread.cpu_pct || 0) > (best.cpu_pct || 0) ? thread : best,

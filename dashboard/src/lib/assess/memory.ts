@@ -164,8 +164,14 @@ export function assessMemory(
   const findings: Finding[] = [],
     v = m.values || {},
     flags = m.flags || {};
-  const add = (level: Level, title: string, detail: string, topic?: string) =>
-    findings.push({ type: "memory", level, title, detail, topic });
+  const add = (
+    level: Level,
+    title: string,
+    detail: string,
+    topic?: string,
+    magnitude?: number,
+  ) =>
+    findings.push({ type: "memory", level, title, detail, topic, magnitude });
   if (flags.maps_hidden)
     add(
       "warning",
@@ -185,6 +191,8 @@ export function assessMemory(
         share >= 90 ? "critical" : "warning",
         "Mapping count is close to the limit",
         `${String(v.vma_count)} of ${String(v.max_map_count)} (vm.max_map_count).${isNum(m.vma_updated) && isNum(m.updated) && m.updated > m.vma_updated ? ` The scan was ${duration(m.updated - m.vma_updated)} before this sample.` : ""} At the limit, mmap and thread creation fail with ENOMEM. ${String(anonymous)} mappings are anonymous and ${String(guards)} are guard pages.`,
+        undefined,
+        share,
       );
     }
   }
@@ -199,6 +207,8 @@ export function assessMemory(
         share >= 90 ? "critical" : "warning",
         "Address space is close to RLIMIT_AS",
         `${memoryBytes(v.vm_size_bytes)} of ${memoryBytes(v.address_space_limit_bytes)} mapped. Past the limit, mmap and malloc fail even with free RAM.`,
+        undefined,
+        share,
       );
   }
   const psi = stall(
@@ -212,6 +222,7 @@ export function assessMemory(
       "Major page faults and memory pressure rise together",
       `${num(faults)} major faults/s and memory pressure ${pct(psi)} (some). The working set does not fit in memory${r?.memory?.swap ? `; ${memoryBytes(r.memory.swap)} is swapped out` : ""}.`,
       "faults",
+      faults,
     );
   else if (isNum(faults) && faults >= 50)
     add(
@@ -219,6 +230,7 @@ export function assessMemory(
       "Frequent major page faults",
       `${num(faults)} major faults/s: threads wait for pages read back from disk or swap.`,
       "faults",
+      faults,
     );
   const heap = regions.find((region) => region.cat === "heap");
   if (trend?.steady)
@@ -226,6 +238,8 @@ export function assessMemory(
       "warning",
       "Resident memory grows without a plateau",
       `RSS rose in ${String(trend.rises)} of the last ${String(trend.steps)} samples (${signed(trend.slope ?? 0)}/min over ${duration(trend.span)}). Anonymous: ${memoryBytes(r?.memory?.anon)}${heap ? `; heap: ${memoryBytes(heap.size)}` : ""}.`,
+      undefined,
+      r?.memory?.rss ?? trend.slope ?? undefined,
     );
   if (
     r?.memory &&

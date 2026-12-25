@@ -336,3 +336,144 @@ test("memory counter fallback is live only and ignores counter resets", () => {
     ),
   ).toEqual(["good: No problems detected"]);
 });
+
+test("all active threads stopped is critical; partial stopped threads stays warning", () => {
+  const allStopped = view({
+    threads: [
+      { tid: 1, name: "main", state: "stopped", cpu_pct: 0, run_delay_pct: 0 },
+      {
+        tid: 2,
+        name: "worker-1",
+        state: "stopped",
+        cpu_pct: 0,
+        run_delay_pct: 0,
+      },
+      {
+        tid: 3,
+        name: "exited",
+        state: "sleep",
+        stale: true,
+        cpu_pct: 0,
+        run_delay_pct: 0,
+      },
+    ],
+  });
+  expect(levels(input(allStopped))).toContain(
+    "critical: All 2 threads are stopped",
+  );
+  expect(fleetAssessment(allStopped, NOW)?.level).toBe("critical");
+
+  const oneStopped = view({
+    threads: [
+      { tid: 1, name: "main", state: "stopped", cpu_pct: 0, run_delay_pct: 0 },
+    ],
+  });
+  expect(levels(input(oneStopped))).toContain("critical: Process is stopped");
+
+  const partial = view({
+    threads: [
+      { tid: 1, name: "main", state: "sleep", cpu_pct: 0, run_delay_pct: 0 },
+      {
+        tid: 2,
+        name: "worker-1",
+        state: "stopped",
+        cpu_pct: 0,
+        run_delay_pct: 0,
+      },
+    ],
+  });
+  expect(levels(input(partial))).toContain("warning: 1 stopped thread");
+  expect(fleetAssessment(partial, NOW)?.level).toBe("warning");
+});
+
+test("lost thread visibility warns instead of reporting Healthy", () => {
+  const allHidden = view({
+    threads: [
+      {
+        tid: 1,
+        name: "main",
+        state: "no_access",
+        cpu_pct: 0,
+        run_delay_pct: 0,
+      },
+      {
+        tid: 2,
+        name: "worker",
+        state: "no_access",
+        cpu_pct: 0,
+        run_delay_pct: 0,
+      },
+    ],
+  });
+  expect(fleetAssessment(allHidden, NOW)?.level).toBe("warning");
+  expect(levels(input(allHidden))).toContain(
+    "warning: All 2 threads unreadable",
+  );
+
+  const majorityHidden = view({
+    threads: [
+      { tid: 1, name: "t1", state: "no_access", cpu_pct: 0, run_delay_pct: 0 },
+      { tid: 2, name: "t2", state: "no_access", cpu_pct: 0, run_delay_pct: 0 },
+      { tid: 3, name: "t3", state: "sleep", cpu_pct: 0, run_delay_pct: 0 },
+    ],
+  });
+  expect(fleetAssessment(majorityHidden, NOW)?.level).toBe("warning");
+  expect(levels(input(majorityHidden))).toContain(
+    "warning: 2 of 3 threads unreadable",
+  );
+
+  const minorityHidden = view({
+    threads: [
+      { tid: 1, name: "t1", state: "no_access", cpu_pct: 0, run_delay_pct: 0 },
+      { tid: 2, name: "t2", state: "sleep", cpu_pct: 0, run_delay_pct: 0 },
+    ],
+  });
+  expect(fleetAssessment(minorityHidden, NOW)?.level).toBe("good");
+  expect(levels(input(minorityHidden))).toContain("info: 1 thread unreadable");
+});
+
+test("kernel saturation with heavy disk I/O or major faults is not called a polling loop", () => {
+  const diskSync = assess(
+    input(
+      view({
+        threads: [
+          {
+            tid: 10,
+            name: "io-writer",
+            cpu_pct: 94,
+            system_pct: 92,
+            switches_per_s: 250,
+            write_bps: 20_000_000,
+            run_delay_pct: 0,
+            state: "running",
+          },
+        ],
+      }),
+    ),
+  ).find((item) => item.title.includes("saturating"));
+  expect(diskSync?.level).toBe("serious");
+  expect(diskSync?.title).toBe("io-writer is saturating a core");
+  expect(diskSync?.detail).not.toMatch(/polling or yield loop/);
+
+  const majorFaults = assess(
+    input(
+      view({
+        threads: [
+          {
+            tid: 11,
+            name: "io-reader",
+            cpu_pct: 91,
+            system_pct: 86,
+            switches_per_s: 500,
+            major_faults_per_s: 200_000,
+            run_delay_pct: 0,
+            state: "running",
+          },
+        ],
+      }),
+    ),
+  ).find((item) => item.title.includes("saturating"));
+  expect(majorFaults?.level).toBe("serious");
+  expect(majorFaults?.title).toBe("io-reader is saturating a core");
+  expect(majorFaults?.detail).not.toMatch(/polling or yield loop/);
+});
