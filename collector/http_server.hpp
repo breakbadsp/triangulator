@@ -57,7 +57,8 @@ inline constexpr std::size_t kMaxConnections = 64;
 inline constexpr std::chrono::seconds kNetworkTimeout{5};
 inline constexpr std::string_view kContentSecurityPolicy =
     "default-src 'self'; script-src 'unsafe-inline'; style-src "
-    "'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+    "'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+    "frame-ancestors 'none'";
 
 namespace http_detail
 {

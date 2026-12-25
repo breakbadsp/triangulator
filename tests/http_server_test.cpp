@@ -459,6 +459,8 @@ void TestStopDuringBlockedWrite()
 // headers as handler responses.
 void TestPolicyHeaders()
 {
+  static_assert(kContentSecurityPolicy.contains("img-src 'self' data:"),
+                "CSP must allow data: images for the inline SVG favicon");
   const TestServer server;
   struct Case
   {
