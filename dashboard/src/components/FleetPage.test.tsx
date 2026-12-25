@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { readFileSync } from "node:fs";
 import type { LiveResponse } from "../api/types";
-import { mergeOrder, moveKey } from "../lib/fleet";
+import { mergeOrder, moveKey, observeRss } from "../lib/fleet";
 
 const fleetCss = readFileSync("src/components/fleet.css", "utf8");
 
@@ -925,4 +925,78 @@ test("a configured name waiting after an exit stays in the main list", async () 
   expect(screen.getByText("Waiting for a process named api")).toBeDefined();
   expect(tileFor("h/api").closest("#fleet-grid")).not.toBeNull();
   expect(screen.queryByRole("button", { name: /Inactive targets/ })).toBeNull();
+});
+
+test("Targets flags sustained resident growth from fleet polls and resets on a new session", async () => {
+  let session = "first";
+  let rss = 16 * 1048576;
+  let stale = false;
+  respond = (url) => {
+    if (url !== "/api/live?target=h%2Fapi") return fleetRespond(url);
+    const view = fleetView(10, "api", 5);
+    return Response.json({
+      ...view,
+      health: { ...view.health, session },
+      resources: {
+        available: true,
+        stale,
+        session,
+        pid: 10,
+        updated: Date.now() / 1000,
+        memory: { rss },
+      },
+      memory: { available: true, pid: 10, values: {} },
+    });
+  };
+  await start();
+  const level = () => tileFor("h/api").dataset.level;
+  const grow = async (steps: number) => {
+    for (let i = 0; i < steps; i++) {
+      rss += 1048576;
+      await poll();
+    }
+  };
+  await grow(5);
+  expect(level()).toBe("good");
+  await grow(1);
+  expect(level()).toBe("warning");
+  expect(document.title).toBe("(2) Targets · Thread monitor");
+  session = "next";
+  await grow(1);
+  expect(level()).toBe("good");
+  await grow(6);
+  expect(level()).toBe("warning");
+  stale = true;
+  await grow(1);
+  stale = false;
+  await grow(1);
+  expect(level()).toBe("good");
+  expect(requests.some((url) => url.startsWith("/api/resources"))).toBe(false);
+});
+
+test("fleet observations ignore duplicates and break at gaps or mismatched samples", () => {
+  const view = fleetView(10, "api", 0);
+  const reading = (updated: number, pid = 10) => ({
+    ...view,
+    resources: {
+      available: true,
+      pid,
+      updated,
+      session: "10",
+      interval_s: 2,
+      memory: { rss: 1048576 },
+    },
+  });
+  const first = observeRss(reading(100));
+  expect(first?.points).toHaveLength(1);
+  expect(observeRss(reading(100), first)).toBe(first);
+  expect(observeRss(reading(105, 11), first)).toBeUndefined();
+  expect(observeRss(reading(105), first)?.points).toHaveLength(2);
+  expect(observeRss(reading(130), first)?.points.map((p) => p.t)).toEqual([
+    130,
+  ]);
+  expect(observeRss(reading(95), first)?.points.map((p) => p.t)).toEqual([95]);
+  let trend = first;
+  for (let at = 105; at <= 400; at += 5) trend = observeRss(reading(at), trend);
+  expect(trend?.points[0]?.t).toBe(220);
 });
