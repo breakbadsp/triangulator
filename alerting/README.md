@@ -1,77 +1,43 @@
-# Alerting (not wired up)
+# Alerting
 
-This is the alerting code from the retired Python collector, kept as the start
-of the separate alerting module. **It does not run**: nothing imports it
-outside the tests, and the collector (`collector/`) has no alerting. Until the
-module is finished, nothing sends alerts.
+Standalone production alerting daemon for Triangulator. Following `../AGENTS.md`,
+it runs completely outside the collector main loop, reads only the collector's
+HTTP API (`GET /api/fleet`), and stores its own alert history and settings under
+`<data_dir>/alerts/` so the collector's SQLite day files stay read-only.
 
-The module must follow the rule in `../AGENTS.md`: it never reads the UDP
-stream and never runs inside the collector. It reads the collector's rollups
-from the SQLite day files (read-only) or the HTTP API (`/api/live`,
-`/api/history`).
+## Quick start
 
-## What is here
+```sh
+# Validate [alerts] settings and delivery destinations in collector.toml
+python3 -m alerting --config ~/triangulator/config/collector.toml --check-config
+
+# Run continuously (2 s poll interval) with optional local status/control API
+python3 -m alerting --config ~/triangulator/config/collector.toml --poll-secs 2 --status-port 9402
+```
+
+## Components
 
 | File | Contents |
 |---|---|
-| `settings.py` | The rule list (`RULES`), defaults, validation of `[alerts]` thresholds and delivery destinations, and dashboard overrides saved to `alert-settings.json` |
-| `engine.py` | `AlertEngine`: opens an alert after `sustain_windows` bad reports in a row (or at once for immediate rules), resolves after `resolve_windows` good ones, sends reminders every `reminder_secs`, resolves a thread's alerts when it goes away, and restores open alerts after a restart without sending them again |
-| `log.py` | `AlertLog`: alert events in an `alert_event` table, one SQLite file per UTC day (same table as the collector's day files). Point it at its own directory: the collector's files are read-only for other programs |
-| `delivery.py` | `Delivery`: a bounded queue and a worker thread that posts each event to `webhook_url` and/or emails it (`[alerts.smtp]`), with three tries per channel, plus a `deadman_url` ping every minute |
+| `settings.py` | Rule definitions (`RULES`), defaults, validation, `collector.toml` loader, and `alert-settings.json` overrides |
+| `engine.py` | `AlertEngine`: sustained/resolve streaks, severity escalation, duplicate suppression, reminders, acknowledgements, maintenance silences, thread/target retirement, and crash recovery |
+| `monitor.py` | `FleetAlertEvaluator`: multi-target rule evaluation from `/api/fleet` plus collector reachability self-health |
+| `log.py` | `AlertLog`: SQLite day-file event log under `<data_dir>/alerts/` |
+| `delivery.py` | `Delivery`: bounded worker queue for webhook JSON posts, readable SMTP emails, retry backoff, and 60 s `deadman_url` heartbeat |
+| `daemon.py` / `__main__.py` | Polling loop, clean shutdown, CLI, and optional loopback HTTP API (`/api/alerts`, `/api/alert-settings`, `/api/alerts/ack`, `/api/alerts/silences`) |
 
-The settings are in the `[alerts]` table of `collector.toml` (and `deadman_url`
-at the top level); the collector ignores them apart from `window_s`.
-`tests/test_alerting.py` covers all four files.
+## Rules
 
-## What is missing
+- **Thread rules:** `cpu_warn`, `cpu_critical` (sustained for `cpu_sustain_secs`, resets on sampling gaps), `starved` (`run_delay_pct >= starve_run_delay_pct` across `sustain_windows`), `kernel_wait` (all samples in state `D` for `kernel_wait_secs`).
+- **Process & resource rules:** `process_frozen` (every active thread stopped), `process_exited` (recorded process exit), `fd_exhaustion` (`fd_warn_pct` warning escalating to `fd_crit_pct` critical), `cgroup_oom` (`oom_kill_delta > 0`), `socket_drops` (listen overflows/drops or UDP receive drops), `watched_stuck` (watched thread overdue or spinning).
+- **Monitor & self-health rules:** `sampler_silent`, `target_absent`, `packet_loss`, `access_lost` (>50% unreadable threads), `collector_unreachable` (collector HTTP API down for `collector_silent_secs`).
 
-- **The rule checks.** They were part of the Python collector's engine and
-  worked on raw samples, so they were removed with it. Each must be rebuilt on
-  rollups or `/api/live`. Their conditions are listed below.
-- **A main program** that loads the config, polls the collector, runs the
-  checks through `AlertEngine` and hands events to `Delivery`.
-- **The dashboard settings API** (`GET`/`POST /api/alert-settings`). The React dashboard has no alert sections or settings form. The old UI is
-  at `777cf3a:collector/dashboard.html`. Port it when the alerting program and
-  this API run. The Python collector checked that writes had
-  a JSON body, an `X-Triangulator: 1` header, and an allowed `Host`
-  (`http_allowed_hosts`) and `Origin`.
+## Local HTTP API (`--status-port`)
 
-To see the removed code: `git log --diff-filter=D -- triangulator/engine.py`
-gives the commit that deleted it; its parent has the whole Python collector.
+Binds strictly to `127.0.0.1`. Mutating endpoints require header `X-Triangulator: 1`:
 
-## Rule conditions in the Python collector
-
-Thread rules (key: rule, group, tid):
-
-- **`cpu_warn`, `cpu_critical`** (immediate; severity warning / critical):
-  CPU measured at each sample against the newest sample at least one second
-  older. Opens once CPU has stayed above `cpu_warn_pct` / `cpu_crit_pct` for
-  `cpu_sustain_secs`, measured from the first sample that read above it.
-  Resolves once below for the same time. A sampling gap (over 1.5 intervals)
-  or a changed threshold starts the timing again. Rollups only have 5–10 s
-  windows, so this rule needs a new design (per-window CPU, or `cpu_pct` in
-  `/api/live`, which covers the last ten seconds).
-- **`starved`** (per valid rollup window; `sustain_windows` to open,
-  `resolve_windows` to resolve): `run_delay_pct` above `starve_run_delay_pct`.
-  In status-fallback mode, where there is no run delay: more than half of the
-  window's samples in state `R`, CPU under 10% and the run-delay counter
-  increased.
-- **`kernel_wait`** (per window): every sample in state `D`, with no sampling
-  gaps. Opens at once when that has lasted longer than `kernel_wait_secs`;
-  resolves after `resolve_windows` windows that are not all `D`.
-
-An invalid window, a sampling gap or sampler silence restarts the `starved`
-and `kernel_wait` counts. A thread's alerts resolve when it exits, its counters
-reset, its group changes or the session changes.
-
-Monitor rules (group `monitor`, tid 0; all immediate, checked every 0.5 s):
-
-- **`sampler_silent`**: no datagram for `sampler_silent_secs`.
-- **`target_absent`**: the sampler has reported the target absent for
-  `target_absent_secs` (and is not silent).
-- **`packet_loss`**: estimated loss over the last minute above
-  `packet_loss_pct` (`health.packet_loss_pct` in `/api/live`).
-- **`access_lost`**: more than half of the threads have a hidden wait channel
-  (state `no_access`), and the sampler is not silent.
-
-Ordinary waits (futex, socket, poll, pipe) never alert.
+- `GET /api/alerts` — open alerts (with ack state), recent events, active silences, collector reachability, and delivery failure counters.
+- `GET /api/alert-settings` — rule metadata, active values, and TOML defaults.
+- `POST /api/alert-settings` — validate and persist overrides to `<data_dir>/alerts/alert-settings.json`.
+- `POST /api/alerts/ack` — acknowledge an open alert (`{"rule","group","tid","by","note"}`) to suppress reminders until recovery.
+- `POST /api/alerts/silences` / `DELETE /api/alerts/silences/<id>` — create or remove time-bounded maintenance silence windows (`target` and `rule` glob patterns).
