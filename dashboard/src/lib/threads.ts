@@ -62,11 +62,20 @@ export const stuckThreads = (threads: readonly Thread[]) =>
     .filter(({ secs }) => secs >= STUCK_THREAD_S)
     .sort((left, right) => right.secs - left.secs);
 const KERNEL_SHARE_MIN = 0.5,
-  SPIN_SWITCHES_MIN = 100;
+  SPIN_SWITCHES_MIN = 100,
+  IO_BYTES_PER_S_MIN = 1_000_000,
+  MAJOR_FAULTS_PER_S_MIN = 10;
 export function kernelShare(thread: Thread) {
   if (
     !(isNum(thread.cpu_pct) && thread.cpu_pct > 0) ||
     !(isNum(thread.system_pct) && thread.system_pct >= 0)
+  )
+    return null;
+  // Heavy disk I/O or page faulting spends CPU in the kernel legitimately;
+  // it is not a polling or sched_yield spin loop.
+  if (
+    (thread.read_bps || 0) + (thread.write_bps || 0) >= IO_BYTES_PER_S_MIN ||
+    (thread.major_faults_per_s || 0) >= MAJOR_FAULTS_PER_S_MIN
   )
     return null;
   const share = Math.min(1, thread.system_pct / thread.cpu_pct);
