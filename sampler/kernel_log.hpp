@@ -371,6 +371,7 @@ class KernelLog
              const char* p_pid_namespace = kPidNamespacePath)
   {
     tid_count_ = 0;
+    tids_dirty_ = true;
     name_count_ = 0;
     by_name_ = !InInitialPidNamespace(p_pid_namespace);
     log_ = FileDescriptor{::open(p_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)};
@@ -397,15 +398,20 @@ class KernelLog
   // alive now are always kept. In a nested PID namespace, the thread names
   // are kept the same way. Allocates nothing.
   void Note(std::span<const wire::Record> p_records,
-            KernelLogScratch& p_scratch, bool p_threads_added = true) noexcept
+            KernelLogScratch& p_scratch, bool p_threads_added = true,
+            std::optional<std::size_t> p_cached_threads = std::nullopt) noexcept
   {
     if (by_name_)
     {
       NoteNames(p_records, p_scratch);
     }
-    // When no new threads appeared since the last tick and tids_ is already
-    // populated, this tick's TIDs are a subset of tids_ and need no sort/merge.
-    if (!p_threads_added && tid_count_ > 0)
+    if (p_threads_added)
+    {
+      tids_dirty_ = true;
+    }
+    // When no new threads appeared since the last complete merge, this tick's
+    // TIDs are a subset of tids_ and need no sort/merge.
+    if (!tids_dirty_ && tid_count_ > 0)
     {
       return;
     }
@@ -424,10 +430,19 @@ class KernelLog
     {
       std::copy_n(p_scratch.merged_.begin(), merged_count, tids_.begin());
       tid_count_ = merged_count;
-      return;
     }
-    std::ranges::copy(now, tids_.begin());
-    tid_count_ = count;
+    else
+    {
+      std::ranges::copy(now, tids_.begin());
+      tid_count_ = count;
+    }
+    // Clear dirty only when every cached thread was sampled in this tick;
+    // if a newly added thread failed TakeSample(), keep merging on later
+    // ticks until it appears in p_records.
+    if (!p_cached_threads || p_records.size() >= *p_cached_threads)
+    {
+      tids_dirty_ = false;
+    }
   }
 
   void Note(std::span<const wire::Record> p_records) noexcept
@@ -579,6 +594,7 @@ class KernelLog
   // Sorted thread IDs seen since Watch().
   std::array<std::uint32_t, wire::kMaxThreads> tids_{};
   std::size_t tid_count_ = 0;
+  bool tids_dirty_ = true;
 };
 
 // Whether p_target has ended: its /proc entry is gone, it is a zombie, or

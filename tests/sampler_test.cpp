@@ -3197,36 +3197,31 @@ void TestKernelLogNoteSkipAndNestedNames()
   Require(log.Threads().size() == 2 && log.Threads()[0] == 10 &&
               log.Threads()[1] == 20,
           "steady tick skips sort/merge when no threads were added");
-  log.Note(std::span{records}.first(1), scratch, true);
+  log.Note(std::span{records}.first(1), scratch, true, 1);
   Require(log.Threads().size() == 3 && log.Threads()[2] == 99,
           "added thread is merged");
 
-  // Simulate a failed first TakeSample(): Rescan added a thread (dirty=true),
-  // tick 1 sampled fewer records than cached threads (count < cached) so
-  // dirty stays true; tick 2 has Rescan=false but dirty is still true so the
-  // previously failed thread's TID is merged on tick 2.
-  bool dirty = true;
-  const std::size_t cached_threads = 3;
+  // Failed first TakeSample() regression: tick 1 adds a thread (added=true)
+  // but samples only 2 of 3 cached threads; tick 2 has added=false with all 3
+  // records, and production KernelLog::Note() must still merge TID 77.
   records[0].tid_ = 10;
   records[1].tid_ = 20;
-  const std::size_t tick1_count = 2;  // TID 77 failed TakeSample on tick 1
-  log.Note(std::span{records}.first(tick1_count), scratch, dirty);
-  if (tick1_count == cached_threads)
-  {
-    dirty = false;
-  }
-  Require(dirty, "failed first sample keeps kernel_log_tids_dirty_ set");
+  log.Note(records, scratch, true, 3);
+  Require(!std::ranges::binary_search(log.Threads(), 77u),
+          "TID 77 was absent from tick 1 records");
   std::array<wire::Record, 3> tick2{};
   tick2[0].tid_ = 10;
   tick2[1].tid_ = 20;
   tick2[2].tid_ = 77;
-  log.Note(tick2, scratch, dirty);
-  if (tick2.size() == cached_threads)
-  {
-    dirty = false;
-  }
-  Require(!dirty && std::ranges::binary_search(log.Threads(), 77u),
-          "thread missed on tick 1 is merged on tick 2 even without rescan");
+  log.Note(tick2, scratch, false, 3);
+  Require(
+      std::ranges::binary_search(log.Threads(), 77u),
+      "KernelLog::Note keeps merge pending until all cached threads sample");
+  // Once all cached threads sampled, a subsequent steady tick skips merging.
+  tick2[0].tid_ = 88;
+  log.Note(std::span{tick2}.first(1), scratch, false, 1);
+  Require(!std::ranges::binary_search(log.Threads(), 88u),
+          "steady tick skips merge once pending dirty flag cleared");
 
   // Nested PID namespace: renames still register even when no thread was added.
   const auto nested_link = std::format("{}/pidns_nested", root);
