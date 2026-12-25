@@ -5,7 +5,6 @@ import logging
 import threading
 import time
 import urllib.request
-
 from pathlib import Path
 
 from .delivery import Delivery
@@ -23,19 +22,29 @@ class AlertDaemon:
         self.poll_secs = max(0.1, float(poll_secs))
         self.lock = threading.Lock()
         self.log = AlertLog(config["data_dir"])
-        self.delivery = Delivery(config)
-        self.engine = AlertEngine(config["alerts"], self.log, self.delivery.submit, time.time())
-        self.evaluator = FleetAlertEvaluator(
-            self.engine, config["alerts"], dashboard_url=config["collector_url"],
-        )
         self.saved_overrides = (Path(config["data_dir"]) / SETTINGS_FILE).exists()
         self.last_poll_ts = None
         self.last_poll_error = None
+        self.last_eval_error = None
         self._stop = threading.Event()
         self._thread = None
         self._server = None
         self._http_thread = None
         self.status_port = status_port
+        self.delivery = Delivery(config, health_check=self.is_healthy)
+        self.engine = AlertEngine(config["alerts"], self.log, self.delivery.submit, time.time())
+        self.evaluator = FleetAlertEvaluator(
+            self.engine, config["alerts"], dashboard_url=config["collector_url"],
+        )
+
+    def is_healthy(self):
+        """True only while the poller is running and evaluating without internal errors."""
+        with self.lock:
+            if self.last_eval_error is not None:
+                return False
+            if self._thread is not None and not self._thread.is_alive():
+                return False
+            return True
 
     def fetch_fleet(self):
         url = f"{self.config['collector_url']}/api/fleet"
@@ -50,17 +59,35 @@ class AlertDaemon:
             with self.lock:
                 self.last_poll_ts = now
                 self.last_poll_error = str(exc)
-                self.evaluator.on_collector_error(str(exc), now)
+                try:
+                    self.evaluator.on_collector_error(str(exc), now)
+                    self.last_eval_error = None
+                except Exception as eval_exc:
+                    self.last_eval_error = str(eval_exc)
+                    logging.exception("Alert evaluation failed during collector error handling")
             return False
-        with self.lock:
-            self.last_poll_ts = now
-            self.last_poll_error = None
-            self.evaluator.poll_once(fleet, now)
-        return True
+        try:
+            with self.lock:
+                self.last_poll_ts = now
+                self.last_poll_error = None
+                self.evaluator.poll_once(fleet, now)
+                self.last_eval_error = None
+            return True
+        except Exception as exc:
+            with self.lock:
+                self.last_poll_ts = now
+                self.last_eval_error = str(exc)
+            logging.exception("Alert poll evaluation failed")
+            return False
 
     def _run_loop(self):
         while not self._stop.is_set():
-            self.poll_once()
+            try:
+                self.poll_once()
+            except Exception as exc:
+                with self.lock:
+                    self.last_eval_error = str(exc)
+                logging.exception("Unexpected error in alert poller loop")
             self._stop.wait(self.poll_secs)
 
     def _start_http(self, port):
@@ -75,7 +102,26 @@ class AlertDaemon:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _allowed_hosts(self):
+                bound = daemon.status_port
+                return {f"127.0.0.1:{bound}", f"localhost:{bound}"}
+
+            def _check_origin_and_host(self):
+                host = (self.headers.get("Host") or "").strip().lower()
+                if host not in self._allowed_hosts():
+                    self._send(403, {"error": "Disallowed Host header"})
+                    return False
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if origin:
+                    allowed_origins = {f"http://{h}" for h in self._allowed_hosts()}
+                    if origin not in allowed_origins:
+                        self._send(403, {"error": "Disallowed Origin header"})
+                        return False
+                return True
+
             def _read_json(self):
+                if not self._check_origin_and_host():
+                    return None
                 if self.headers.get("X-Triangulator") != "1":
                     self._send(403, {"error": "Missing X-Triangulator: 1 header"})
                     return None
@@ -90,6 +136,8 @@ class AlertDaemon:
                     return None
 
             def do_GET(self):
+                if not self._check_origin_and_host():
+                    return
                 if self.path == "/api/alerts":
                     now = time.time()
                     with daemon.lock:
@@ -102,9 +150,12 @@ class AlertDaemon:
                             "open": open_list,
                             "recent": list(daemon.engine.recent)[-100:],
                             "silences": daemon.engine.active_silences(now),
+                            "healthy": daemon.last_eval_error is None
+                            and (daemon._thread is None or daemon._thread.is_alive()),
                             "collector_ok": daemon.last_poll_error is None,
                             "last_poll_ts": daemon.last_poll_ts,
                             "last_poll_error": daemon.last_poll_error,
+                            "last_eval_error": daemon.last_eval_error,
                             "delivery": {
                                 "failures": daemon.delivery.failures,
                                 "dropped": daemon.delivery.dropped,
@@ -184,6 +235,8 @@ class AlertDaemon:
                 self._send(404, {"error": "not found"})
 
             def do_DELETE(self):
+                if not self._check_origin_and_host():
+                    return
                 if self.headers.get("X-Triangulator") != "1":
                     self._send(403, {"error": "Missing X-Triangulator: 1 header"})
                     return
@@ -220,5 +273,5 @@ class AlertDaemon:
             self._server.server_close()
             if self._http_thread is not None:
                 self._http_thread.join(timeout=2)
-        self.delivery.close()
+        self.delivery.close(drain_timeout=5.0)
         logging.info("AlertDaemon stopped cleanly")

@@ -12,9 +12,11 @@ import urllib.request
 
 
 class Delivery:
-    def __init__(self, config):
+    def __init__(self, config, health_check=None):
         self.config = config
+        self.health_check = health_check
         self.queue = queue.Queue(maxsize=1000)
+        self.draining = threading.Event()
         self.stopped = threading.Event()
         self.failures = 0
         self.dropped = 0
@@ -69,18 +71,27 @@ class Delivery:
     def run(self):
         next_ping = 0.0
         while not self.stopped.is_set():
-            if self.config.get("deadman_url") and time.monotonic() >= next_ping:
-                try:
-                    self.post(self.config["deadman_url"])
-                    self.last_success_ts = time.time()
-                except Exception as exc:
-                    self.failures += 1
-                    self.last_error = str(exc)
-                    logging.exception("Dead-man heartbeat failed")
+            if not self.draining.is_set() and self.config.get("deadman_url") and time.monotonic() >= next_ping:
+                healthy = True
+                if self.health_check is not None:
+                    try:
+                        healthy = bool(self.health_check())
+                    except Exception:
+                        healthy = False
+                if healthy:
+                    try:
+                        self.post(self.config["deadman_url"])
+                        self.last_success_ts = time.time()
+                    except Exception as exc:
+                        self.failures += 1
+                        self.last_error = str(exc)
+                        logging.exception("Dead-man heartbeat failed")
                 next_ping = time.monotonic() + 60
             try:
-                event = self.queue.get(timeout=0.5)
+                event = self.queue.get(timeout=0.1 if self.draining.is_set() else 0.5)
             except queue.Empty:
+                if self.draining.is_set():
+                    break
                 continue
             alerts = self.config["alerts"]
             channels = []
@@ -102,6 +113,13 @@ class Delivery:
                             break
             self.queue.task_done()
 
-    def close(self):
+    def close(self, drain_timeout=5.0):
+        # Allow queued events to finish draining up to drain_timeout before forcing stop.
+        self.draining.set()
+        deadline = time.monotonic() + max(0.0, float(drain_timeout))
+        while self.thread.is_alive() and time.monotonic() < deadline:
+            if self.queue.unfinished_tasks == 0:
+                break
+            time.sleep(0.02)
         self.stopped.set()
         self.thread.join(timeout=6)

@@ -193,9 +193,9 @@ class FleetEvaluatorTests(unittest.TestCase):
         self.evaluator.poll_once(self.fleet([target], {"h/api": hot(228.0)}), 228.0)
         self.assertTrue(any(e["rule"] == "cpu_critical" and e["status"] == "opened" for e in self.events))
 
-    def test_starved_kernel_wait_monitor_rules_and_target_archival(self):
+    def test_starved_uses_time_windows_not_poll_count_and_sampler_silent_uses_last_seen(self):
         target = sample_target("h/svc")
-        # Starved opens after sustain_windows=3 and kernel_wait opens after kernel_wait_secs=5
+        # window_s=5, sustain_windows=3 -> requires 15s sustained, NOT 3 fast polls!
         bad_thread = lambda t: sample_live(
             now=t,
             packet_loss_pct=25.0,
@@ -205,38 +205,116 @@ class FleetEvaluatorTests(unittest.TestCase):
                 "state_mix": {"kernel": 5}, "cpu_pct": 1.0, "run_delay_pct": 35.0,
             }],
         )
-        self.evaluator.poll_once(self.fleet([target], {"h/svc": bad_thread(300.0)}), 300.0)
-        self.evaluator.poll_once(self.fleet([target], {"h/svc": bad_thread(303.0)}), 303.0)
+        # 4 polls over 4 seconds must NOT open starved (needs 15s), though packet_loss opens
+        for t in (300.0, 301.0, 302.0, 304.0):
+            self.evaluator.poll_once(self.fleet([target], {"h/svc": bad_thread(t)}), t)
         self.assertFalse(any(e["rule"] == "starved" for e in self.events))
         self.assertFalse(any(e["rule"] == "kernel_wait" for e in self.events))
+        # At t=306 (6s >= kernel_wait_secs=5), kernel_wait opens, starved still waits
         self.evaluator.poll_once(self.fleet([target], {"h/svc": bad_thread(306.0)}), 306.0)
+        self.assertTrue(any(e["rule"] == "kernel_wait" and e["status"] == "opened" for e in self.events))
+        self.assertFalse(any(e["rule"] == "starved" for e in self.events))
+        # At t=315 (15s >= 5*3), starved opens
+        self.evaluator.poll_once(self.fleet([target], {"h/svc": bad_thread(315.0)}), 315.0)
         opened = {e["rule"] for e in self.events if e["status"] == "opened"}
         self.assertIn("starved", opened)
-        self.assertIn("kernel_wait", opened)
         self.assertIn("packet_loss", opened)
 
         # Access lost (>50% unreadable)
         hidden_live = sample_live(
-            now=308.0,
+            now=318.0,
             threads=[
-                {"tid": 1, "name": "a", "group": "misc", "last_sample": 308.0, "state": "no_access"},
-                {"tid": 2, "name": "b", "group": "misc", "last_sample": 308.0, "state": "no_access"},
-                {"tid": 3, "name": "c", "group": "misc", "last_sample": 308.0, "state": "sleep"},
+                {"tid": 1, "name": "a", "group": "misc", "last_sample": 318.0, "state": "no_access"},
+                {"tid": 2, "name": "b", "group": "misc", "last_sample": 318.0, "state": "no_access"},
+                {"tid": 3, "name": "c", "group": "misc", "last_sample": 318.0, "state": "sleep"},
             ],
         )
-        self.evaluator.poll_once(self.fleet([target], {"h/svc": hidden_live}), 308.0)
+        self.evaluator.poll_once(self.fleet([target], {"h/svc": hidden_live}), 318.0)
         self.assertTrue(any(e["rule"] == "access_lost" and e["status"] == "opened" for e in self.events))
 
-        # Sampler silent opens after sampler_silent_secs=10
-        silent = sample_live(now=310.0, sampler_silent=True)
-        self.evaluator.poll_once(self.fleet([target], {"h/svc": silent}), 310.0)
-        self.evaluator.poll_once(self.fleet([target], {"h/svc": silent}), 321.0)
+        # R1-7: sampler_silent measured from health.last_seen (fires at last_seen + 10s, not double-counted!)
+        silent = sample_live(now=320.0, last_seen=320.0, sampler_silent=True)
+        self.evaluator.poll_once(self.fleet([target], {"h/svc": silent}), 330.0)
         self.assertTrue(any(e["rule"] == "sampler_silent" and e["status"] == "opened" for e in self.events))
 
-        # Archiving target retires all open alerts cleanly
+        # R1-2 Scenario A: archiving a silent target MUST NOT auto-resolve sampler_silent!
+        self.events.clear()
         archived = sample_target("h/svc", archived=True)
-        self.evaluator.poll_once(self.fleet([archived], {}), 325.0)
-        self.assertEqual(self.engine.open, {})
+        self.evaluator.poll_once(self.fleet([archived], {}), 335.0)
+        self.assertIn(("sampler_silent", "h/svc", 0), self.engine.open)
+        self.assertFalse(any(e["rule"] == "sampler_silent" and e["status"] == "resolved" for e in self.events))
+
+        # R1-2 Scenario B: empty target list (collector restart) MUST NOT resolve open alerts!
+        self.evaluator.poll_once(self.fleet([], {}), 340.0)
+        self.assertIn(("sampler_silent", "h/svc", 0), self.engine.open)
+
+    def test_sustained_resolve_and_cumulative_counters_prevent_flapping(self):
+        target = sample_target("h/net")
+        t = 500.0
+        # Cumulative oom_kill / udp_rcvbuf_errors total increases even when delta=0
+        live = sample_live(
+            now=t,
+            resources={
+                "available": True, "stale": False, "updated": t,
+                "cgroup_limits": {"memory": {"oom_kill": 1, "oom_kill_delta": 1}},
+                "network": {"udp_rcvbuf_errors": {"total": 10, "delta": 10}},
+            },
+        )
+        self.evaluator.poll_once(self.fleet([target], {"h/net": live}), t)
+        self.assertIn(("cgroup_oom", "h/net", 0), self.engine.open)
+        self.assertIn(("socket_drops", "h/net", 0), self.engine.open)
+
+        # Next poll at t+2 with no new drops/OOM MUST NOT immediately resolve (resolve_secs = 5*2 = 10s)
+        clean = sample_live(
+            now=t + 2,
+            resources={
+                "available": True, "stale": False, "updated": t + 2,
+                "cgroup_limits": {"memory": {"oom_kill": 1, "oom_kill_delta": 0}},
+                "network": {"udp_rcvbuf_errors": {"total": 10, "delta": 0}},
+            },
+        )
+        self.evaluator.poll_once(self.fleet([target], {"h/net": clean}), t + 2)
+        self.assertIn(("cgroup_oom", "h/net", 0), self.engine.open)
+        self.assertIn(("socket_drops", "h/net", 0), self.engine.open)
+
+        # Cumulative counter advances with delta=0 -> still detected!
+        clean["health"]["last_seen"] = t + 6
+        clean["resources"]["network"]["udp_rcvbuf_errors"] = {"total": 25, "delta": 0}
+        self.evaluator.poll_once(self.fleet([target], {"h/net": clean}), t + 6)
+        self.assertIn(("socket_drops", "h/net", 0), self.engine.open)
+
+        # After sustained clean period (10s since first clean poll at t+2 for oom_kill)
+        clean["health"]["last_seen"] = t + 12
+        clean["resources"]["network"]["udp_rcvbuf_errors"] = {"total": 25, "delta": 0}
+        self.evaluator.poll_once(self.fleet([target], {"h/net": clean}), t + 12)
+        self.assertNotIn(("cgroup_oom", "h/net", 0), self.engine.open)
+        # socket_drops was still bad at t+6, so clean started at t+12 -> still open at t+12, resolves at t+22
+        self.assertIn(("socket_drops", "h/net", 0), self.engine.open)
+        clean["health"]["last_seen"] = t + 22
+        self.evaluator.poll_once(self.fleet([target], {"h/net": clean}), t + 22)
+        self.assertNotIn(("socket_drops", "h/net", 0), self.engine.open)
+
+    def test_restart_reconciles_exited_threads_and_persists_acks_and_silences(self):
+        from alerting.monitor import FleetAlertEvaluator
+
+        # Open a thread alert, ack it, add a silence, then restart engine + evaluator
+        key = ("cpu_critical", "h/app:worker", 42)
+        self.engine.evaluate(*key, True, 1700000000, {"name": "worker-1", "session": "s1"}, "99% CPU",
+                             severity="critical", immediate=True)
+        self.assertTrue(self.engine.acknowledge(key, 1700000010, by="oncall", note="checking"))
+        sid = self.engine.add_silence("h/app", "fd_*", 1700000000, 1700003600, reason="maint")
+
+        events2 = []
+        engine2 = AlertEngine(self.config, self.log, events2.append, 1700000020)
+        # Both ack and silence survive restart!
+        self.assertIn(key, engine2.acks)
+        self.assertTrue(any(s["id"] == sid for s in engine2.active_silences(1700000020)))
+
+        # First poll after restart sees tid 42 is gone -> reconciles and closes restored alert!
+        eval2 = FleetAlertEvaluator(engine2, self.config)
+        eval2.poll_once(self.fleet([sample_target("h/app")], {"h/app": sample_live(now=1700000030, session="s1", pid=100)}), 1700000030)
+        self.assertNotIn(key, engine2.open)
+        self.assertTrue(any(e["rule"] == "cpu_critical" and e["status"] == "resolved" for e in events2))
 
     def test_frozen_process_access_lost_fd_escalation_oom_and_watched_stuck(self):
         target = sample_target("h/oms")
@@ -384,11 +462,37 @@ webhook_url = "http://127.0.0.1:{wh_srv.server_port}/hook"
                     time.sleep(0.05)
                 self.assertTrue(any(w["rule"] == "process_frozen" and w["status"] == "opened" for w in webhooks))
 
-                # Query status API
+                # Query status API (valid Host)
                 status_url = f"http://127.0.0.1:{daemon.status_port}"
                 with urllib.request.urlopen(f"{status_url}/api/alerts", timeout=3) as resp:
                     alerts_data = json.loads(resp.read().decode())
                 self.assertEqual(len(alerts_data["open"]), 1)
+                self.assertTrue(alerts_data["healthy"])
+
+                # R1-9: DNS-rebound Host header and foreign Origin header must be rejected on GET and POST
+                bad_host = urllib.request.Request(
+                    f"{status_url}/api/alerts",
+                    headers={"Host": f"evil.example:{daemon.status_port}"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_host:
+                    urllib.request.urlopen(bad_host, timeout=3)
+                self.assertEqual(ctx_host.exception.code, 403)
+                ctx_host.exception.close()
+
+                bad_origin = urllib.request.Request(
+                    f"{status_url}/api/alerts/ack",
+                    data=json.dumps({"rule": "process_frozen", "group": "h/app", "tid": 0}).encode(),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Triangulator": "1",
+                        "Origin": "http://evil.example",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_orig:
+                    urllib.request.urlopen(bad_origin, timeout=3)
+                self.assertEqual(ctx_orig.exception.code, 403)
+                ctx_orig.exception.close()
 
                 # POST without X-Triangulator header must be rejected
                 req = urllib.request.Request(
@@ -512,6 +616,62 @@ webhook_url = "http://127.0.0.1:{wh_srv.server_port}/hook"
             self.assertIn("http://127.0.0.1:9401/?target=h%2Foms", body)
         finally:
             delivery.close()
+
+    def test_ipv6_host_config_dir_resolution_eval_error_and_queue_drain(self):
+        from alerting.daemon import AlertDaemon
+        from alerting.delivery import Delivery
+        from alerting.settings import load_collector_config
+
+        # R1-10 & R1-11: IPv6 http_host brackets and config/collector.toml data_dir resolution
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "config"
+            cfg_dir.mkdir()
+            cfg_path = cfg_dir / "collector.toml"
+            cfg_path.write_text('http_host = "::1"\nhttp_port = 9401\ndata_dir = "./data"\n')
+            old_env = sys.modules["os"].environ.pop("TRIANGULATOR_HOME", None)
+            try:
+                cfg = load_collector_config(cfg_path)
+            finally:
+                if old_env is not None:
+                    sys.modules["os"].environ["TRIANGULATOR_HOME"] = old_env
+            self.assertEqual(cfg["collector_url"], "http://[::1]:9401")
+            self.assertEqual(Path(cfg["data_dir"]), (Path(tmp) / "data" / "alerts").resolve())
+
+            # R1-1: Evaluation failure does not kill poller, marks unhealthy, stops deadman
+            daemon = AlertDaemon(cfg, poll_secs=0.2)
+            try:
+                daemon.fetch_fleet = lambda: "not-a-dict"
+                self.assertFalse(daemon.poll_once(now=1700000000))
+                self.assertFalse(daemon.is_healthy())
+                self.assertIsNotNone(daemon.last_eval_error)
+            finally:
+                daemon.stop()
+
+        # R1-6: Delivery.close() drains multiple queued events before exiting
+        received = []
+
+        class SlowHook(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                time.sleep(0.05)
+                received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), SlowHook)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            d = Delivery({"alerts": {"webhook_url": f"http://127.0.0.1:{srv.server_port}/"}})
+            for i in range(4):
+                d.submit({"id": i})
+            d.close(drain_timeout=5.0)
+            self.assertEqual(len(received), 4)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

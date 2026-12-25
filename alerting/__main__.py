@@ -34,7 +34,7 @@ def main(argv=None):
     daemon = AlertDaemon(config, poll_secs=args.poll_secs, status_port=args.status_port)
     if args.once:
         ok = daemon.poll_once()
-        daemon.delivery.close()
+        daemon.delivery.close(drain_timeout=5.0)
         return 0 if ok else 1
 
     done = threading.Event()

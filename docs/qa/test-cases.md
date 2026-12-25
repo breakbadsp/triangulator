@@ -10,6 +10,8 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-158 | NOT_RUN | - | - | - |
+| QA-157 | NOT_RUN | - | - | - |
 | QA-156 | NOT_RUN | - | - | - |
 | QA-155 | NOT_RUN | - | - | - |
 | QA-154 | FAILED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060003Z-v031-bugbench/index.md) | [Evidence](runs/20261225T060003Z-v031-bugbench/index.md) |
@@ -980,3 +982,17 @@
 - Driver: judged
 - Test: Monitor at least two active targets where one has a critical condition and another has a serious or warning condition alongside a healthy target. Open Targets, inspect the Active issues panel, filter by target name, then return all targets to Healthy.
 - Expected: Active issues lists only warning, serious, and critical active targets sorted worst-first with a direct link to each dashboard, narrows with the search box, makes no extra API requests beyond `/api/fleet`, and disappears once all active targets are healthy.
+
+## QA-157: Alerting daemon detection, escalation, recovery, and restart persistence
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Configure `[alerts]` with a local webhook receiver in `collector.toml`, verify `python3 -m alerting --config <collector.toml> --check-config`, and start `python3 -m alerting --config <collector.toml> --poll-secs 2`. Trigger an FD leak through 75% and 90% and then stop the leak, trigger a frozen process (`SIGSTOP`/`SIGCONT`), and restart the alerting daemon while an alert is open.
+- Expected: Webhook receives `opened` at warning, `escalated` once at critical without duplicate spam, and `resolved` after the sustained clear period. Restarting the daemon while an alert is open does not resend `opened`, and any restored thread alert whose thread exited during the restart resolves on the first live snapshot.
+
+## QA-158: Alerting acknowledgements, maintenance silences, self-health, and loopback API guards
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Start `python3 -m alerting --config <collector.toml> --status-port 9402`. Verify `GET /api/alerts`, send an acknowledgement via `POST /api/alerts/ack` and a maintenance silence via `POST /api/alerts/silences` with `X-Triangulator: 1`, restart the daemon to verify persistence, stop the collector briefly to trigger `collector_unreachable`, and attempt requests with a spoofed `Host` header, foreign `Origin`, or missing `X-Triangulator` header.
+- Expected: Valid loopback requests succeed and persist acknowledgements and silences across restarts, suppressing reminders and silenced notifications while recording events in `<data_dir>/alerts/`. Stopping the collector opens `collector_unreachable` after `collector_silent_secs` and resolves it on recovery. Requests with disallowed `Host`, foreign `Origin`, or missing `X-Triangulator: 1` return HTTP 403.

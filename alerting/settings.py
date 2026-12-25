@@ -154,14 +154,23 @@ def load_collector_config(config_path):
     """Load alerting configuration from collector.toml and optional alert-settings.json."""
     path = Path(config_path).resolve()
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    http_host = raw.get("http_host", "127.0.0.1")
-    if http_host in ("0.0.0.0", "::", ""):
+    http_host = str(raw.get("http_host", "127.0.0.1")).strip() or "127.0.0.1"
+    if http_host == "0.0.0.0":
         http_host = "127.0.0.1"
+    elif http_host == "::":
+        http_host = "::1"
+    url_host = f"[{http_host}]" if ":" in http_host and not http_host.startswith("[") else http_host
     http_port = int(raw.get("http_port", 9401))
     if not 1 <= http_port <= 65535:
         raise ValueError("http_port must be 1..65535")
-    base_dir = Path(os.environ.get("TRIANGULATOR_HOME") or path.parent)
-    data_dir = (base_dir / raw.get("data_dir", "./data")).resolve()
+    if env_home := os.environ.get("TRIANGULATOR_HOME"):
+        base_dir = Path(env_home)
+    elif path.parent.name == "config":
+        base_dir = path.parent.parent
+    else:
+        base_dir = path.parent
+    raw_data_dir = Path(raw.get("data_dir", "./data"))
+    data_dir = (raw_data_dir if raw_data_dir.is_absolute() else (base_dir / raw_data_dir)).resolve()
     alert_dir = data_dir / "alerts"
     raw_alerts = raw.get("alerts") or {}
     if not isinstance(raw_alerts, dict):
@@ -172,7 +181,7 @@ def load_collector_config(config_path):
     validate_delivery(merged_alerts, deadman_url)
     defaults = json.loads(json.dumps(merged_alerts))
     config = {
-        "collector_url": f"http://{http_host}:{http_port}",
+        "collector_url": f"http://{url_host}:{http_port}",
         "data_dir": str(alert_dir),
         "deadman_url": deadman_url,
         "alerts": merged_alerts,
