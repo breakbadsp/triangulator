@@ -193,12 +193,12 @@ export interface ResourceSocket {
   tx_fill_pct?: number | null;
   accept_fill_pct?: number | null;
   drops_delta?: number | null;
+  tcp_ca_state?: TcpCaState | null;
   tcp?: {
     peer_window?: number | null;
     busy_pct?: number | null;
     rwnd_limited_pct?: number | null;
     sndbuf_limited_pct?: number | null;
-    ca_state?: TcpCaState | null;
     last_recv_ms?: number;
     last_send_ms?: number;
     probes?: number;

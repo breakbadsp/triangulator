@@ -764,7 +764,6 @@ class ResourceMonitor
         {"retransmits", p_socket.retransmits_},
         {"probes", p_socket.probes_},
         {"backoff", p_socket.backoff_},
-        {"ca_state", TcpCaStateName(p_socket.ca_state_)},
         {"last_recv_ms", p_socket.last_data_recv_ms_},
         {"last_send_ms", p_socket.last_data_sent_ms_},
         {"peer_window",
@@ -778,6 +777,9 @@ class ResourceMonitor
          limited(p_socket.sndbuf_limited_us_,
                  before ? before->sndbuf_limited_us_ : 0)}};
     result.Set("tcp", std::move(tcp));
+    // Beside "tcp", not in it: dashboards before this field accept only
+    // numbers in "tcp". They must still read these recordings after a rollback.
+    result.Set("tcp_ca_state", TcpCaStateName(p_socket.ca_state_));
     return result;
   }
 

@@ -392,7 +392,9 @@ struct Config
     {
       return false;
     }
-    if (code != ' ' && code != 0x00A0 && code != 0x3000)
+    const bool zero_width =
+        (code >= 0x200B && code <= 0x200D) || code == 0x2060 || code == 0xFEFF;
+    if (code != ' ' && code != 0x00A0 && code != 0x3000 && !zero_width)
     {
       has_visible = true;
     }
@@ -744,7 +746,7 @@ namespace detail
                          .lexically_normal()
                          .string();
   return config;
-}  // namespace std::expected
+}
 
 [[nodiscard]] inline std::expected<Config, std::string> LoadConfig(
     const std::filesystem::path& p_path)

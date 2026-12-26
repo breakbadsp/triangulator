@@ -70,18 +70,6 @@ function validateCounterparty(value: unknown) {
   }
   throw Error("Invalid recorded socket counterparty.");
 }
-function validateTcp(value: unknown) {
-  if (value === undefined) return;
-  if (!object(value)) throw Error("Invalid recorded TCP values.");
-  for (const [key, item] of Object.entries(value)) {
-    if (key === "ca_state") {
-      if (item != null && (typeof item !== "string" || !CA_STATES.has(item)))
-        throw Error("Invalid recorded TCP values.");
-    } else if (!numericTree(item)) {
-      throw Error("Invalid recorded TCP values.");
-    }
-  }
-}
 function sample(value: unknown) {
   if (value === undefined) return;
   if (!object(value) || typeof value.available !== "boolean")
@@ -141,7 +129,17 @@ function sample(value: unknown) {
           "local remote path",
         );
         validateCounterparty(row.counterparty);
-        validateTcp(row.tcp);
+        if (
+          row.tcp !== undefined &&
+          (!object(row.tcp) || !numericTree(row.tcp))
+        )
+          throw Error("Invalid recorded TCP values.");
+        if (
+          row.tcp_ca_state != null &&
+          (typeof row.tcp_ca_state !== "string" ||
+            !CA_STATES.has(row.tcp_ca_state))
+        )
+          throw Error("Invalid recorded TCP congestion state.");
       }
     }
   }

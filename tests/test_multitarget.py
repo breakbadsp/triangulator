@@ -15,7 +15,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
-from wire import HEADER, RECORD, EXIT_HEADER, EXIT_LINES, EXIT_LINE_SIZE
+from wire import (HEADER, RECORD, EXIT_HEADER, EXIT_LINES, EXIT_LINE_SIZE, RESOURCE_HEADER,
+                  RESOURCE_SUMMARY, SUMMARY_FIELDS, UNAVAILABLE)
 
 ROOT = Path(__file__).resolve().parents[1]
 ANNOUNCE = struct.Struct("<4sBB2xQIIQQQII32s64s")
@@ -34,6 +35,36 @@ def tick(session, pid=123, sequence=0, interval=200):
     record = RECORD.pack(pid, ord("S"), 0, 0, sequence, 0, 0, sequence,
                          0, 0, 0, f"target-{pid}".encode(), b"nanosleep") if pid else b""
     return header + record
+
+
+RESOURCE_SOCKETS = 2
+ESTABLISHED = 1
+# resource_wire.hpp Socket, up to the ports and queues; the rest stays zero.
+SOCKET = struct.Struct("<BBHIQ16s16sHHII100x")
+# process_wire.hpp Packet: the fields up to cap_effective, then the zeroed text.
+PROCESS = struct.Struct("<4sBBBBQQQQQIIIIIIQiB3x384s160s160s48s")
+
+
+def tcp_sample(session, pid, local, remote, sequence=0):
+    """The two datagrams of a resource sample with one TCP connection."""
+    clocks = time.monotonic_ns(), time.time_ns()
+
+    def header(kind, part, count):
+        return RESOURCE_HEADER.pack(b"TRES", 1, kind, part, 2, session, sequence, count,
+                                    *clocks, 2000, pid, 1_000_000, 0)
+
+    summary = struct.pack(f"<{len(SUMMARY_FIELDS)}Q", *[UNAVAILABLE] * len(SUMMARY_FIELDS))
+    row = SOCKET.pack(1, ESTABLISHED, 0, 5, 7000 + pid, socket.inet_aton(local[0]),
+                      socket.inet_aton(remote[0]), local[1], remote[1], 0, 0)
+    return (header(RESOURCE_SUMMARY, 0, len(SUMMARY_FIELDS)) + summary + bytes(128),
+            header(RESOURCE_SOCKETS, 1, 1) + row)
+
+
+def process_info(session, pid, parent):
+    unknown = 2**32 - 1
+    return PROCESS.pack(b"TPIN", 1, 0, 0, 0, session, time.monotonic_ns(), time.time_ns(),
+                        1_000_000, 0, pid, parent, unknown, unknown, unknown, unknown,
+                        0, 0, 0, b"app", b"/app", b"/", b"0")
 
 
 class CollectorCase(unittest.TestCase):
@@ -652,6 +683,41 @@ class MultiTargetCollectorTests(CollectorCase):
                     return True
             return False
         self.wait_for(mapped)
+
+class SocketPeerTests(CollectorCase):
+    EXTRA_CONFIG = '[endpoints]\n"10.0.0.9:5432" = "orders-db"\n'
+
+    def test_live_view_names_the_peer_and_the_parent_target(self):
+        """The refresh loop joins sockets and parents across targets."""
+        orders, billing = ("10.0.0.1", 41000), ("10.0.0.2", 8080)
+        self.send(announce(101, "orders", pid=123))
+        self.send(announce(202, "billing", pid=456))
+        self.send(announce(303, "report", pid=789))
+        self.send(tick(101, pid=123))
+        self.send(tick(202, pid=456))
+        self.send(tick(303, pid=789))
+        for packet in (*tcp_sample(101, 123, orders, billing),
+                       *tcp_sample(202, 456, billing, orders),
+                       *tcp_sample(303, 789, ("10.0.0.3", 41001), ("10.0.0.9", 5432)),
+                       process_info(202, 456, parent=123)):
+            self.send(packet)
+
+        def view(target):
+            return self.fetch(f"/api/live?target=host-a/{target}")
+
+        def peer(target):
+            top = view(target)["resources"]["sockets"]["top"]
+            return top[0].get("counterparty") if top else None
+
+        self.wait_for(lambda: peer("orders") and peer("billing") and peer("report"))
+        self.assertEqual(peer("orders"), {"kind": "target", "key": "host-a/billing", "host": "host-a",
+                                          "id": "billing", "pid": 456, "match": "connection"})
+        self.assertEqual(peer("billing")["key"], "host-a/orders")
+        self.assertEqual(peer("report"), {"kind": "label", "label": "orders-db"})
+        self.wait_for(lambda: view("billing")["process"]["parent_target"])
+        self.assertEqual(view("billing")["process"]["parent_target"],
+                         {"key": "host-a/orders", "host": "host-a", "id": "orders", "pid": 123})
+
 
 class UnsortedSenderListTests(CollectorCase):
     # The first entry is not the smallest address. The legacy owner is the

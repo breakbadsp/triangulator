@@ -188,8 +188,13 @@ class CounterpartyResolver final
                  std::span<const resource_wire::Socket> p_sockets)
   {
     const std::size_t target_index = targets_.size();
+    const std::size_t host_index = HostIndex(p_host);
+    if (host_index == hosts_.size())
+    {
+      hosts_.emplace_back(p_host);
+    }
     targets_.push_back(
-        {std::string{p_key}, std::string{p_host}, std::string{p_id}, p_pid});
+        {std::string{p_key}, host_index, std::string{p_id}, p_pid});
     for (const auto& socket : p_sockets)
     {
       const auto transport = TransportOf(socket.kind_);
@@ -201,7 +206,7 @@ class CounterpartyResolver final
           NormalizeSocketAddress(socket.kind_, socket.local_address_);
       if (!IsUnspecifiedIp(local_ip) && !IsLoopbackIp(local_ip))
       {
-        RememberHostIp(p_host, local_ip);
+        RememberHostIp(host_index, local_ip);
       }
       if (socket.state_ == 10)  // LISTEN
       {
@@ -244,6 +249,13 @@ class CounterpartyResolver final
                                 IsLoopbackIp(remote_ip) ||
                                 local_ip == remote_ip;
 
+    const std::size_t self_host = HostIndex(p_self_host);
+    const auto label = FindLabel(p_remote_text);
+    const std::optional<Counterparty> label_only =
+        label ? std::optional{Counterparty{.target_ = std::nullopt,
+                                           .label_ = label}}
+              : std::nullopt;
+
     // Pass 1: exact reverse 4-tuple. Check port numbers first (cheapest).
     // If the reverse 4-tuple belongs to the target itself, stop now so a
     // self-connection never falls through to a sibling worker's listener.
@@ -260,26 +272,20 @@ class CounterpartyResolver final
       const auto& target = targets_[peer.target_index_];
       if (target.key_ == p_self_key)
       {
-        return std::nullopt;
+        return label_only;
       }
-      if (same_host_only && target.host_ != p_self_host)
+      if (same_host_only && target.host_index_ != self_host)
       {
         continue;
       }
-      if (BetterTarget(target, best_connection, p_self_host))
+      if (BetterTarget(target, best_connection, self_host))
       {
         best_connection = &target;
       }
     }
-    const auto label = FindLabel(p_remote_text);
     if (best_connection != nullptr)
     {
-      return Counterparty{
-          .target_ =
-              TargetCounterparty{best_connection->key_, best_connection->host_,
-                                 best_connection->id_, best_connection->pid_,
-                                 CounterpartyMatch::Connection, label},
-          .label_ = std::nullopt};
+      return TargetPeer(*best_connection, CounterpartyMatch::Connection, label);
     }
 
     // Pass 2: TCP LISTEN fallback when the peer's active socket is not in
@@ -288,6 +294,7 @@ class CounterpartyResolver final
     {
       const TargetEntry* best_listener = nullptr;
       int best_rank = 0;
+      int self_rank = 0;
       for (const auto& listener : listeners_)
       {
         if (listener.port_ != p_socket.remote_port_)
@@ -295,77 +302,37 @@ class CounterpartyResolver final
           continue;
         }
         const auto& target = targets_[listener.target_index_];
+        if (same_host_only && target.host_index_ != self_host)
+        {
+          continue;
+        }
+        const int rank = ListenerRank(listener, target.host_index_, self_host,
+                                      local_ip, remote_ip);
+        if (rank == 0)
+        {
+          continue;
+        }
         if (target.key_ == p_self_key)
         {
-          continue;
+          self_rank = std::max(self_rank, rank);
         }
-        if (same_host_only && target.host_ != p_self_host)
-        {
-          continue;
-        }
-        int rank = 0;
-        if (IsUnspecifiedIp(listener.ip_))
-        {
-          // An IPv4 wildcard listener only accepts IPv4; an IPv6 wildcard
-          // listener on Linux is dual-stack by default.
-          if (!listener.ip_.ipv6_ && remote_ip.ipv6_)
-          {
-            continue;
-          }
-          // A wildcard listener only owns connections aimed at its host:
-          // loopback or local_ip on the same host, or a non-wildcard IP
-          // observed on that host's sockets. Never capture external IPs.
-          const bool same_host = target.host_ == p_self_host;
-          const bool targets_listener_host =
-              (same_host &&
-               (IsLoopbackIp(remote_ip) || remote_ip == local_ip)) ||
-              HostHasIp(target.host_, remote_ip);
-          if (!targets_listener_host)
-          {
-            continue;
-          }
-          rank = 1;
-        }
-        else if (IsLoopbackIp(listener.ip_))
-        {
-          if (target.host_ != p_self_host || listener.ip_ != remote_ip)
-          {
-            continue;
-          }
-          rank = 2;
-        }
-        else
-        {
-          if (listener.ip_ != remote_ip)
-          {
-            continue;
-          }
-          rank = 2;
-        }
-        if (rank > best_rank ||
-            (rank == best_rank &&
-             BetterTarget(target, best_listener, p_self_host)))
+        else if (rank > best_rank ||
+                 (rank == best_rank &&
+                  BetterTarget(target, best_listener, self_host)))
         {
           best_rank = rank;
           best_listener = &target;
         }
       }
-      if (best_listener != nullptr)
+      // When the target's own listener matches equally well, the kernel can
+      // give the connection to the target itself or to a sibling. Naming the
+      // sibling would be a guess.
+      if (best_rank > self_rank)
       {
-        return Counterparty{
-            .target_ =
-                TargetCounterparty{best_listener->key_, best_listener->host_,
-                                   best_listener->id_, best_listener->pid_,
-                                   CounterpartyMatch::Listener, label},
-            .label_ = std::nullopt};
+        return TargetPeer(*best_listener, CounterpartyMatch::Listener, label);
       }
     }
-
-    if (label)
-    {
-      return Counterparty{.target_ = std::nullopt, .label_ = label};
-    }
-    return std::nullopt;
+    return label_only;
   }
 
   // Matches parent_pid against another monitored target on the same host.
@@ -377,10 +344,11 @@ class CounterpartyResolver final
     {
       return std::nullopt;
     }
+    const std::size_t self_host = HostIndex(p_self_host);
     const TargetEntry* best = nullptr;
     for (const auto& target : targets_)
     {
-      if (target.pid_ != p_parent_pid || target.host_ != p_self_host ||
+      if (target.pid_ != p_parent_pid || target.host_index_ != self_host ||
           target.key_ == p_self_key)
       {
         continue;
@@ -394,21 +362,22 @@ class CounterpartyResolver final
     {
       return std::nullopt;
     }
-    return ParentTarget{best->key_, best->host_, best->id_, best->pid_};
+    return ParentTarget{best->key_, hosts_[best->host_index_], best->id_,
+                        best->pid_};
   }
 
  private:
   struct TargetEntry
   {
     std::string key_;
-    std::string host_;
+    std::size_t host_index_ = 0;  // in hosts_
     std::string id_;
     std::uint32_t pid_ = 0;
   };
 
   struct HostIpEntry
   {
-    std::string host_;
+    std::size_t host_index_ = 0;  // in hosts_
     NormalizedIp ip_;
   };
 
@@ -429,41 +398,83 @@ class CounterpartyResolver final
     std::uint16_t port_ = 0;
   };
 
-  void RememberHostIp(std::string_view p_host, const NormalizedIp& p_ip)
+  // Index of p_host in hosts_, or hosts_.size() for an unknown host. Matching
+  // compares these numbers, because it runs for every socket and candidate.
+  [[nodiscard]] std::size_t HostIndex(std::string_view p_host) const noexcept
   {
-    for (const auto& entry : host_ips_)
-    {
-      if (entry.ip_ == p_ip && entry.host_ == p_host)
-      {
-        return;
-      }
-    }
-    host_ips_.push_back({std::string{p_host}, p_ip});
+    return static_cast<std::size_t>(std::ranges::find(hosts_, p_host) -
+                                    hosts_.begin());
   }
 
-  [[nodiscard]] bool HostHasIp(std::string_view p_host,
+  void RememberHostIp(std::size_t p_host_index, const NormalizedIp& p_ip)
+  {
+    if (!HostHasIp(p_host_index, p_ip))
+    {
+      host_ips_.push_back({p_host_index, p_ip});
+    }
+  }
+
+  [[nodiscard]] bool HostHasIp(std::size_t p_host_index,
                                const NormalizedIp& p_ip) const noexcept
   {
-    for (const auto& entry : host_ips_)
+    return std::ranges::any_of(host_ips_,
+                               [&](const HostIpEntry& p_entry)
+                               {
+                                 return p_entry.host_index_ == p_host_index &&
+                                        p_entry.ip_ == p_ip;
+                               });
+  }
+
+  // How well p_listener fits a connection to p_remote_ip: 0 for no match, 1
+  // for a wildcard address, 2 for the exact address, as the kernel prefers.
+  [[nodiscard]] int ListenerRank(const ListenerEntry& p_listener,
+                                 std::size_t p_listener_host,
+                                 std::size_t p_self_host,
+                                 const NormalizedIp& p_local_ip,
+                                 const NormalizedIp& p_remote_ip) const noexcept
+  {
+    const bool same_host = p_listener_host == p_self_host;
+    if (!IsUnspecifiedIp(p_listener.ip_))
     {
-      if (entry.ip_ == p_ip && entry.host_ == p_host)
-      {
-        return true;
-      }
+      const bool reachable = same_host || !IsLoopbackIp(p_listener.ip_);
+      return reachable && p_listener.ip_ == p_remote_ip ? 2 : 0;
     }
-    return false;
+    // An IPv4 wildcard listener only accepts IPv4; an IPv6 wildcard listener
+    // on Linux is dual-stack by default.
+    if (!p_listener.ip_.ipv6_ && p_remote_ip.ipv6_)
+    {
+      return 0;
+    }
+    // A wildcard listener only owns connections aimed at its host: loopback
+    // or the local address on the same host, or an address observed on that
+    // host's sockets. Never capture external addresses.
+    const bool aimed_at_host = (same_host && (IsLoopbackIp(p_remote_ip) ||
+                                              p_remote_ip == p_local_ip)) ||
+                               HostHasIp(p_listener_host, p_remote_ip);
+    return aimed_at_host ? 1 : 0;
+  }
+
+  [[nodiscard]] Counterparty TargetPeer(
+      const TargetEntry& p_target, CounterpartyMatch p_match,
+      const std::optional<std::string>& p_label) const
+  {
+    return Counterparty{
+        .target_ =
+            TargetCounterparty{p_target.key_, hosts_[p_target.host_index_],
+                               p_target.id_, p_target.pid_, p_match, p_label},
+        .label_ = std::nullopt};
   }
 
   [[nodiscard]] static bool BetterTarget(const TargetEntry& p_candidate,
                                          const TargetEntry* p_best,
-                                         std::string_view p_self_host) noexcept
+                                         std::size_t p_self_host) noexcept
   {
     if (p_best == nullptr)
     {
       return true;
     }
-    const bool candidate_local = p_candidate.host_ == p_self_host;
-    const bool best_local = p_best->host_ == p_self_host;
+    const bool candidate_local = p_candidate.host_index_ == p_self_host;
+    const bool best_local = p_best->host_index_ == p_self_host;
     if (candidate_local != best_local)
     {
       return candidate_local;
@@ -489,6 +500,7 @@ class CounterpartyResolver final
   }
 
   std::span<const EndpointLabel> labels_;
+  std::vector<std::string> hosts_;
   std::vector<TargetEntry> targets_;
   std::vector<HostIpEntry> host_ips_;
   std::vector<ConnectionEntry> connections_;

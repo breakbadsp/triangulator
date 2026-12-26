@@ -144,10 +144,10 @@ describe("resource views", () => {
       counterparty: { kind: "label", label: "orders-db" },
       rx_queue: 2048,
       tx_queue: 8192,
+      tcp_ca_state: "Recovery",
       tcp: {
         rtt_ms: 4.5,
         retrans: 3,
-        ca_state: "Recovery",
         busy_pct: 75,
         last_send_ms: 12000,
         last_recv_ms: 8000,
@@ -175,7 +175,7 @@ describe("resource views", () => {
     expect(cells.tcpHint).toContain("busy 75.0%");
     expect(cells.tcpHint).toContain("last send 12 s ago");
 
-    const lossOnly = socket({ tcp: { ca_state: "Loss" } });
+    const lossOnly = socket({ tcp_ca_state: "Loss" });
     expect(
       fullestSockets({ available: true, sockets: { top: [lossOnly] } }, true)
         .rows,

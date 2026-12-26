@@ -286,8 +286,8 @@ export function socketNotes(item: ResourceSocket) {
     notes.push([`Zero-window probing (${String(tcp.probes)})`, "bad"]);
   if ((tcp.retransmits ?? 0) > 0)
     notes.push([`Retransmitting now (backoff ${String(tcp.backoff)})`, "bad"]);
-  if (tcp.ca_state && tcp.ca_state !== "Open") {
-    const caNote = CA_STATE_NOTES[tcp.ca_state];
+  if (item.tcp_ca_state && item.tcp_ca_state !== "Open") {
+    const caNote = CA_STATE_NOTES[item.tcp_ca_state];
     if (caNote) notes.push(caNote);
   }
   if (movesData(item)) {
@@ -464,8 +464,8 @@ const busySocket = (item: ResourceSocket) =>
   (item.tcp?.retrans_delta ?? 0) > 0 ||
   Math.max(item.rx_fill_pct || 0, item.tx_fill_pct || 0) >= 10 ||
   item.state === "CLOSE-WAIT" ||
-  item.tcp?.ca_state === "Recovery" ||
-  item.tcp?.ca_state === "Loss";
+  item.tcp_ca_state === "Recovery" ||
+  item.tcp_ca_state === "Loss";
 /** The Fullest sockets rows and their count, as the old table showed them. */
 export function fullestSockets(r: Resources, busyOnly: boolean) {
   const all = r.sockets?.top || [],
@@ -486,7 +486,7 @@ export function socketCells(item: ResourceSocket) {
     peer = socketName(item) ?? "";
   const tcpDetails: string[] = [];
   if (tcp && !item.listener) {
-    if (tcp.ca_state) tcpDetails.push(`CA state ${tcp.ca_state}`);
+    if (item.tcp_ca_state) tcpDetails.push(`CA state ${item.tcp_ca_state}`);
     if (isNum(tcp.busy_pct)) tcpDetails.push(`busy ${pct(tcp.busy_pct)}`);
     if (isNum(tcp.last_send_ms))
       tcpDetails.push(`last send ${duration(tcp.last_send_ms / 1000)} ago`);

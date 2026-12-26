@@ -3921,6 +3921,43 @@ void TestCounterpartyResolution()
              .ResolveSocket("host-a/w1", "host-a", w1_client, "10.0.0.10:8080")
              .has_value(),
         "self-connection does not link to sibling worker listener");
+
+    // The same, when the accepted end is not among the sockets sent and w1
+    // has its own listener: either worker can own the connection.
+    resource_wire::Socket w2_exact_listen = w2_listen;
+    w2_exact_listen.local_address_ = ipv4(10, 0, 0, 10);
+    const std::vector<EndpointLabel> own_labels{{"10.0.0.10:8080", "web"}};
+    CounterpartyResolver ambiguous_resolver{own_labels};
+    const std::array<resource_wire::Socket, 2> w1_partial{w1_client, w2_listen};
+    ambiguous_resolver.AddTarget("host-a/w1", "host-a", "w1", 101, w1_partial);
+    ambiguous_resolver.AddTarget("host-a/w2", "host-a", "w2", 102, w2_s);
+    const auto ambiguous = ambiguous_resolver.ResolveSocket(
+        "host-a/w1", "host-a", w1_client, "10.0.0.10:8080");
+    Require(ambiguous && !ambiguous->target_ && ambiguous->label_ == "web",
+            "a shared listener names no worker but keeps the label");
+
+    // An exact listener on the address wins over the own wildcard listener.
+    CounterpartyResolver exact_resolver;
+    const std::array<resource_wire::Socket, 1> w2_exact{w2_exact_listen};
+    exact_resolver.AddTarget("host-a/w1", "host-a", "w1", 101, w1_partial);
+    exact_resolver.AddTarget("host-a/w2", "host-a", "w2", 102, w2_exact);
+    const auto exact = exact_resolver.ResolveSocket(
+        "host-a/w1", "host-a", w1_client, "10.0.0.10:8080");
+    Require(exact && exact->target_ && exact->target_->id_ == "w2",
+            "an exact listener on another target still matches");
+
+    // An IPv4 wildcard listener never accepts an IPv6 connection.
+    resource_wire::Socket v6_client{};
+    v6_client.kind_ = resource_wire::SocketKind::Tcp6;
+    v6_client.state_ = 1;
+    v6_client.local_address_[15] = 1;
+    v6_client.local_port_ = 55001;
+    v6_client.remote_address_[15] = 1;
+    v6_client.remote_port_ = 8080;
+    Require(!sibling_resolver
+                 .ResolveSocket("host-a/w1", "host-a", v6_client, "[::1]:8080")
+                 .has_value(),
+            "an IPv4 wildcard listener does not match an IPv6 connection");
   }
 
   // 10. Regression: own-address connections (local_ip == remote_ip, e.g.
@@ -3987,8 +4024,18 @@ void TestTcpDiagnosticsAndCpuSplit()
   const auto live = monitor.Snapshot(6, &resolver, "host-a/app", "host-a");
   const auto& top = ResourceField(live, "sockets.top").AsArray();
   Require(top.size() == 1, "one socket in TCP diagnostic test");
-  Require(ResourceField(top[0], "tcp.ca_state").AsString() == "Recovery",
+  Require(ResourceField(top[0], "tcp_ca_state").AsString() == "Recovery",
           "ca_state serialized as Recovery");
+  // Dashboards of earlier versions reject a recording when "tcp" holds
+  // anything but numbers, which would lose it after a rollback.
+  for (const auto& [name, value] : ResourceField(top[0], "tcp").AsObject())
+  {
+    Require(value.IsNull() || value.IsNumber(), "tcp holds only numbers");
+  }
+  Require(monitor.LiveSockets(20).size() == 1,
+          "a peer keeps its sockets between samples");
+  Require(monitor.LiveSockets(6 + 60).empty(),
+          "a target that stopped reporting is no longer offered as a peer");
   RequireNear(ResourceField(top[0], "tcp.busy_pct").AsNumber(), 60,
               "busy_pct computed over interval");
   Require(ResourceField(top[0], "tcp.last_recv_ms").AsInt() == 6500 &&

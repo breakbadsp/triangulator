@@ -64,7 +64,7 @@ test.each([
               kind: "tcp4",
               state: "ESTAB",
               listener: false,
-              tcp: { ca_state: "Bogus" },
+              tcp_ca_state: "Bogus",
             },
           ],
         },
@@ -158,8 +158,8 @@ test("a live reply accepts counterparty, TCP diagnostics, process security, and 
                 pid: 88,
                 match: "connection",
               },
+              tcp_ca_state: "Recovery",
               tcp: {
-                ca_state: "Recovery",
                 busy_pct: 40,
                 last_send_ms: 100,
                 last_recv_ms: 200,
@@ -172,7 +172,8 @@ test("a live reply accepts counterparty, TCP diagnostics, process security, and 
               local: "10.0.0.1:50001",
               remote: "10.0.0.5:5432",
               counterparty: { kind: "label", label: "orders-db" },
-              tcp: { ca_state: null },
+              tcp_ca_state: null,
+              tcp: { busy_pct: null },
             },
           ],
         },
@@ -182,6 +183,6 @@ test("a live reply accepts counterparty, TCP diagnostics, process security, and 
   expect(parsed.resources?.sockets?.top?.[0]?.counterparty?.kind).toBe(
     "target",
   );
-  expect(parsed.resources?.sockets?.top?.[0]?.tcp?.ca_state).toBe("Recovery");
+  expect(parsed.resources?.sockets?.top?.[0]?.tcp_ca_state).toBe("Recovery");
   expect(parsed.process?.parent_target?.key).toBe("h/sup");
 });

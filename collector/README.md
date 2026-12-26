@@ -189,6 +189,9 @@ still attaches any configured label. Listeners share the same 24-socket budget
 as active sockets ranked by queue fullness, so an idle listener on a peer with
 more than 24 busy sockets may not appear in its top-24 list for listener
 fallback.
+When the target's own listener matches equally well, such as prefork workers on
+one port, no target is named. Hosts that reuse the same private addresses, such
+as container networks, can still produce a wrong match between hosts.
 
 Watch rules saved from the dashboard are independent for each target. Files
 use `data_dir/watch-rules/<hex-key>.json`, where the key is the UTF-8 bytes of
