@@ -96,6 +96,13 @@ class SamplerLogTests(unittest.TestCase):
             program.symlink_to(shutil.which("sleep"))
         target = subprocess.Popen([str(program), "60"])
         self.targets.append(target)
+        # Popen can return before exec sets the name. A scan at that moment
+        # skips the process, and the next scan is 10 s later.
+        comm = Path(f"/proc/{target.pid}/comm")
+        deadline = time.monotonic() + 5
+        while comm.read_text().strip() != "logtarget":
+            self.assertLess(time.monotonic(), deadline, "target did not get its name")
+            time.sleep(0.005)
         return target
 
     def start_log(self, target_setting):
