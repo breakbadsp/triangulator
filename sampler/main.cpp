@@ -224,12 +224,11 @@ class TargetSampler final
     }
   }
 
-  void ScanResources(const HostMemoryProbe& p_host, Nanoseconds p_now,
-                     bool p_share_sockets)
+  void ScanResources(const HostMemoryProbe& p_host, bool p_share_sockets)
   {
     if (previous_target_)
     {
-      SendResources(*previous_target_, p_host, p_now, p_share_sockets);
+      SendResources(*previous_target_, p_host, p_share_sockets);
     }
   }
 
@@ -564,14 +563,13 @@ class TargetSampler final
   // Sends one resource sample: the summary, then the fullest sockets. It
   // shares the thread ticks' session, so the collector can match the two.
   void SendResources(const TargetIdentity& p_target,
-                     const HostMemoryProbe& p_host, Nanoseconds p_now,
-                     bool p_share_sockets)
+                     const HostMemoryProbe& p_host, bool p_share_sockets)
   {
     const auto monotonic = ClockNow(CLOCK_MONOTONIC);
     const auto wall = ClockNow(CLOCK_REALTIME);
     const auto sample = scratch_.resources_.Sample(
         p_target.pid_, p_host,
-        ResourceSampleOptions{.now_ = p_now,
+        ResourceSampleOptions{.now_ = monotonic,
                               .share_sockets_ = p_share_sockets,
                               .target_state_ = &resource_state_});
     const resource_wire::Header header{
@@ -1076,8 +1074,8 @@ class Sampler final
     // interval, so no sample's host values are older than that.
     host_memory_.Refresh(p_now, resource_interval / 2);
     // Invalidate the shared sock_diag cache at deterministic positions in the
-    // heavy-scan round-robin cycle so every target keeps a fixed sample age
-    // across cycles (no wall-clock boundary jitter on tcp_info deltas).
+    // heavy-scan round-robin cycle, not by a timer, so a target's sample age
+    // changes only when the sockets of the targets before it change.
     const auto bucket_size =
         SocketCacheBucketSize(resource_interval, config_.Interval());
     if (p_number % bucket_size == 0)
@@ -1093,7 +1091,7 @@ class Sampler final
       {
         if (number == p_number)
         {
-          samplers[index]->ScanResources(host_memory_, p_now, share_sockets);
+          samplers[index]->ScanResources(host_memory_, share_sockets);
           return;
         }
         ++number;

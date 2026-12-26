@@ -1870,7 +1870,7 @@ void TestResourceProbe()
 // Exercises the shared sock_diag cache across two processes in the same
 // network namespace: cache hit with per-target fds, real refresh after socket
 // queue mutation, direct fallback when a target opens a new socket after the
-// cached dump, non-listable baseline tracking + ResetSession() clearing,
+// cached dump or swaps an unlistable one, expired dumps, moved TCP dumps,
 // cross-namespace isolation, overflow/backoff/warning, and deterministic
 // cycle-bucket rate stability.
 void TestResourceProbeSharedSocketCache()
@@ -2039,7 +2039,7 @@ void TestResourceProbeSharedSocketCache()
           "child observes mutated queue from refreshed cache");
 
   // S1: Child opens a brand-new socket AFTER cycle 2 populated the cache.
-  // The unmatched count exceeds child_state.direct_unmatched_ (0), forcing an
+  // Its last dump listed every socket, so an unmatched one forces an
   // immediate direct target-filtered fallback so the new socket is not hidden.
   const char new_sock_cmd = 'n';
   std::uint32_t child_new_fd = 0;
@@ -2064,8 +2064,7 @@ void TestResourceProbeSharedSocketCache()
 
   // S1 + ResetSession: a target with a permanent non-listable AF_NETLINK
   // socket learns its baseline on its first fallback, then hits cache on
-  // subsequent cycles; clearing ResourceTargetState (PID reuse / ResetSession)
-  // forces re-establishing the baseline.
+  // subsequent cycles.
   FileDescriptor netlink_fd{
       ::socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG)};
   Require(static_cast<bool>(netlink_fd), "open non-listable netlink socket");
@@ -2085,10 +2084,8 @@ void TestResourceProbeSharedSocketCache()
                                          .refresh_socket_cache_ = false,
                                          .target_state_ = &netlink_state});
   Require(probe.SocketDiagDumps() > dumps_before_baseline &&
-              netlink_state.direct_unmatched_.has_value() &&
-              *netlink_state.direct_unmatched_ >= 1 &&
-              parent_learn.summary_[Field("sockets_unmatched")] ==
-                  *netlink_state.direct_unmatched_,
+              netlink_state.unlisted_.has_value() &&
+              parent_learn.summary_[Field("sockets_unmatched")] >= 1,
           "first cached sample with non-listable socket establishes baseline");
   // Next cycle: child refreshes all 5 families or UNIX, then parent hits cache
   // without falling back because unmatched <= baseline.
@@ -2103,31 +2100,110 @@ void TestResourceProbeSharedSocketCache()
   Require(probe.SocketDiagDumps() == dumps_before_reuse &&
               probe.SocketCacheHits() > hits_before_reuse,
           "steady non-listable socket matches baseline and stays on cache hit");
-  // Closing the non-listable socket lowers the baseline on a cache hit, so it
-  // cannot mask a socket opened after a later shared dump.
-  const auto baseline_before_close = *netlink_state.direct_unmatched_;
+  // Swap the unlistable socket for a listable one after each shared dump. The
+  // unmatched count stays the same, so only identities reveal the new socket.
+  ResourceTargetState filler_state;
+  const auto fill = [&](Nanoseconds p_now)
+  {
+    static_cast<void>(
+        probe.Sample(::getpid(), host,
+                     ResourceSampleOptions{.now_ = p_now,
+                                           .share_sockets_ = true,
+                                           .refresh_socket_cache_ = true,
+                                           .target_state_ = &filler_state}));
+  };
+  const auto cached =
+      [&](int p_pid, Nanoseconds p_now, ResourceTargetState& p_state)
+  {
+    return probe.Sample(
+        p_pid, host,
+        ResourceSampleOptions{
+            .now_ = p_now, .share_sockets_ = true, .target_state_ = &p_state});
+  };
+  for (int round = 0; round < 3; ++round)
+  {
+    const auto start = 106s + round * 2s;
+    fill(start);
+    netlink_fd.Reset();
+    netlink_fd =
+        FileDescriptor{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    Require(static_cast<bool>(netlink_fd), "open replacement socket");
+    const auto swapped = cached(::getpid(), start + 200ms, netlink_state);
+    Require(FindSocket(swapped, netlink_fd.Get()) != nullptr,
+            "a socket that replaces an unmatched one is listed at once");
+  }
+
+  // A reused PID could meet state left by the process before it. That state
+  // must not hide the new process's sockets.
+  fill(112s);
+  Require(::write(cmd_fd.Get(), &new_sock_cmd, 1) == 1 &&
+              ::read(reply_fd.Get(), &child_new_fd, sizeof(child_new_fd)) ==
+                  static_cast<ssize_t>(sizeof(child_new_fd)),
+          "child opened a socket after the shared dump");
+  const auto inherited = cached(child, 112s + 200ms, netlink_state);
+  Require(FindSocket(inherited, child_new_fd) != nullptr &&
+              inherited.summary_[Field("sockets_unmatched")] == 0,
+          "another process's state does not hide a new socket");
+
+  // A delayed sampler takes a new dump instead of using an expired one.
+  fill(114s);
+  Require(::write(cmd_fd.Get(), &mutate_cmd, 1) == 1 &&
+              ::read(reply_fd.Get(), &ack, sizeof(ack)) ==
+                  static_cast<ssize_t>(sizeof(ack)),
+          "child mutated its queue after the shared dump");
+  const auto in_time =
+      cached(child, 114s + ResourceProbe::kMaxSocketCacheAge, child_state);
+  const auto* in_time_socket = FindSocket(in_time, child_reader_fd);
+  Require(in_time_socket != nullptr && in_time_socket->rx_queue_ == 750,
+          "a dump at the age limit is still shared");
+  const auto delayed = cached(
+      child, 114s + ResourceProbe::kMaxSocketCacheAge + 1ms, child_state);
+  const auto* delayed_socket = FindSocket(delayed, child_reader_fd);
+  Require(delayed_socket != nullptr && delayed_socket->rx_queue_ == 1050,
+          "an expired dump is taken again");
+
+  // The TCP dump can move between cycles when an earlier target gains or
+  // loses TCP sockets. The sample whose data age moved must not carry limited
+  // times, because the collector would divide them by the wrong interval.
+  {
+    FileDescriptor listener{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    auto* generic = reinterpret_cast<sockaddr*>(&address);
+    FileDescriptor client{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    Require(::bind(listener.Get(), generic, length) == 0 &&
+                ::listen(listener.Get(), 1) == 0 &&
+                ::getsockname(listener.Get(), generic, &length) == 0 &&
+                ::connect(client.Get(), generic, length) == 0,
+            "loopback TCP connection");
+    ResourceTargetState tcp_state;
+    const auto has_limited = [&](const ResourceSample& p_sample)
+    {
+      const auto* socket = FindSocket(p_sample, client.Get());
+      Require(socket != nullptr, "TCP client socket is listed");
+      return (socket->flags_ &
+              std::to_underlying(resource_wire::SocketFlags::TcpLimited)) != 0;
+    };
+    fill(120s);
+    // The first sample has no state, so it dumps live: age 0.
+    if (has_limited(cached(::getpid(), 120s, tcp_state)))
+    {
+      fill(121s + 200ms);
+      Require(!has_limited(cached(::getpid(), 122s, tcp_state)),
+              "a moved dump leaves out limited times");
+      fill(123s + 200ms);
+      Require(has_limited(cached(::getpid(), 124s, tcp_state)),
+              "limited times return once the age is steady");
+      Require(!has_limited(
+                  probe.Sample(::getpid(), host,
+                               ResourceSampleOptions{
+                                   .now_ = 126s, .target_state_ = &tcp_state})),
+              "a direct dump after a shared one leaves them out too");
+    }
+  }
   netlink_fd.Reset();
-  static_cast<void>(
-      probe.Sample(::getpid(), host,
-                   ResourceSampleOptions{.now_ = 104s + 500ms,
-                                         .share_sockets_ = true,
-                                         .refresh_socket_cache_ = false,
-                                         .target_state_ = &netlink_state}));
-  Require(probe.SocketDiagDumps() == dumps_before_reuse &&
-              netlink_state.direct_unmatched_ == baseline_before_close - 1,
-          "closed non-listable socket lowers the baseline without a dump");
-  // Simulate ResetSession() on PID reuse: cleared state re-runs direct dump.
-  netlink_state = {};
-  const auto dumps_before_reset = probe.SocketDiagDumps();
-  static_cast<void>(
-      probe.Sample(::getpid(), host,
-                   ResourceSampleOptions{.now_ = 104s + 600ms,
-                                         .share_sockets_ = true,
-                                         .refresh_socket_cache_ = false,
-                                         .target_state_ = &netlink_state}));
-  Require(probe.SocketDiagDumps() > dumps_before_reset &&
-              netlink_state.direct_unmatched_.has_value(),
-          "ResetSession clears direct_unmatched_ baseline on PID reuse");
 
   // Cleanup first child.
   cmd_fd.Reset();
@@ -2215,7 +2291,8 @@ void TestResourceProbeSharedSocketCache()
         "extra unix socketpair for overflow test");
     FileDescriptor extra_a{extra_pair[0]};
     FileDescriptor extra_b{extra_pair[1]};
-    ResourceProbe tiny_probe{{2, 2, 2, 2, 2}};
+    // Only UNIX can cache, so hits of small families cannot hide a mistake.
+    ResourceProbe tiny_probe{{2, 0, 0, 0, 0}};
     ResourceTargetState tiny_state;
     const auto direct_ref =
         probe.Sample(::getpid(), host, ResourceSampleOptions{});
