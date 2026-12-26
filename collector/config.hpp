@@ -160,7 +160,7 @@ struct Config
 {
   std::int64_t clock_ticks_ = 100;
   std::int64_t retention_days_ = 7;
-  bool store_raw_ = true;
+  bool store_raw_ = false;
   // Dashboard recording cadence; zero disables recording.
   double replay_interval_s_ = 1;
   std::vector<TargetSettings> targets_;

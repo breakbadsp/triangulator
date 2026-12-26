@@ -14,7 +14,9 @@ sampler_ip = "127.0.0.1"
 max_targets = 16
 data_dir = "./data"
 retention_days = 7
-store_raw = true
+# Opt-in forensic raw-tick capture to the SQLite raw_sample table. Off by
+# default; configs with explicit store_raw = true keep writing raw samples.
+store_raw = false
 # Record complete dashboard views for "Inspect a moment".
 # Named targets use data_dir/targets/<hex-host-and-id>/replay.
 # Default 1; 0 disables recording; 0.5..60 sets seconds between recordings.

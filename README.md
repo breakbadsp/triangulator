@@ -69,14 +69,14 @@ target selector on a process page changes only the current tab.
 | Default | Value |
 | --- | --- |
 | Sampling | Threads: up to 5 Hz · CPU budget: 10% of one core · Resources: 2 s · Memory: 30 s |
-| History | Recordings: 1 s · Retention: 7 days · Raw samples: enabled |
+| History | Recordings: 1 s · Retention: 7 days · Raw samples: off |
 | Runtime files | `~/triangulator/` |
 
 Use `scripts/stop.sh` to stop. Use `scripts/restart.sh all` after source changes.
 Active configuration, logs, and data are under `~/triangulator/`.
 Use `TRIANGULATOR_HOME` for an isolated installation.
-Raw samples and recordings can use substantial disk space; configure retention
-in [collector.toml](config/collector.toml).
+Recordings (and optional raw samples when enabled) can use substantial disk
+space; configure retention in [collector.toml](config/collector.toml).
 
 Monitor several processes with one sampler:
 
