@@ -40,6 +40,7 @@ const PROCESS_REPLAY_PRESETS = [
   [3600, "1 h"],
   [21600, "6 h"],
   [86400, "24 h"],
+  [7 * 86400, "7 d"],
 ] as const;
 
 function localInput(milliseconds: number): string {

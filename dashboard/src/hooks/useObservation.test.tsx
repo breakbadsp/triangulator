@@ -207,3 +207,49 @@ test("a selected recording loads its resource samples once", async () => {
   expect(spans.sort((a, b) => a - b)).toEqual([91, 900, 86400]);
   expect(result.current.observation?.resources).toHaveLength(1);
 });
+
+test("saturated 901-point buffer keeps saving every 5th tick and stale restore drops gap", () => {
+  const start = 2000;
+  const seededPoints = Array.from({ length: 901 }, (_, index) => ({
+    t: start + index,
+    cpu: 10,
+    rd: 0,
+    sw: 1,
+    rb: 0,
+    wb: 0,
+    mf: 0,
+    n: 1,
+    busy: 1,
+    active: 1,
+    s: { futex: 1 },
+    born: 0,
+    died: 0,
+    rss: null,
+    vm: null,
+    l1: 0.1,
+  }));
+  sessionStorage.setItem(
+    "triangulator:buffer:h/w",
+    JSON.stringify({
+      session: "s",
+      points: seededPoints,
+      ids: ["1:1"],
+      loadState: { t: start + 900, averages: [0.1, 0.1, 0.1] },
+    }),
+  );
+  const { rerender, unmount } = renderHook(
+    ({ view }: { view: LiveResponse }) => useSeries("h/w", view),
+    { initialProps: { view: live(start + 901) } },
+  );
+  for (let i = 2; i <= 5; i++) rerender({ view: live(start + 900 + i) });
+  // Periodic save fired on the 5th live tick despite points.length remaining 901.
+  expect(entry("triangulator:buffer")?.points?.at(-1)?.t).toBe(start + 905);
+  unmount();
+
+  // Returning after a >3.5s gap discards stale cached points instead of drawing a gap.
+  const lateView = live(start + 920);
+  const returned = renderHook(() => useSeries("h/w", lateView));
+  expect(returned.result.current?.points.map((p) => p.t)).toEqual([
+    start + 920,
+  ]);
+});
