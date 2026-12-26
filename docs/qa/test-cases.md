@@ -10,6 +10,9 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-161 | NOT_RUN | - | - | - |
+| QA-160 | NOT_RUN | - | - | - |
+| QA-159 | NOT_RUN | - | - | - |
 | QA-158 | NOT_RUN | - | - | - |
 | QA-157 | NOT_RUN | - | - | - |
 | QA-156 | NOT_RUN | - | - | - |
@@ -996,3 +999,24 @@
 - Driver: judged
 - Test: Start `python3 -m alerting --config <collector.toml> --status-port 9402`. Verify `GET /api/alerts`, send an acknowledgement via `POST /api/alerts/ack` and a maintenance silence via `POST /api/alerts/silences` with `X-Triangulator: 1`, restart the daemon to verify persistence, stop the collector briefly to trigger `collector_unreachable`, and attempt requests with a spoofed `Host` header, foreign `Origin`, or missing `X-Triangulator` header.
 - Expected: Valid loopback requests succeed and persist acknowledgements and silences across restarts, suppressing reminders and silenced notifications while recording events in `<data_dir>/alerts/`. Stopping the collector opens `collector_unreachable` after `collector_silent_secs` and resolves it on recovery. Requests with disallowed `Host`, foreign `Origin`, or missing `X-Triangulator: 1` return HTTP 403.
+
+## QA-159: A process that stops and returns as planned
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Monitor a process by exact name with recording on and keep its page open. Let it exit with code 0, wait five minutes, then start it again. Repeat with a process that is ended by `SIGKILL`. Move the Timeline into each period of downtime.
+- Expected: After the exit with code 0, the page shows the final view and returns to live by itself when the new PID reports. After `SIGKILL`, the final view stays until Show live is used. The Timeline shows the process as not running during the downtime and reports no recording gap.
+
+## QA-160: Stopped targets after a collector restart
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: With recording on, let one exact-name target and one pattern target stop. Remove a third stopped target from Targets. Restart the collector, then open each target.
+- Expected: Both stopped targets are listed and open with their final view, not as live. The removed target stays away until its process runs again. Targets that still run return to live within seconds, and the alerting daemon does not resolve and reopen their alerts.
+
+## QA-161: Charts after a switch between processes
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Open process A for two minutes. Go to All targets, open process B for ten seconds, go back to All targets, and open A. Repeat with the target list in the top bar, and after A was open for more than 15 minutes.
+- Expected: The charts of A never show a break between old and new samples. After a visit to B they start again from the current time.
