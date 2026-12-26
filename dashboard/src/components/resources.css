@@ -127,7 +127,7 @@ tr.zero td {
   font-family: var(--sans, inherit);
 }
 .peer-link {
-  color: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
   text-decoration: none;
 }
