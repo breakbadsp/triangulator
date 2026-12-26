@@ -131,6 +131,14 @@ class DiscoveryTests(unittest.TestCase):
         self.addCleanup(stop, parent)
         # The group also holds the children, which outlive the parent.
         self.addCleanup(os.killpg, parent.pid, signal.SIGKILL)
+        # A forked child has the parent's name until exec, so a scan at that
+        # moment rightly selects it. Start when both children run sleep.
+        children = Path(f'/proc/{parent.pid}/task/{parent.pid}/children')
+        deadline = time.monotonic() + 5
+        while [Path(f'/proc/{pid}/comm').read_text().strip()
+               for pid in children.read_text().split()] != ['sleep', 'sleep']:
+            self.assertLess(time.monotonic(), deadline, 'children did not start')
+            time.sleep(0.005)
         self.write(f'process_names=["{parent_name}"]\n')
         self.start()
         self.until(lambda: parent_name in self.latest)

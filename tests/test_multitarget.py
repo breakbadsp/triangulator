@@ -119,6 +119,14 @@ class CollectorCase(unittest.TestCase):
             keys.update(json.loads(row[0])["target"] for row in rows)
         return keys
 
+    def replay_bounds(self, target):
+        """The replay bounds of a target once it has a recorded frame.
+
+        The recording file exists before its first frame is committed."""
+        path = f"/api/replay?target={target}"
+        self.wait_for(lambda: self.fetch(path)["last"] is not None)
+        return self.fetch(path)
+
     def fetch(self, path):
         with urllib.request.urlopen(self.base + path, timeout=2) as response:
             return json.load(response)
@@ -538,7 +546,7 @@ class MultiTargetCollectorTests(CollectorCase):
         key = b"127.0.0.2/default".hex()
         self.wait_for(lambda: (self.directory / "data" / "targets" / key / "replay").is_dir())
         self.assertFalse((self.directory / "data" / "targets" / b"127.0.0.1/default".hex()).exists())
-        bounds = self.fetch("/api/replay?target=127.0.0.1/default")
+        bounds = self.replay_bounds("127.0.0.1/default")
         frame = self.fetch(f'/api/replay?target=127.0.0.1/default&at={bounds["last"]}')["snapshot"]
         self.assertEqual(frame["health"]["pid"], 123)
 
@@ -563,7 +571,7 @@ class MultiTargetCollectorTests(CollectorCase):
         self.wait_for(lambda: (self.directory / "data" / "targets" /
                                b"host-b/default".hex() / "replay").is_dir())
         self.assertFalse((self.directory / "data" / "targets" / b"host-a/default".hex()).exists())
-        bounds = self.fetch("/api/replay?target=host-a/default")
+        bounds = self.replay_bounds("host-a/default")
         frame = self.fetch(f'/api/replay?target=host-a/default&at={bounds["last"]}')["snapshot"]
         self.assertEqual(frame["health"]["pid"], 123)
 
