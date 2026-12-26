@@ -376,6 +376,85 @@ class FleetEvaluatorTests(unittest.TestCase):
         self.evaluator.poll_once(self.fleet([target], {"h/pay": sample_live(now=t + 20, session="s3")}), t + 20)
         self.assertTrue(any(e["rule"] == "collector_unreachable" and e["status"] == "resolved" for e in self.events))
 
+    def test_archived_clean_exit_resolves_but_archived_crash_persists(self):
+        t = 1700001000.0
+        clean_target = sample_target("h/batch")
+        crash_target = sample_target("h/crasher")
+        clean_exit = sample_live(
+            now=t, session="s2", pid=0, target_absent=True, threads=[],
+            exit_info={"pid": 50, "name": "batch", "ended_at": t - 1, "reason": "exited", "exit_code": 0, "next_session": "s2"},
+        )
+        crash_exit = sample_live(
+            now=t, session="c2", pid=0, target_absent=True, threads=[],
+            exit_info={"pid": 60, "name": "crasher", "ended_at": t - 1, "reason": "oom_kill", "next_session": "c2"},
+        )
+        self.evaluator.poll_once(
+            self.fleet([clean_target, crash_target], {"h/batch": clean_exit, "h/crasher": crash_exit}),
+            t,
+        )
+        self.assertIn(("process_exited", "h/batch", 0), self.engine.open)
+        self.assertIn(("process_exited", "h/crasher", 0), self.engine.open)
+
+        # Both targets are archived after release: clean exit resolves, crash stays open.
+        self.evaluator.poll_once(
+            self.fleet(
+                [sample_target("h/batch", archived=True), sample_target("h/crasher", archived=True)],
+                {"h/batch": clean_exit, "h/crasher": crash_exit},
+            ),
+            t + 10.0,
+        )
+        self.assertNotIn(("process_exited", "h/batch", 0), self.engine.open)
+        self.assertIn(("process_exited", "h/crasher", 0), self.engine.open)
+
+    def test_waiting_target_reports_clean_exit_once_but_reminds_about_a_crash(self):
+        # Both targets stay listed while they are down, as exact-name targets do.
+        t = 1700002000.0
+        targets = [sample_target("h/nightly"), sample_target("h/crasher")]
+
+        def down(at):
+            exits = {
+                "h/nightly": {"pid": 50, "ended_at": t - 1, "reason": "exited", "exit_code": 0, "next_session": "s2"},
+                "h/crasher": {"pid": 60, "ended_at": t - 1, "reason": "exited", "exit_code": 3, "next_session": "s2"},
+            }
+            return self.fleet(targets, {
+                key: sample_live(now=at, session="s2", pid=0, target_absent=True, threads=[], exit_info=info)
+                for key, info in exits.items()
+            })
+
+        for minute in range(0, 12 * 60, 5):
+            self.evaluator.poll_once(down(t + minute * 60), t + minute * 60)
+        sent = lambda key, status: [e for e in self.events if e["rule"] == "process_exited"
+                                    and e["group"] == key and e["status"] == status]
+        self.assertEqual(len(sent("h/nightly", "opened")), 1)
+        self.assertEqual(sent("h/nightly", "reminder"), [])
+        self.assertGreater(len(sent("h/crasher", "reminder")), 5)
+
+    def test_absence_of_a_name_is_not_reported_before_the_sampler_looked_for_it(self):
+        t = 1700004000.0
+        targets = [sample_target("h/named", name_selected=True), sample_target("h/pid")]
+        absent = lambda at: self.fleet(targets, {
+            key: sample_live(now=at, pid=0, target_absent=True, threads=[]) for key in ("h/named", "h/pid")})
+        for second in range(0, 13, 2):
+            self.evaluator.poll_once(absent(t + second), t + second)
+        self.assertIn(("target_absent", "h/pid", 0), self.engine.open)
+        self.assertNotIn(("target_absent", "h/named", 0), self.engine.open)
+        self.evaluator.poll_once(absent(t + 16), t + 16)
+        self.assertIn(("target_absent", "h/named", 0), self.engine.open)
+
+    def test_collector_restart_does_not_resolve_alerts_of_targets_that_still_run(self):
+        t = 1700003000.0
+        self.engine.evaluate("cpu_critical", "h/pay:worker", 7, True, t,
+                             {"name": "worker", "session": "s1"}, "busy", severity="critical", immediate=True)
+        key = ("cpu_critical", "h/pay:worker", 7)
+        self.assertIn(key, self.engine.open)
+        restored = self.fleet([sample_target("h/pay", archived=True, restored=True)], {"h/pay": sample_live(now=t)})
+        self.evaluator.poll_once(restored, t + 1)
+        self.evaluator.poll_once(restored, t + 50)
+        self.assertIn(key, self.engine.open)
+        # A target that never registers again is retired.
+        self.evaluator.poll_once(restored, t + 62)
+        self.assertNotIn(key, self.engine.open)
+
 
 class AlertDaemonIntegrationTests(unittest.TestCase):
     def test_daemon_polls_collector_delivers_webhook_exposes_api_and_survives_restart(self):
