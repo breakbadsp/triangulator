@@ -265,3 +265,32 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.diff-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.diff-badge {
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+.diff-badge.grew {
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  color: var(--ink);
+}
+.diff-badge.shrank {
+  border-color: color-mix(in srgb, var(--good) 45%, transparent);
+  color: var(--ink-2);
+}
+.diff-pos {
+  color: var(--bad-ink);
+  font-weight: 600;
+}
+.diff-neg {
+  color: var(--good);
+}

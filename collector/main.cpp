@@ -24,6 +24,7 @@
 #include <string_view>
 
 #include "config.hpp"
+#include "counterparty.hpp"
 #include "engine.hpp"
 #include "exits.hpp"
 #include "http.hpp"
@@ -257,6 +258,22 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
       std::vector<PublishedTarget> published;
       JsonArray descriptions;
       fleet.ReleaseIdle(now);
+      // Drain resource samples across active targets first and build the
+      // fleet-wide socket/parent resolver once for this refresh cycle.
+      CounterpartyResolver resolver{config.endpoint_labels_};
+      for (auto& owned : fleet.Slots())
+      {
+        auto& slot = *owned;
+        if (!slot.active_ || !slot.visible_)
+        {
+          continue;
+        }
+        slot.resources_.Drain(now);
+        const auto slot_key =
+            std::format("{}/{}", slot.host_.View(), slot.id_.View());
+        resolver.AddTarget(slot_key, slot.host_.View(), slot.id_.View(),
+                           slot.pid_, slot.resources_.LiveSockets(now));
+      }
       const TargetSlot* const legacy_owner = fleet.LegacyOwner();
       for (auto& owned : fleet.Slots())
       {
@@ -464,13 +481,28 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
                                        ? Json(slot.ingest_.SamplerIp()->View())
                                        : Json(nullptr));
           live.Set("health", std::move(health));
-          resources.Drain(now);
-          live.Set("resources", resources.Snapshot(now));
+          live.Set("resources",
+                   resources.Snapshot(now, &resolver, key, slot.host_.View()));
           live.Set("memory", memory.Snapshot(now));
           auto exit = exits.Snapshot();
           live.Set("exit",
                    exit.IsNull() ? slot.adopted_exit_ : std::move(exit));
-          live.Set("process", process.Snapshot());
+          auto process_view = process.Snapshot();
+          if (process_view.IsObject())
+          {
+            const auto* parent_pid = process_view.Find("parent_pid");
+            if (parent_pid != nullptr && parent_pid->IsInt() &&
+                parent_pid->AsInt() > 0)
+            {
+              if (const auto parent = resolver.ResolveParent(
+                      key, slot.host_.View(),
+                      static_cast<std::uint32_t>(parent_pid->AsInt())))
+              {
+                process_view.Set("parent_target", ParentTargetJson(*parent));
+              }
+            }
+          }
+          live.Set("process", std::move(process_view));
           if (memory.LayoutVersion() != published_layout)
           {
             published_layout = memory.LayoutVersion();

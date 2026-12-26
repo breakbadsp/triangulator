@@ -391,3 +391,74 @@ test("a new session discards a held socket table at once", () => {
     ),
   ).toEqual(["s2|7|1009|9|tcp4"]);
 });
+
+test("fullest sockets link monitored counterparties, show endpoint labels, and render process syscall I/O", () => {
+  render(
+    <Resources
+      view={view(
+        sample({
+          io: {
+            syscr_per_s: 320,
+            syscw_per_s: 80,
+            rchar_bps: 4096,
+            wchar_bps: 8192,
+            read_bps: 1024,
+            write_bps: 2048,
+            cancelled_write_bps: 512,
+          },
+          sockets: {
+            top: [
+              socket(5, {
+                rx_queue: 100,
+                counterparty: {
+                  kind: "target",
+                  key: "host-a/orders-api",
+                  host: "host-a",
+                  id: "orders-api",
+                  pid: 99,
+                  match: "listener",
+                },
+              }),
+              socket(6, {
+                tx_queue: 200,
+                remote: "10.0.0.5:5432",
+                counterparty: { kind: "label", label: "orders-db" },
+                tcp: { ca_state: "Recovery", rtt_ms: 2.5, retrans: 1 },
+              }),
+            ],
+            complete: true,
+          },
+        }),
+      )}
+      now={220}
+      points={[]}
+      range={900}
+      onRange={() => undefined}
+      scope="cgroup"
+      onScope={() => undefined}
+      targetKey="host-a/gateway"
+    />,
+  );
+  const link = screen.getByRole<HTMLAnchorElement>("link", {
+    name: "orders-api",
+  });
+  expect(link.getAttribute("href")).toBe("?target=host-a%2Forders-api");
+  expect(document.getElementById("resource-sockets")?.textContent).toContain(
+    "listener",
+  );
+  expect(document.getElementById("resource-sockets")?.textContent).toContain(
+    "orders-db",
+  );
+  expect(document.getElementById("resource-sockets")?.textContent).toContain(
+    "10.0.0.5:5432",
+  );
+  expect(document.getElementById("resource-sockets")?.textContent).toContain(
+    "TCP congestion: Recovery (packet loss)",
+  );
+  expect(document.getElementById("process-io-facts")?.textContent).toContain(
+    "320/s",
+  );
+  expect(document.querySelector("#process-io-facts dd.bad")?.textContent).toBe(
+    "512 B/s",
+  );
+});

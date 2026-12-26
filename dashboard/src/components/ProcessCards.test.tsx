@@ -1,10 +1,11 @@
-import { fireEvent, render } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, test } from "vitest";
 import type {
   LiveResponse,
   ProcessExit as Exit,
   ProcessInfo as Info,
 } from "../api/types";
+import { HelpGuideProvider } from "../help/HelpGuide";
 import { ProcessExit, ProcessInfo } from "./ProcessCards";
 
 const health = (session: string, absent: boolean, pid: number) => ({
@@ -108,6 +109,65 @@ test("process details show the readable facts and say what is not available", ()
   expect(document.getElementById("process-info")).toBeNull();
   rerender(<ProcessInfo view={view(null)} now={now} />);
   expect(document.getElementById("process-info")).toBeNull();
+});
+
+test("process details surface OOM score, seccomp, capabilities, and parent target link", () => {
+  const info: Info = {
+    session: "s",
+    pid: 200,
+    started_at: 1700000000,
+    parent_pid: 100,
+    parent_target: {
+      key: "host-a/supervisor",
+      host: "host-a",
+      id: "supervisor",
+      pid: 100,
+    },
+    uid: 1000,
+    euid: 1000,
+    gid: 1000,
+    egid: 1000,
+    command: "/usr/bin/worker",
+    executable: "/usr/bin/worker",
+    working_directory: "/srv",
+    cpus_allowed: "0-1",
+    oom_score_adj: -1000,
+    seccomp: "filter",
+    no_new_privs: true,
+    cap_effective: "400",
+  };
+  render(
+    <HelpGuideProvider>
+      <ProcessInfo
+        view={{ health: health("s", false, 200), threads: [], process: info }}
+        now={1700000060}
+      />
+    </HelpGuideProvider>,
+  );
+  const shown = facts();
+  expect(shown["OOM score adj"]).toBe("-1000 (OOM-immune)");
+  expect(shown.Seccomp).toBe("filter");
+  expect(shown["No new privileges"]).toBe("enabled");
+  expect(shown.Capabilities).toBe("CAP_NET_BIND_SERVICE (0x400)");
+  expect(shown["Parent process"]).toBe("supervisor (PID 100)");
+  const parentLink = document.querySelector<HTMLAnchorElement>(
+    "#process-facts a.peer-link",
+  );
+  expect(parentLink?.getAttribute("href")).toBe("?target=host-a%2Fsupervisor");
+
+  // The Process details section help button reaches all process fact topics.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Explain Process details" }),
+  );
+  const guide = document.getElementById("help-guide");
+  expect(guide).not.toBeNull();
+  for (const heading of [
+    "OOM score adj",
+    "Seccomp",
+    "No new privileges",
+    "Effective capabilities",
+  ])
+    expect(guide?.textContent).toContain(heading);
 });
 
 test("the exit status names unlogged crashes and an earlier exit folds", () => {

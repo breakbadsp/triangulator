@@ -10,6 +10,9 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-164 | NOT_RUN | - | - | - |
+| QA-163 | NOT_RUN | - | - | - |
+| QA-162 | NOT_RUN | - | - | - |
 | QA-161 | NOT_RUN | - | - | - |
 | QA-160 | NOT_RUN | - | - | - |
 | QA-159 | NOT_RUN | - | - | - |
@@ -1020,3 +1023,24 @@
 - Driver: judged
 - Test: Open process A for two minutes. Go to All targets, open process B for ten seconds, go back to All targets, and open A. Repeat with the target list in the top bar, and after A was open for more than 15 minutes.
 - Expected: The charts of A never show a break between old and new samples. After a visit to B they start again from the current time.
+
+## QA-162: Socket counterparties, endpoint labels, and TCP diagnostics
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Monitor two connected processes A and B on one host (and a third process C on another host using `127.0.0.1` on the same port), plus an unmonitored TCP peer configured under `[endpoints]` in `collector.toml`. Trigger queued bytes, packet loss/retransmissions, or a stalled peer, then inspect Fullest sockets, Assessment findings, and hover readouts. Click a counterparty link in Fullest sockets.
+- Expected: Active connections between A and B link directly to the peer target; loopback and own-address connections on C never cross-link to A or B, and a local wildcard listener never captures outbound connections to external IPs. Listener fallback marks the match as listener when the peer's listener is still present in its top-24 sockets (listeners compete for the same 24 slots ranked by queue fullness, so an idle listener on a peer with >24 busy sockets may be omitted). Configured `[endpoints]` labels appear alongside the underlying `ip:port` in Fullest sockets and Assessment findings. Non-Open TCP congestion states (`Recovery`/`Loss`), `busy_pct`, and stalled send/receive idle times appear cleanly in socket notes and readouts. Clicking a counterparty link opens that target's dashboard.
+
+## QA-163: Process details security, parent link, and syscall I/O rates
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Monitor a parent and child process on the same host where the child performs high-rate small read/write syscalls and truncates/unlinks temp files. Open Process details and Resources -> Process I/O & syscalls.
+- Expected: Process details shows `OOM score adj`, `Seccomp`, `No new privileges`, decoded `Capabilities` (with hex bitmask and full tooltip), and links `Parent process` directly to the monitored parent target alongside its PID. Resources shows `syscr`, `syscw`, `rchar`, `wchar`, block read/write, and highlights non-zero `cancelled_write_bytes`.
+
+## QA-164: Thread user/sys CPU split, wchan hints, and memory-map diff
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Monitor a process with one user-CPU-heavy thread, one kernel-CPU-heavy thread, and threads blocked in known kernel wait symbols (such as `__futex_wait`, `futex_wait_queue`, or `ep_poll`) and unfamiliar `wchan` symbols; also grow the heap and allocate a new anonymous mapping across two memory-map intervals. Inspect the Thread table, Thread details drawer (including stored 5 s history), and Memory map -> Mapping changes (what grew?). Switch between Since baseline and Since previous, click Zoom on a grown mapping, and click Reset baseline.
+- Expected: Thread table, drawer CPU tile, and stored history chart/table show user% and sys% alongside total CPU%. Known `wchan` symbols display concise plain-English explanations beside the raw symbol; unknown symbols show only the raw symbol with no guess. Mapping changes lists grown and added regions sorted largest growth first, zooms to the clicked mapping, and resets cleanly when Reset baseline is clicked.

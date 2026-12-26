@@ -21,6 +21,7 @@ import {
   memoryGrowth,
   memoryFacts,
   memoryLargestGap,
+  memoryLayoutDiff,
   memoryModel,
   memoryReducer,
   memoryResources,
@@ -656,4 +657,95 @@ test("a layout of another process or session, or for an old key, is rejected", (
   ])
     expect(run(state, action)).toBe(state);
   expect(run(state, arrive(layout("s:1", [HEAP]))).layout?.id).toBe("s:1");
+});
+
+test("memoryLayoutDiff handles glibc arena growth with shrinking guard page without bogus guard entries", () => {
+  const MiB = 1 << 20;
+  const before = layout(
+    "s:1",
+    [
+      region(0x7f0000000000n, 1 * MiB, "anonymous", "rw-p"),
+      region(0x7f0000100000n, 63 * MiB, "anonymous", "---p"),
+    ],
+    { updated: 10 },
+  );
+  const after = layout(
+    "s:2",
+    [
+      region(0x7f0000000000n, 2 * MiB, "anonymous", "rw-p"),
+      region(0x7f0000200000n, 62 * MiB, "anonymous", "---p"),
+    ],
+    { updated: 40 },
+  );
+  const bars = memoryRows(memoryRegions(after)).filter(isBar);
+  const diff = memoryLayoutDiff(after, before, undefined, bars);
+  expect(diff.kind).toBe("diff");
+  if (diff.kind !== "diff") return;
+  expect(diff.entries).toHaveLength(1);
+  expect(diff.entries[0]?.status).toBe("grew");
+  expect(diff.entries[0]?.deltaBytes).toBe(1 * MiB);
+  expect(diff.entries[0]?.cat).toBe("anonymous");
+  expect(diff.netDelta).toBe(1 * MiB);
+});
+
+test("memoryLayoutDiff matches downward-extending anonymous mmap merge by overlap", () => {
+  const MiB = 1 << 20;
+  const before = layout(
+    "s:1",
+    [region(0x7f1004000000n, 100 * MiB, "anonymous", "rw-p")],
+    { updated: 10 },
+  );
+  const after = layout(
+    "s:2",
+    [region(0x7f1003c00000n, 104 * MiB, "anonymous", "rw-p")],
+    { updated: 40 },
+  );
+  const bars = memoryRows(memoryRegions(after)).filter(isBar);
+  const diff = memoryLayoutDiff(after, before, undefined, bars);
+  expect(diff.kind).toBe("diff");
+  if (diff.kind !== "diff") return;
+  expect(diff.entries).toHaveLength(1);
+  expect(diff.entries[0]?.status).toBe("grew");
+  expect(diff.entries[0]?.beforeBytes).toBe(100 * MiB);
+  expect(diff.entries[0]?.afterBytes).toBe(104 * MiB);
+  expect(diff.entries[0]?.deltaBytes).toBe(4 * MiB);
+  expect(diff.addedCount).toBe(0);
+  expect(diff.removedCount).toBe(0);
+});
+
+test("incomplete layouts return incomplete diff status and never become baseline", () => {
+  const complete1 = layout("s:1", [
+    HEAP,
+    region(0x7f0000000000n, 100 << 20, "file", "r-xp", "/usr/lib/libc.so.6"),
+  ]);
+  const truncated2 = layout("s:2", [HEAP], {
+    flags: { regions_truncated: true },
+  });
+  const diff = memoryLayoutDiff(truncated2, complete1, undefined, []);
+  expect(diff.kind).toBe("incomplete");
+
+  // Starting with a truncated layout must not lock it in as baseline.
+  let state = run(
+    initialMemory,
+    sample({ layout_id: "s:1" }),
+    arrive(layout("s:1", [HEAP], { flags: { regions_truncated: true } })),
+  );
+  expect(state.baseline).toBeNull();
+  state = run(state, { type: "resetBaseline" });
+  expect(state.baseline).toBeNull();
+  // Once a complete layout arrives, it becomes baseline; a later truncated
+  // layout cannot overwrite it via resetBaseline.
+  state = run(
+    state,
+    sample({ layout_id: "s:2" }),
+    arrive(layout("s:2", [HEAP])),
+  );
+  expect(state.baseline?.id).toBe("s:2");
+  state = run(
+    state,
+    sample({ layout_id: "s:3" }),
+    arrive(layout("s:3", [HEAP], { flags: { maps_partial: true } })),
+    { type: "resetBaseline" },
+  );
+  expect(state.baseline?.id).toBe("s:2");
 });

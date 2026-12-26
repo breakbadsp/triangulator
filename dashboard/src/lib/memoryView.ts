@@ -330,6 +330,8 @@ export interface MemoryState {
   layout: MemoryLayout | null;
   /** The layout before `layout`, for the zoom's "mapped since" squares. */
   previous: MemoryLayout | null;
+  /** Earliest layout kept for this session/PID (or user-pinned baseline). */
+  baseline: MemoryLayout | null;
   history: readonly MemoryPoint[];
   /** A host constant: kept for the state once a resource sample gives it. */
   page: number | null;
@@ -341,6 +343,7 @@ export const initialMemory: MemoryState = {
   live: null,
   layout: null,
   previous: null,
+  baseline: null,
   history: [],
   page: null,
   selected: null,
@@ -349,7 +352,8 @@ export const initialMemory: MemoryState = {
 export type MemoryAction =
   | { type: "sample"; key: string; live: MemoryLive }
   | { type: "layout"; key: string; layout: MemoryLayout }
-  | { type: "select"; row: string };
+  | { type: "select"; row: string }
+  | { type: "resetBaseline" };
 
 /** The resource sample that describes the summary's process. */
 export function memoryResources(
@@ -532,10 +536,25 @@ export function memoryReducer(
         sessionOf(old.id) === sessionOf(layout.id)
           ? old
           : null;
-      return settle({ ...state, layout, previous });
+      const baseline =
+        state.baseline &&
+        layoutComplete(state.baseline) &&
+        state.baseline.pid === layout.pid &&
+        sessionOf(state.baseline.id) === sessionOf(layout.id)
+          ? state.baseline
+          : layoutComplete(previous)
+            ? previous
+            : layoutComplete(layout)
+              ? layout
+              : null;
+      return settle({ ...state, layout, previous, baseline });
     }
     case "select":
       return settle({ ...state, selected: action.row });
+    case "resetBaseline":
+      return layoutComplete(state.layout)
+        ? { ...state, baseline: state.layout }
+        : state;
   }
 }
 
@@ -1174,3 +1193,260 @@ export const memoryRegionCount = (
   layout
     ? `${String(count)} regions · updated ${ago(now - (layout.updated ?? 0))}`
     : "";
+
+export type MemoryDiffStatus = "added" | "grew" | "shrank" | "removed" | "vmas";
+export interface MemoryDiffEntry {
+  key: string;
+  label: string;
+  detail: string;
+  cat: string;
+  status: MemoryDiffStatus;
+  beforeBytes: number;
+  afterBytes: number;
+  deltaBytes: number;
+  beforeVmas: number;
+  afterVmas: number;
+  deltaVmas: number;
+  barKey: string | null;
+}
+export interface MemoryDiffSummary {
+  entries: readonly MemoryDiffEntry[];
+  netDelta: number;
+  addedCount: number;
+  grewCount: number;
+  shrankCount: number;
+  removedCount: number;
+  elapsedS: number | null;
+}
+export type MemoryDiffResult =
+  | { kind: "waiting" }
+  | { kind: "incomplete"; reason: string }
+  | ({ kind: "diff" } & MemoryDiffSummary);
+interface DiffBucket {
+  key: string;
+  label: string;
+  detail: string;
+  cat: string;
+  bytes: number;
+  vmas: number;
+  lo: bigint;
+  hi: bigint;
+}
+function diffParts(layout: MemoryLayout, comm: string | undefined) {
+  const named = new Map<string, DiffBucket>();
+  const anon: ClassifiedRegion[] = [];
+  for (const region of memoryRegions(layout, comm)) {
+    const cat = catOf(region);
+    // Guard pages are PROT_NONE reservation slices adjacent to arenas and
+    // thread stacks; when an arena grows, its guard shrinks by the same amount
+    // and shifts its start address, which is not new memory growth.
+    if (cat === "guard") continue;
+    if (cat !== "heap" && cat !== "stack" && !region.name) {
+      anon.push(region);
+      continue;
+    }
+    let key: string;
+    let label: string;
+    let detail: string;
+    if (cat === "heap" || cat === "stack") {
+      key = cat;
+      label = `[${cat}]`;
+      detail = `${hex(region.lo)} – ${hex(region.hi)}`;
+    } else {
+      key = `${cat}:${region.name}`;
+      label = baseName(region.name) || region.name;
+      detail = region.name;
+    }
+    const existing = named.get(key);
+    if (existing) {
+      existing.bytes += region.size;
+      existing.vmas += region.vmas;
+      if (region.lo < existing.lo) existing.lo = region.lo;
+      if (region.hi > existing.hi) existing.hi = region.hi;
+    } else {
+      named.set(key, {
+        key,
+        label,
+        detail,
+        cat,
+        bytes: region.size,
+        vmas: region.vmas,
+        lo: region.lo,
+        hi: region.hi,
+      });
+    }
+  }
+  return { named, anon };
+}
+function barForRange(
+  cat: string,
+  lo: bigint,
+  hi: bigint,
+  bars: readonly MemoryBar[],
+): string | null {
+  if (cat === "heap" || cat === "stack" || cat === "code")
+    return bars.find((bar) => bar.cat === cat)?.key ?? null;
+  return (
+    bars.find((bar) =>
+      bar.members.some((region) => region.lo < hi && region.hi > lo),
+    )?.key ?? null
+  );
+}
+function diffStatus(
+  beforeBytes: number,
+  afterBytes: number,
+  deltaBytes: number,
+): MemoryDiffStatus {
+  if (beforeBytes === 0) return "added";
+  if (afterBytes === 0) return "removed";
+  if (deltaBytes > 0) return "grew";
+  if (deltaBytes < 0) return "shrank";
+  return "vmas";
+}
+/** Compares two complete layouts of the same process to highlight what grew or was added. */
+export function memoryLayoutDiff(
+  current: MemoryLayout | null,
+  reference: MemoryLayout | null,
+  comm: string | undefined,
+  bars: readonly MemoryBar[],
+): MemoryDiffResult {
+  if (!current || !reference || current.id === reference.id)
+    return { kind: "waiting" };
+  if (!layoutComplete(current) || !layoutComplete(reference)) {
+    return {
+      kind: "incomplete",
+      reason:
+        "Mapping diff is unavailable while either layout is truncated, partial, or hidden.",
+    };
+  }
+  const after = diffParts(current, comm);
+  const before = diffParts(reference, comm);
+  const entries: MemoryDiffEntry[] = [];
+  let netDelta = 0,
+    addedCount = 0,
+    grewCount = 0,
+    shrankCount = 0,
+    removedCount = 0;
+  const record = (entry: MemoryDiffEntry) => {
+    netDelta += entry.deltaBytes;
+    if (entry.status === "added") addedCount++;
+    else if (entry.status === "grew") grewCount++;
+    else if (entry.status === "shrank") shrankCount++;
+    else if (entry.status === "removed") removedCount++;
+    entries.push(entry);
+  };
+  for (const key of new Set([...before.named.keys(), ...after.named.keys()])) {
+    const prev = before.named.get(key);
+    const next = after.named.get(key);
+    const beforeBytes = prev?.bytes ?? 0;
+    const afterBytes = next?.bytes ?? 0;
+    const deltaBytes = afterBytes - beforeBytes;
+    const beforeVmas = prev?.vmas ?? 0;
+    const afterVmas = next?.vmas ?? 0;
+    const deltaVmas = afterVmas - beforeVmas;
+    if (deltaBytes === 0 && deltaVmas === 0) continue;
+    const sample = next ?? prev;
+    if (!sample) continue;
+    record({
+      key,
+      label: sample.label,
+      detail: sample.detail,
+      cat: sample.cat,
+      status: diffStatus(beforeBytes, afterBytes, deltaBytes),
+      beforeBytes,
+      afterBytes,
+      deltaBytes,
+      beforeVmas,
+      afterVmas,
+      deltaVmas,
+      barKey: next ? barForRange(next.cat, next.lo, next.hi, bars) : null,
+    });
+  }
+  // Match unnamed anonymous regions by address overlap (connected components
+  // via sweep-line) so growing, downward-extending, or merging mappings are
+  // reported as net growth instead of bogus add/remove pairs.
+  const tagged = [
+    ...before.anon.map((region) => ({ side: "before" as const, region })),
+    ...after.anon.map((region) => ({ side: "after" as const, region })),
+  ].sort((a, b) =>
+    a.region.lo < b.region.lo ? -1 : a.region.lo > b.region.lo ? 1 : 0,
+  );
+  let index = 0;
+  while (index < tagged.length) {
+    const first = tagged[index];
+    if (!first) break;
+    let clusterHi = first.region.hi;
+    let beforeBytes = 0,
+      afterBytes = 0,
+      beforeVmas = 0,
+      afterVmas = 0;
+    let afterLo: bigint | null = null,
+      afterHi: bigint | null = null,
+      anyLo = first.region.lo,
+      anyHi = first.region.hi;
+    let perms = first.region.permissions;
+    while (index < tagged.length) {
+      const item = tagged[index];
+      if (!item || item.region.lo >= clusterHi) break;
+      if (item.region.hi > clusterHi) clusterHi = item.region.hi;
+      if (item.region.lo < anyLo) anyLo = item.region.lo;
+      if (item.region.hi > anyHi) anyHi = item.region.hi;
+      if (item.side === "before") {
+        beforeBytes += item.region.size;
+        beforeVmas += item.region.vmas;
+      } else {
+        afterBytes += item.region.size;
+        afterVmas += item.region.vmas;
+        if (afterLo === null || item.region.lo < afterLo)
+          afterLo = item.region.lo;
+        if (afterHi === null || item.region.hi > afterHi)
+          afterHi = item.region.hi;
+        perms = item.region.permissions;
+      }
+      index++;
+    }
+    const deltaBytes = afterBytes - beforeBytes;
+    const deltaVmas = afterVmas - beforeVmas;
+    if (deltaBytes === 0 && deltaVmas === 0) continue;
+    const displayLo = afterLo ?? anyLo;
+    const displayHi = afterHi ?? anyHi;
+    record({
+      key: `anonymous:${hex(displayLo)}`,
+      label: `[anonymous] @ ${hex(displayLo)}`,
+      detail: `${hex(displayLo)} – ${hex(displayHi)} · ${perms}`,
+      cat: "anonymous",
+      status: diffStatus(beforeBytes, afterBytes, deltaBytes),
+      beforeBytes,
+      afterBytes,
+      deltaBytes,
+      beforeVmas,
+      afterVmas,
+      deltaVmas,
+      barKey:
+        afterLo !== null && afterHi !== null
+          ? barForRange("anonymous", afterLo, afterHi, bars)
+          : null,
+    });
+  }
+  entries.sort(
+    (a, b) =>
+      Number(b.deltaBytes > 0) - Number(a.deltaBytes > 0) ||
+      Math.abs(b.deltaBytes) - Math.abs(a.deltaBytes) ||
+      Math.abs(b.deltaVmas) - Math.abs(a.deltaVmas) ||
+      a.label.localeCompare(b.label),
+  );
+  const elapsedS =
+    isNum(current.updated) && isNum(reference.updated)
+      ? Math.max(0, current.updated - reference.updated)
+      : null;
+  return {
+    kind: "diff",
+    entries,
+    netDelta,
+    addedCount,
+    grewCount,
+    shrankCount,
+    removedCount,
+    elapsedS,
+  };
+}

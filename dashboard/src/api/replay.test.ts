@@ -53,9 +53,135 @@ test.each([
     { memory: { available: true, values: { rss: "1" } } },
   ],
   ["a health block without a pid", { health: { session: "7", last_seen: 1 } }],
+  [
+    "an unknown TCP congestion state",
+    {
+      resources: {
+        available: true,
+        sockets: {
+          top: [
+            {
+              kind: "tcp4",
+              state: "ESTAB",
+              listener: false,
+              tcp: { ca_state: "Bogus" },
+            },
+          ],
+        },
+      },
+    },
+  ],
+  [
+    "a malformed socket counterparty",
+    {
+      resources: {
+        available: true,
+        sockets: {
+          top: [
+            {
+              kind: "tcp4",
+              state: "ESTAB",
+              listener: false,
+              counterparty: { kind: "target", key: "" },
+            },
+          ],
+        },
+      },
+    },
+  ],
+  [
+    "a malformed parent target",
+    {
+      process: {
+        session: "7",
+        command: "app",
+        parent_target: { key: "h/p", host: "h", id: "p", pid: -1 },
+      },
+    },
+  ],
+  [
+    "an unknown seccomp mode",
+    {
+      process: {
+        session: "7",
+        command: "app",
+        seccomp: "bogus",
+      },
+    },
+  ],
 ])(
   "a live reply with %s fails with a message that names the live reply",
   (_name, change) => {
     expect(() => parseLive(live(change))).toThrow(/live reply/);
   },
 );
+
+test("a live reply accepts counterparty, TCP diagnostics, process security, and user_pct", () => {
+  const parsed = parseLive(
+    live({
+      threads: [
+        {
+          tid: 42,
+          name: "main",
+          state: "running",
+          cpu_pct: 20,
+          user_pct: 15,
+          system_pct: 5,
+          last_sample: 1000,
+        },
+      ],
+      process: {
+        session: "7",
+        command: "/usr/bin/app",
+        parent_pid: 10,
+        parent_target: { key: "h/sup", host: "h", id: "sup", pid: 10 },
+        oom_score_adj: -500,
+        seccomp: "filter",
+        no_new_privs: true,
+        cap_effective: "400",
+      },
+      resources: {
+        available: true,
+        sockets: {
+          top: [
+            {
+              kind: "tcp4",
+              state: "ESTAB",
+              listener: false,
+              local: "127.0.0.1:50000",
+              remote: "127.0.0.1:8080",
+              counterparty: {
+                kind: "target",
+                key: "h/api",
+                host: "h",
+                id: "api",
+                pid: 88,
+                match: "connection",
+              },
+              tcp: {
+                ca_state: "Recovery",
+                busy_pct: 40,
+                last_send_ms: 100,
+                last_recv_ms: 200,
+              },
+            },
+            {
+              kind: "tcp4",
+              state: "ESTAB",
+              listener: false,
+              local: "10.0.0.1:50001",
+              remote: "10.0.0.5:5432",
+              counterparty: { kind: "label", label: "orders-db" },
+              tcp: { ca_state: null },
+            },
+          ],
+        },
+      },
+    }),
+  );
+  expect(parsed.resources?.sockets?.top?.[0]?.counterparty?.kind).toBe(
+    "target",
+  );
+  expect(parsed.resources?.sockets?.top?.[0]?.tcp?.ca_state).toBe("Recovery");
+  expect(parsed.process?.parent_target?.key).toBe("h/sup");
+});

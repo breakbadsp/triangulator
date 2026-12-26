@@ -42,6 +42,46 @@ function numericTree(value: unknown): boolean {
       : object(value) && Object.values(value).every(numericTree))
   );
 }
+const CA_STATES = new Set(["Open", "Disorder", "CWR", "Recovery", "Loss"]);
+const SECCOMP_MODES = new Set(["off", "strict", "filter"]);
+function validateCounterparty(value: unknown) {
+  if (value == null) return;
+  if (!object(value)) throw Error("Invalid recorded socket counterparty.");
+  if (value.kind === "target") {
+    if (
+      typeof value.key !== "string" ||
+      !value.key ||
+      typeof value.host !== "string" ||
+      !value.host ||
+      typeof value.id !== "string" ||
+      !value.id ||
+      !number(value.pid) ||
+      value.pid < 0 ||
+      (value.match !== "connection" && value.match !== "listener") ||
+      (value.label != null && typeof value.label !== "string")
+    )
+      throw Error("Invalid recorded socket counterparty.");
+    return;
+  }
+  if (value.kind === "label") {
+    if (typeof value.label !== "string" || !value.label)
+      throw Error("Invalid recorded socket counterparty.");
+    return;
+  }
+  throw Error("Invalid recorded socket counterparty.");
+}
+function validateTcp(value: unknown) {
+  if (value === undefined) return;
+  if (!object(value)) throw Error("Invalid recorded TCP values.");
+  for (const [key, item] of Object.entries(value)) {
+    if (key === "ca_state") {
+      if (item != null && (typeof item !== "string" || !CA_STATES.has(item)))
+        throw Error("Invalid recorded TCP values.");
+    } else if (!numericTree(item)) {
+      throw Error("Invalid recorded TCP values.");
+    }
+  }
+}
 function sample(value: unknown) {
   if (value === undefined) return;
   if (!object(value) || typeof value.available !== "boolean")
@@ -100,11 +140,8 @@ function sample(value: unknown) {
           "fd inode rmem_alloc rcvbuf wmem_alloc wmem_queued sndbuf drops rx_queue tx_queue rx_fill_pct tx_fill_pct accept_fill_pct drops_delta",
           "local remote path",
         );
-        if (
-          row.tcp !== undefined &&
-          (!object(row.tcp) || !numericTree(row.tcp))
-        )
-          throw Error("Invalid recorded TCP values.");
+        validateCounterparty(row.counterparty);
+        validateTcp(row.tcp);
       }
     }
   }
@@ -139,7 +176,7 @@ function view(value: unknown, live: boolean): LiveResponse {
   for (const thread of value.threads)
     fields(
       thread as Record<string, unknown>,
-      "tid cpu generation last_sample last_ran wake_ms cpu_pct system_pct run_delay_pct switches_per_s major_faults_per_s read_bps write_bps",
+      "tid cpu generation last_sample last_ran wake_ms cpu_pct user_pct system_pct run_delay_pct switches_per_s major_faults_per_s read_bps write_bps",
       "name group state wchan",
       "stale",
     );
@@ -165,13 +202,34 @@ function view(value: unknown, live: boolean): LiveResponse {
       typeof value.process.command !== "string")
   )
     throw Error("Invalid recorded process details.");
-  if (object(value.process))
+  if (object(value.process)) {
     fields(
       value.process,
-      "pid started_at parent_pid uid euid gid egid",
-      "session command executable working_directory cpus_allowed",
-      "exe_deleted exe_hidden cwd_hidden command_truncated executable_truncated working_directory_truncated cpus_truncated",
+      "pid started_at parent_pid uid euid gid egid oom_score_adj",
+      "session command executable working_directory cpus_allowed cap_effective",
+      "no_new_privs exe_deleted exe_hidden cwd_hidden command_truncated executable_truncated working_directory_truncated cpus_truncated",
     );
+    const seccomp = value.process.seccomp;
+    if (
+      seccomp != null &&
+      (typeof seccomp !== "string" || !SECCOMP_MODES.has(seccomp))
+    )
+      throw Error("Invalid recorded process seccomp mode.");
+    const parent = value.process.parent_target;
+    if (
+      parent != null &&
+      (!object(parent) ||
+        typeof parent.key !== "string" ||
+        !parent.key ||
+        typeof parent.host !== "string" ||
+        !parent.host ||
+        typeof parent.id !== "string" ||
+        !parent.id ||
+        !number(parent.pid) ||
+        parent.pid < 0)
+    )
+      throw Error("Invalid recorded parent target.");
+  }
   if (
     value.exit != null &&
     (!object(value.exit) ||

@@ -370,3 +370,60 @@ test("QA-098 a held map keeps its layout across a new layout of the same process
   await settle();
   expect(heapBar()).toContain("12.0 KiB");
 });
+
+test("memory-map diff shows grown and added regions, zooms to selection, and resets baseline", async () => {
+  const { rerender } = render(
+    <Harness live={processView({ heap: 1 << 20 })} />,
+  );
+  await settle();
+  expect(byId("memory-diff-empty").textContent).toContain("Baseline is set");
+
+  // Second layout: heap grew by 2 MiB and a new anonymous arena appeared.
+  const second = processView({
+    seq: 2,
+    updated: NOW + 30,
+    heap: 3 << 20,
+  });
+  server = {
+    ...server,
+    regions: [
+      ...(server.regions ?? []),
+      region(0x7f1000000000, 4 << 20, "anonymous", "rw-p", ""),
+    ],
+  };
+  rerender(<Harness live={second} />);
+  await settle();
+
+  const rows = byId("memory-diff-rows");
+  expect(rows.textContent).toContain("[anonymous] @ 0x7f1000000000");
+  expect(rows.textContent).toContain("+4.0 MiB");
+  expect(rows.textContent).toContain("[heap]");
+  expect(rows.textContent).toContain("+2.0 MiB");
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Zoom into [anonymous] @ 0x7f1000000000",
+    }),
+  );
+  expect(byId("memory-zoom-name").textContent).toContain("[anonymous]");
+
+  // Resetting baseline makes the current layout the new reference point.
+  fireEvent.click(screen.getByRole("button", { name: "Reset baseline" }));
+  expect(byId("memory-diff-empty").textContent).toContain("Baseline is set");
+
+  // Switching to Since previous still shows the diff against layout 1.
+  fireEvent.click(screen.getByRole("button", { name: "Since previous" }));
+  expect(byId("memory-diff-rows").textContent).toContain("[heap]");
+
+  // A truncated layout reports incomplete status instead of false removals
+  // and disables Reset baseline.
+  const truncated = processView({ seq: 3, updated: NOW + 60, heap: 3 << 20 });
+  server = { ...server, flags: { regions_truncated: true } };
+  rerender(<Harness live={truncated} />);
+  await settle();
+  expect(byId("memory-diff-empty").textContent).toContain("unavailable");
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Reset baseline" })
+      .disabled,
+  ).toBe(true);
+});

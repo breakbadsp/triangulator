@@ -98,3 +98,11 @@ prefix = "misc-"
 # host = "app-host"
 # id = "orders-api"
 # replay_interval_s = 2
+
+# Optional friendly names for unmonitored or remote TCP/UDP peers in the
+# dashboard's socket table and findings. Keys must be quoted IPv4 "ip:port"
+# or IPv6 "[ip]:port" with port 1..65535; IPv4-mapped IPv6 normalizes to IPv4.
+# At most 256 entries, labels 1..64 printable bytes.
+# [endpoints]
+# "10.0.0.5:5432" = "orders-db"
+# "[::1]:6379" = "local-redis"

@@ -16,7 +16,7 @@ import { useReadout } from "../hooks/useReadout";
 import { Help, HelpEnabled } from "../help/Help";
 import { type HelpTopicId } from "../help/topics";
 import { watchLine } from "../lib/assess/watch";
-import { bytes, clock, date, num, pct, perSec } from "../lib/format";
+import { bytes, clock, date, isNum, num, pct, perSec } from "../lib/format";
 import { GRAPH_THRESHOLDS } from "../lib/graphAnalysis";
 import type { Series } from "../lib/series";
 import type { SelectedThread } from "../lib/threadView";
@@ -28,6 +28,7 @@ import {
   stateColor,
   stateLabels,
 } from "../lib/threads";
+import { wchanHint } from "../lib/wchan";
 import { Mix, mixRows, StatePill } from "./ThreadTable";
 import { TimeChart } from "./TimeChart";
 
@@ -53,6 +54,8 @@ interface HistoryRequest {
 interface HistoryPoint {
   t: number;
   cpu: number | null;
+  user: number | null;
+  sys: number | null;
   rd: number | null;
   rb: number | null;
   wb: number | null;
@@ -66,6 +69,21 @@ type HistoryResult =
     }
   | { error: string };
 
+function cpuBreakdown(sample: {
+  cpu_pct?: number | null;
+  user_pct?: number | null;
+  system_pct?: number | null;
+}) {
+  if (isNum(sample.user_pct) && isNum(sample.system_pct))
+    return { user: sample.user_pct, sys: sample.system_pct };
+  if (isNum(sample.cpu_pct) && isNum(sample.system_pct))
+    return {
+      user: Math.max(0, sample.cpu_pct - sample.system_pct),
+      sys: sample.system_pct,
+    };
+  return null;
+}
+
 function historyPoints(rows: readonly HistoryRow[]): HistoryPoint[] {
   return rows.map((item) => {
     const counts = item.sample_counts,
@@ -76,6 +94,8 @@ function historyPoints(rows: readonly HistoryRow[]): HistoryPoint[] {
     return {
       t: item.ts,
       cpu: item.cpu_pct,
+      user: item.user_pct ?? null,
+      sys: item.system_pct ?? null,
       rd: item.run_delay_pct,
       rb: item.read_bps,
       wb: item.write_bps,
@@ -279,6 +299,9 @@ function History({
     },
   };
   const data = current && "rows" in current ? current : null;
+  const hasCpuSplit =
+    data?.points.some((point) => isNum(point.user) || isNum(point.sys)) ??
+    false;
   const empty = "No stored summaries in this range yet.";
   const seen = new Set(data?.points.flatMap((point) => Object.keys(point.s)));
   const selection = `${String(request?.seq)}|${String(range)}|${from}|${to}`;
@@ -388,21 +411,66 @@ function History({
                 id="history-cpu"
                 topic="cpu"
                 points={data.points}
-                series={[
-                  {
-                    label: "CPU",
-                    color: "var(--series-1)",
-                    get: (point: HistoryPoint) => point.cpu,
-                  },
-                ]}
+                series={
+                  hasCpuSplit
+                    ? [
+                        {
+                          label: "CPU",
+                          color: "var(--series-1)",
+                          get: (point: HistoryPoint) => point.cpu,
+                        },
+                        {
+                          label: "User",
+                          color: "var(--s-sleep)",
+                          get: (point: HistoryPoint) => point.user,
+                        },
+                        {
+                          label: "System",
+                          color: "var(--s-kernel)",
+                          get: (point: HistoryPoint) => point.sys,
+                        },
+                      ]
+                    : [
+                        {
+                          label: "CPU",
+                          color: "var(--series-1)",
+                          get: (point: HistoryPoint) => point.cpu,
+                        },
+                      ]
+                }
                 format={pct}
                 yUnit="%"
                 thresholds={GRAPH_THRESHOLDS.threadCpu}
-                severityStroke
+                severityStroke={!hasCpuSplit}
                 height={130}
                 minMax={5}
                 empty={empty}
               />
+              {hasCpuSplit && (
+                <div className="legend">
+                  <span>
+                    <i
+                      className="sw line"
+                      style={{ background: "var(--series-1)" }}
+                    />
+                    Total CPU
+                  </span>
+                  <span>
+                    <i
+                      className="sw line"
+                      style={{ background: "var(--s-sleep)" }}
+                    />
+                    User
+                  </span>
+                  <span>
+                    <i
+                      className="sw line"
+                      style={{ background: "var(--s-kernel)" }}
+                    />
+                    System
+                  </span>
+                </div>
+              )}
               <HistoryHeading>Run delay</HistoryHeading>
               <HistoryGraph
                 request={request}
@@ -529,41 +597,69 @@ function History({
                   topic={readout?.topic ?? "history"}
                   readout={readout ?? undefined}
                 >
-                  {(data?.rows ?? []).map((item) => (
-                    <tr key={item.ts} onMouseLeave={clear}>
-                      {(
-                        [
-                          ["Time", "history", date(item.ts)],
-                          ["CPU", "cpu", pct(item.cpu_pct)],
-                          ["Run delay", "delay", pct(item.run_delay_pct)],
-                          ["Read/s", "sysio", bytes(item.read_bps)],
-                          ["Write/s", "sysio", bytes(item.write_bps)],
+                  {(data?.rows ?? []).map((item) => {
+                    const split = cpuBreakdown(item);
+                    const cpuText = split
+                      ? `${pct(item.cpu_pct)} (u ${pct(split.user)} · s ${pct(split.sys)})`
+                      : pct(item.cpu_pct);
+                    return (
+                      <tr key={item.ts} onMouseLeave={clear}>
+                        {(
                           [
-                            "Samples",
-                            "samples",
-                            `${String(item.samples)}/${item.expected_samples.toFixed(1)}${item.valid ? "" : " · insufficient"}`,
-                          ],
-                        ] as const
-                      ).map(([column, topic, value], index) => (
+                            ["Time", "history", date(item.ts), null],
+                            [
+                              "CPU",
+                              "cpu",
+                              cpuText,
+                              split
+                                ? `user ${pct(split.user)} · sys ${pct(split.sys)}`
+                                : null,
+                            ],
+                            [
+                              "Run delay",
+                              "delay",
+                              pct(item.run_delay_pct),
+                              null,
+                            ],
+                            ["Read/s", "sysio", bytes(item.read_bps), null],
+                            ["Write/s", "sysio", bytes(item.write_bps), null],
+                            [
+                              "Samples",
+                              "samples",
+                              `${String(item.samples)}/${item.expected_samples.toFixed(1)}${item.valid ? "" : " · insufficient"}`,
+                              null,
+                            ],
+                          ] as const
+                        ).map(([column, topic, value, sub], index) => (
+                          <td
+                            key={column}
+                            className={
+                              index > 0 && index < 5 ? "num" : undefined
+                            }
+                            onMouseMove={(event) => {
+                              historyCell(event, item, column, topic, value);
+                            }}
+                          >
+                            {sub ? (
+                              <>
+                                <span>{pct(item.cpu_pct)}</span>
+                                <small>{sub}</small>
+                              </>
+                            ) : (
+                              value
+                            )}
+                          </td>
+                        ))}
                         <td
-                          key={column}
-                          className={index > 0 && index < 5 ? "num" : undefined}
                           onMouseMove={(event) => {
-                            historyCell(event, item, column, topic, value);
+                            historyCell(event, item, "mix", "mix", "");
                           }}
                         >
-                          {value}
+                          <Mix counts={item.sample_counts} />
                         </td>
-                      ))}
-                      <td
-                        onMouseMove={(event) => {
-                          historyCell(event, item, "mix", "mix", "");
-                        }}
-                      >
-                        <Mix counts={item.sample_counts} />
-                      </td>
-                    </tr>
-                  ))}
+                      </tr>
+                    );
+                  })}
                 </Help>
               </table>
             </div>
@@ -640,13 +736,22 @@ export function ThreadDrawer({
         )
       : undefined;
   const watch = thread && view ? watchLine(thread, view.health) : null;
-  const tiles: [string, HelpTopicId, string][] = thread
+  const threadSplit = thread ? cpuBreakdown(thread) : null;
+  const tiles: [string, HelpTopicId, string, string?][] = thread
     ? [
         ...TILES.filter(([, , field]) => (thread[field] ?? 0) > 0).map(
-          ([label, topic, field, format]): [string, HelpTopicId, string] => [
+          ([label, topic, field, format]): [
+            string,
+            HelpTopicId,
+            string,
+            string?,
+          ] => [
             label,
             topic,
             format(thread[field]),
+            field === "cpu_pct" && threadSplit
+              ? `user ${pct(threadSplit.user)} · sys ${pct(threadSplit.sys)}`
+              : undefined,
           ],
         ),
         ...(isIdle(thread)
@@ -655,13 +760,14 @@ export function ThreadDrawer({
                 "Activity",
                 "active",
                 (recorded ? null : idleFor(thread, series)) || "idle",
-              ] as [string, HelpTopicId, string],
+              ] as [string, HelpTopicId, string, string?],
             ]
           : []),
         ["Last core", "cores", "#" + String(thread.cpu)],
         ["Last sample", "health", clock(thread.last_sample ?? 0)],
       ]
     : [];
+  const threadWchanHint = wchanHint(thread?.wchan);
   const points =
     selected &&
     selected.session === series.session &&
@@ -744,6 +850,12 @@ export function ThreadDrawer({
                       <>
                         <span className="muted"> in </span>
                         <code>{thread.wchan}</code>
+                        {threadWchanHint && (
+                          <span className="muted wchan-hint">
+                            {" "}
+                            ({threadWchanHint})
+                          </span>
+                        )}
                       </>
                     )}
                     <span className="muted"> · last 10 s: </span>
@@ -754,10 +866,11 @@ export function ThreadDrawer({
               )}
             </div>
             <div id="drawer-tiles" className="mini-tiles">
-              {tiles.map(([label, , value]) => (
+              {tiles.map(([label, , value, sub]) => (
                 <div key={label}>
                   <div className="k">{label}</div>
                   <div className="v">{value}</div>
+                  {sub && <div className="sub">{sub}</div>}
                 </div>
               ))}
             </div>

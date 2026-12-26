@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <expected>
@@ -34,6 +35,18 @@ struct GroupRule
 {
   std::string name_;
   std::string prefix_;
+};
+
+// Limits of [endpoints] peer labels in collector.toml.
+inline constexpr std::size_t kMaxEndpointLabels = 256;
+inline constexpr std::size_t kEndpointLabelMaxBytes = 64;
+
+struct EndpointLabel
+{
+  std::string endpoint_;
+  std::string label_;
+
+  friend bool operator==(const EndpointLabel&, const EndpointLabel&) = default;
 };
 
 // Limits of the watch rules. Linux thread names are at most 15 bytes, so a
@@ -173,6 +186,8 @@ struct Config
   // [[watch]] rules. Rules saved from the dashboard replace them (see
   // WatchSettings in watch.hpp).
   std::vector<WatchRule> watches_;
+  // [endpoints] friendly labels for unmonitored or remote ip:port peers.
+  std::vector<EndpointLabel> endpoint_labels_;
   std::int64_t max_live_samples_ = 1'000'000;
   std::int64_t max_targets_ = 8;
   // Target changes from a non-loopback dashboard client. Off by default:
@@ -233,6 +248,157 @@ struct Config
     }
   }
   return std::nullopt;
+}
+
+// Canonical "ip:port" or "[ipv6]:port", normalizing IPv4-mapped IPv6
+// addresses to IPv4 consistently with AppendEndpoint. Port must be 1..65535.
+[[nodiscard]] inline std::optional<std::string> NormalizeEndpoint(
+    std::string_view p_text)
+{
+  if (p_text.empty() || p_text.find('\0') != std::string_view::npos)
+  {
+    return std::nullopt;
+  }
+  std::string_view host;
+  std::string_view port_text;
+  bool bracketed = false;
+  if (p_text.front() == '[')
+  {
+    bracketed = true;
+    const auto close = p_text.find(']');
+    if (close == std::string_view::npos || close + 2 >= p_text.size() ||
+        p_text[close + 1] != ':')
+    {
+      return std::nullopt;
+    }
+    host = p_text.substr(1, close - 1);
+    port_text = p_text.substr(close + 2);
+  }
+  else
+  {
+    const auto colon = p_text.find(':');
+    if (colon == std::string_view::npos ||
+        p_text.find(':', colon + 1) != std::string_view::npos)
+    {
+      return std::nullopt;
+    }
+    host = p_text.substr(0, colon);
+    port_text = p_text.substr(colon + 1);
+  }
+  if (host.empty() || port_text.empty() || port_text.front() == '0')
+  {
+    return std::nullopt;
+  }
+  std::uint32_t port = 0;
+  const auto parsed = std::from_chars(
+      port_text.data(), port_text.data() + port_text.size(), port);
+  if (parsed.ec != std::errc{} ||
+      parsed.ptr != port_text.data() + port_text.size() || port == 0 ||
+      port > 65535)
+  {
+    return std::nullopt;
+  }
+  const std::string host_copy{host};
+  std::array<std::uint8_t, 16> address{};
+  std::array<char, INET6_ADDRSTRLEN> buffer{};
+  if (bracketed)
+  {
+    if (::inet_pton(AF_INET6, host_copy.c_str(), address.data()) != 1)
+    {
+      return std::nullopt;
+    }
+    constexpr std::array<std::uint8_t, 12> kMapped{0, 0, 0, 0, 0,    0,
+                                                   0, 0, 0, 0, 0xff, 0xff};
+    const bool mapped =
+        std::equal(kMapped.begin(), kMapped.end(), address.begin());
+    if (mapped)
+    {
+      if (::inet_ntop(AF_INET, address.data() + 12, buffer.data(),
+                      static_cast<socklen_t>(buffer.size())) == nullptr)
+      {
+        return std::nullopt;
+      }
+      return std::format("{}:{}", buffer.data(), port);
+    }
+    if (::inet_ntop(AF_INET6, address.data(), buffer.data(),
+                    static_cast<socklen_t>(buffer.size())) == nullptr)
+    {
+      return std::nullopt;
+    }
+    return std::format("[{}]:{}", buffer.data(), port);
+  }
+  if (::inet_pton(AF_INET, host_copy.c_str(), address.data()) != 1 ||
+      ::inet_ntop(AF_INET, address.data(), buffer.data(),
+                  static_cast<socklen_t>(buffer.size())) == nullptr)
+  {
+    return std::nullopt;
+  }
+  return std::format("{}:{}", buffer.data(), port);
+}
+
+// Validated UTF-8 label: non-empty, <= kEndpointLabelMaxBytes, not all
+// whitespace, and free of C0/DEL/C1 control and Unicode bidi characters.
+[[nodiscard]] inline bool ValidEndpointLabel(std::string_view p_text) noexcept
+{
+  if (p_text.empty() || p_text.size() > kEndpointLabelMaxBytes)
+  {
+    return false;
+  }
+  bool has_visible = false;
+  for (std::size_t index = 0; index < p_text.size();)
+  {
+    const auto length = Utf8SequenceLength(p_text, index);
+    if (length == 0)
+    {
+      return false;
+    }
+    std::uint32_t code = 0;
+    const auto first = static_cast<unsigned char>(p_text[index]);
+    if (length == 1)
+    {
+      code = first;
+    }
+    else if (length == 2)
+    {
+      code = (static_cast<std::uint32_t>(first & 0x1F) << 6) |
+             static_cast<std::uint32_t>(
+                 static_cast<unsigned char>(p_text[index + 1]) & 0x3F);
+    }
+    else if (length == 3)
+    {
+      code = (static_cast<std::uint32_t>(first & 0x0F) << 12) |
+             (static_cast<std::uint32_t>(
+                  static_cast<unsigned char>(p_text[index + 1]) & 0x3F)
+              << 6) |
+             static_cast<std::uint32_t>(
+                 static_cast<unsigned char>(p_text[index + 2]) & 0x3F);
+    }
+    else
+    {
+      code = (static_cast<std::uint32_t>(first & 0x07) << 18) |
+             (static_cast<std::uint32_t>(
+                  static_cast<unsigned char>(p_text[index + 1]) & 0x3F)
+              << 12) |
+             (static_cast<std::uint32_t>(
+                  static_cast<unsigned char>(p_text[index + 2]) & 0x3F)
+              << 6) |
+             static_cast<std::uint32_t>(
+                 static_cast<unsigned char>(p_text[index + 3]) & 0x3F);
+    }
+    if (code < 0x20 || code == 0x7F || (code >= 0x80 && code <= 0x9F) ||
+        code == 0x061C || (code >= 0x200E && code <= 0x200F) ||
+        (code >= 0x202A && code <= 0x202E) ||
+        (code >= 0x2066 && code <= 0x2069))
+    {
+      return false;
+    }
+    if (code != ' ' && code != 0x00A0 && code != 0x3000)
+    {
+      has_visible = true;
+    }
+    index += length;
+  }
+  return has_visible;
 }
 
 namespace detail
@@ -485,6 +651,49 @@ namespace detail
     }
     config.watches_ = std::move(*rules);
   }
+  if (const auto* endpoints = root.Find("endpoints"))
+  {
+    if (!endpoints->IsObject())
+    {
+      return std::unexpected(
+          "endpoints must be a table mapping \"ip:port\" to a label");
+    }
+    const auto& entries = endpoints->AsObject();
+    if (entries.size() > kMaxEndpointLabels)
+    {
+      return std::unexpected(
+          std::format("too many endpoint labels ({}); at most {} are allowed",
+                      entries.size(), kMaxEndpointLabels));
+    }
+    for (const auto& [endpoint, label] : entries)
+    {
+      const auto normalized = NormalizeEndpoint(endpoint);
+      if (!normalized)
+      {
+        return std::unexpected(std::format(
+            "endpoints: '{}' must be an IPv4 ip:port or IPv6 [ip]:port "
+            "with port 1..65535",
+            endpoint));
+      }
+      if (!label.IsString() || !ValidEndpointLabel(label.AsString()))
+      {
+        return std::unexpected(std::format(
+            "endpoints: label for '{}' must be printable UTF-8 text of 1 to "
+            "{} bytes",
+            endpoint, kEndpointLabelMaxBytes));
+      }
+      if (std::ranges::any_of(config.endpoint_labels_,
+                              [&](const EndpointLabel& p_item)
+                              {
+                                return p_item.endpoint_ == *normalized;
+                              }))
+      {
+        return std::unexpected(
+            std::format("endpoints: duplicate endpoint '{}'", *normalized));
+      }
+      config.endpoint_labels_.push_back({*normalized, label.AsString()});
+    }
+  }
   if (const auto* sampler_ip = root.Find("sampler_ip");
       sampler_ip != nullptr &&
       !(sampler_ip->IsString() && sampler_ip->AsString().empty()))
@@ -535,7 +744,7 @@ namespace detail
                          .lexically_normal()
                          .string();
   return config;
-}
+}  // namespace std::expected
 
 [[nodiscard]] inline std::expected<Config, std::string> LoadConfig(
     const std::filesystem::path& p_path)

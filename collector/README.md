@@ -167,6 +167,29 @@ for the first instance, `orders-api.2` for a second one at the same time.
 Use 0 to disable recording for that target, or 0.5..60 seconds. Other targets
 use the global interval. Restart the collector after a configuration change.
 
+### Endpoint labels
+
+In `collector.toml`, add an `[endpoints]` table to attach friendly names to
+unmonitored or remote TCP/UDP peers in `/api/live`, the Fullest sockets table,
+and socket assessment findings:
+
+```toml
+[endpoints]
+"10.0.0.5:5432" = "orders-db"
+"[::1]:6379" = "local-redis"
+```
+
+Keys must be quoted IPv4 `ip:port` or IPv6 `[ip]:port` with port `1..65535`
+(IPv4-mapped IPv6 addresses normalize to IPv4). Up to 256 unique endpoints are
+allowed, with printable UTF-8 labels of 1 to 64 bytes. When a socket connects to
+another monitored target, the collector resolves the target directly by reverse
+4-tuple (scoping loopback and own-address connections to the same host) or by
+matching a monitored TCP `LISTEN` socket whose host owns the destination IP, and
+still attaches any configured label. Listeners share the same 24-socket budget
+as active sockets ranked by queue fullness, so an idle listener on a peer with
+more than 24 busy sockets may not appear in its top-24 list for listener
+fallback.
+
 Watch rules saved from the dashboard are independent for each target. Files
 use `data_dir/watch-rules/<hex-key>.json`, where the key is the UTF-8 bytes of
 `host/id`, encoded as hexadecimal. The one `default` target that keeps

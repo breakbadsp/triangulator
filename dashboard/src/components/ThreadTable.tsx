@@ -23,6 +23,7 @@ import {
   threadLabel,
   type TipRow,
 } from "../lib/threads";
+import { wchanHint } from "../lib/wchan";
 import { CpuSparkline } from "./Sparkline";
 import { useReadout } from "../hooks/useReadout";
 
@@ -474,6 +475,16 @@ export function ThreadTable({
                     </td>
                   );
                 };
+                const hint = wchanHint(thread.wchan);
+                const cpuSplit =
+                  isNum(thread.user_pct) && isNum(thread.system_pct)
+                    ? { user: thread.user_pct, sys: thread.system_pct }
+                    : isNum(thread.cpu_pct) && isNum(thread.system_pct)
+                      ? {
+                          user: Math.max(0, thread.cpu_pct - thread.system_pct),
+                          sys: thread.system_pct,
+                        }
+                      : null;
                 return (
                   <tr
                     key={`${String(thread.tid)}:${String(thread.generation)}`}
@@ -506,22 +517,36 @@ export function ThreadTable({
                     {cell(group, thread.group ?? "")}
                     <td
                       onMouseMove={(event) => {
+                        const stateText =
+                          (stateLabels[thread.state ?? ""] ??
+                            thread.state ??
+                            "") + (thread.wchan ? " · " + thread.wchan : "");
                         cellHelp(
                           event,
                           thread,
                           state,
-                          (stateLabels[thread.state ?? ""] ??
-                            thread.state ??
-                            "") + (thread.wchan ? " · " + thread.wchan : ""),
+                          stateText,
                           thread.state && isHelpTopicId(thread.state)
                             ? thread.state
                             : "states",
+                          hint
+                            ? [
+                                {
+                                  color: "",
+                                  value: stateText,
+                                  label: state.label,
+                                },
+                                { color: "", value: hint, label: "Wait" },
+                              ]
+                            : undefined,
                         );
                       }}
                     >
                       <StatePill thread={thread} />
                       {thread.wchan && (
-                        <span className="wchan">{thread.wchan}</span>
+                        <span className="wchan" title={hint ?? undefined}>
+                          {thread.wchan}
+                        </span>
                       )}
                     </td>
                     <td
@@ -569,7 +594,27 @@ export function ThreadTable({
                         <td
                           className="num"
                           onMouseMove={(event) => {
-                            cellHelp(event, thread, cpu, pct(thread.cpu_pct));
+                            cellHelp(
+                              event,
+                              thread,
+                              cpu,
+                              pct(thread.cpu_pct),
+                              cpu.topic,
+                              cpuSplit
+                                ? [
+                                    {
+                                      color: "",
+                                      value: pct(thread.cpu_pct),
+                                      label: "CPU",
+                                    },
+                                    {
+                                      color: "",
+                                      value: `${pct(cpuSplit.user)} user · ${pct(cpuSplit.sys)} sys`,
+                                      label: "Split",
+                                    },
+                                  ]
+                                : undefined,
+                            );
                           }}
                         >
                           <div className="cpu-cell">
@@ -577,7 +622,14 @@ export function ThreadTable({
                               className="spark"
                               samples={series.cpu.get(thread.tid) ?? noSamples}
                             />
-                            <span>{pct(thread.cpu_pct)}</span>
+                            <div>
+                              <span>{pct(thread.cpu_pct)}</span>
+                              {cpuSplit && (thread.cpu_pct ?? 0) >= 1 && (
+                                <small className="cpu-split">
+                                  u {pct(cpuSplit.user)} · s {pct(cpuSplit.sys)}
+                                </small>
+                              )}
+                            </div>
                           </div>
                         </td>
                         {rateCell(delay, thread.run_delay_pct, pct)}

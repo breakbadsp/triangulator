@@ -22,7 +22,7 @@ import {
   type ResourcePoint,
 } from "../lib/assess/memory";
 import { wantsFold, type Finding } from "../lib/findings";
-import { isNum, memoryBytes, signed } from "../lib/format";
+import { duration, isNum, memoryBytes, signed } from "../lib/format";
 import {
   formatCompactTime,
   memoryZoomDescriptor,
@@ -34,9 +34,11 @@ import {
   displaySpan,
   hex,
   kindColor,
+  layoutComplete,
   memoryCharts,
   memoryFacts,
   memoryGrid,
+  memoryLayoutDiff,
   memoryLimits,
   memoryMapItems,
   memoryModel,
@@ -136,7 +138,14 @@ export function MemoryMap({
               key={memory.key}
               topic="memmap"
               as="div"
-              sources={["amap", "memkinds", "memlimits", "rss", "vmsize"]}
+              sources={[
+                "amap",
+                "memdiff",
+                "memkinds",
+                "memlimits",
+                "rss",
+                "vmsize",
+              ]}
             >
               <h2>Memory map</h2>
             </Help>
@@ -375,25 +384,219 @@ function MemoryZoomArea({
 }) {
   const stamp = m.updated ?? now;
   return (
-    <div className="grid g-mem">
-      <AddressMap
+    <>
+      <div className="grid g-mem">
+        <AddressMap
+          model={model}
+          selected={memory.selected}
+          now={now}
+          stamp={stamp}
+          onSelect={(row) => {
+            dispatch({ type: "select", row });
+          }}
+        />
+        <Zoom
+          m={m}
+          memory={memory}
+          model={model}
+          stamp={stamp}
+          regionsOpen={regionsOpen}
+          onRegionsOpen={onRegionsOpen}
+          onInspectGraph={onInspectGraph}
+        />
+      </div>
+      <MemoryDiffCard
+        memory={memory}
         model={model}
-        selected={memory.selected}
-        now={now}
-        stamp={stamp}
         onSelect={(row) => {
           dispatch({ type: "select", row });
         }}
+        onResetBaseline={() => {
+          dispatch({ type: "resetBaseline" });
+        }}
       />
-      <Zoom
-        m={m}
-        memory={memory}
-        model={model}
-        stamp={stamp}
-        regionsOpen={regionsOpen}
-        onRegionsOpen={onRegionsOpen}
-        onInspectGraph={onInspectGraph}
-      />
+    </>
+  );
+}
+
+const DIFF_STATUS_LABEL = {
+  added: "added",
+  grew: "grew",
+  shrank: "shrank",
+  removed: "removed",
+  vmas: "VMAs",
+} as const;
+
+function MemoryDiffCard({
+  memory,
+  model,
+  onSelect,
+  onResetBaseline,
+}: {
+  memory: MemoryState;
+  model: Model;
+  onSelect: (row: string) => void;
+  onResetBaseline: () => void;
+}) {
+  const [compare, setCompare] = useState<"baseline" | "previous">("baseline");
+  const reference = compare === "previous" ? memory.previous : memory.baseline;
+  const diff = useMemo(
+    () =>
+      memoryLayoutDiff(model.layout, reference, memory.live?.comm, model.bars),
+    [model.layout, reference, memory.live?.comm, model.bars],
+  );
+  if (!model.layout) return null;
+  const complete = layoutComplete(model.layout);
+  const summaryParts =
+    diff.kind === "diff"
+      ? [
+          `Net ${signed(diff.netDelta)}${diff.elapsedS !== null ? ` over ${duration(diff.elapsedS)}` : ""}`,
+          diff.grewCount ? `${String(diff.grewCount)} grew` : "",
+          diff.addedCount ? `${String(diff.addedCount)} added` : "",
+          diff.shrankCount ? `${String(diff.shrankCount)} shrank` : "",
+          diff.removedCount ? `${String(diff.removedCount)} removed` : "",
+        ].filter(Boolean)
+      : [];
+  return (
+    <div id="memory-diff" className="card" style={{ marginTop: 14 }}>
+      <div className="card-head">
+        <div>
+          <h3>Mapping changes (what grew?)</h3>
+          <p>
+            Virtual address space changes across layouts.{" "}
+            {summaryParts.length > 0 && (
+              <span>{summaryParts.join(" · ")}.</span>
+            )}
+          </p>
+        </div>
+        <div className="card-head-actions">
+          <div className="seg" role="group" aria-label="Memory diff reference">
+            <button
+              type="button"
+              aria-pressed={compare === "baseline"}
+              onClick={() => {
+                setCompare("baseline");
+              }}
+            >
+              Since baseline
+            </button>
+            <button
+              type="button"
+              aria-pressed={compare === "previous"}
+              onClick={() => {
+                setCompare("previous");
+              }}
+            >
+              Since previous
+            </button>
+          </div>
+          <button
+            type="button"
+            className="graph-inspect-btn"
+            disabled={!complete}
+            onClick={onResetBaseline}
+          >
+            Reset baseline
+          </button>
+        </div>
+      </div>
+      {diff.kind === "incomplete" ? (
+        <p id="memory-diff-empty" className="muted" style={{ fontSize: 13 }}>
+          {diff.reason}
+        </p>
+      ) : diff.kind === "waiting" ? (
+        <p id="memory-diff-empty" className="muted" style={{ fontSize: 13 }}>
+          {!complete
+            ? "Mapping diff is unavailable while the current layout is truncated, partial, or hidden."
+            : compare === "previous"
+              ? "Waiting for a second memory-map layout to compare against the previous snapshot."
+              : "Baseline is set to the current layout. Waiting for the next layout snapshot to show changes."}
+        </p>
+      ) : diff.entries.length === 0 ? (
+        <p id="memory-diff-empty" className="muted" style={{ fontSize: 13 }}>
+          No mapping size or VMA changes between the selected snapshots.
+        </p>
+      ) : (
+        <div className="table-wrap" style={{ maxHeight: 280 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>Mapping</th>
+                <th>Status</th>
+                <th className="num">Change</th>
+                <th className="num">Before → after</th>
+                <th className="num">VMAs</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody id="memory-diff-rows">
+              {diff.entries.slice(0, 30).map((entry) => (
+                <tr key={entry.key}>
+                  <td title={entry.detail}>
+                    <span className="diff-kind">
+                      <i
+                        className="sw"
+                        style={{ background: kindColor(entry.cat) }}
+                      />
+                      <span className="mono">{entry.label}</span>
+                    </span>
+                  </td>
+                  <td>
+                    <span
+                      className={
+                        "diff-badge " +
+                        (entry.status === "grew" || entry.status === "added"
+                          ? "grew"
+                          : entry.status === "shrank" ||
+                              entry.status === "removed"
+                            ? "shrank"
+                            : "")
+                      }
+                    >
+                      {DIFF_STATUS_LABEL[entry.status]}
+                    </span>
+                  </td>
+                  <td
+                    className={
+                      "num mono" +
+                      (entry.deltaBytes > 0
+                        ? " diff-pos"
+                        : entry.deltaBytes < 0
+                          ? " diff-neg"
+                          : "")
+                    }
+                  >
+                    {entry.deltaBytes === 0 ? "0 B" : signed(entry.deltaBytes)}
+                  </td>
+                  <td className="num mono">
+                    {memoryBytes(entry.beforeBytes)} →{" "}
+                    {memoryBytes(entry.afterBytes)}
+                  </td>
+                  <td className="num mono">
+                    {entry.deltaVmas === 0
+                      ? String(entry.afterVmas)
+                      : `${String(entry.afterVmas)} (${entry.deltaVmas > 0 ? "+" : ""}${String(entry.deltaVmas)})`}
+                  </td>
+                  <td className="num">
+                    {entry.barKey && (
+                      <button
+                        type="button"
+                        className="graph-inspect-btn"
+                        aria-label={`Zoom into ${entry.label}`}
+                        onClick={() => {
+                          if (entry.barKey) onSelect(entry.barKey);
+                        }}
+                      >
+                        Zoom
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

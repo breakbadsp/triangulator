@@ -515,6 +515,7 @@ class Monitor
                p_scale / elapsed;
       };
       std::optional<double> cpu_pct;
+      std::optional<double> user_pct;
       std::optional<double> system_pct;
       if (elapsed > 0)
       {
@@ -524,6 +525,7 @@ class Monitor
                  static_cast<double>(config_.clock_ticks_) / elapsed * 100;
         };
         cpu_pct = ticks_to_pct(Delta(CpuTicks(current), CpuTicks(previous)));
+        user_pct = ticks_to_pct(Delta(current.utime_, previous.utime_));
         system_pct = ticks_to_pct(Delta(current.stime_, previous.stime_));
       }
       std::optional<double> run_delay;
@@ -550,6 +552,7 @@ class Monitor
           {"wchan", current.wchan_.View()},
           {"cpu", current.processor_},
           {"cpu_pct", Json(cpu_pct)},
+          {"user_pct", Json(user_pct)},
           {"system_pct", Json(system_pct)},
           {"state_mix", CountsJson(counts)},
           {"run_delay_pct", Json(run_delay)},
@@ -1177,9 +1180,17 @@ class Monitor
     static_cast<void>(fitted);
     if (valid)
     {
-      row.cpu_pct_ = static_cast<double>(
-                         Delta(CpuTicks(last_record), CpuTicks(first_record))) /
-                     static_cast<double>(config_.clock_ticks_) / elapsed * 100;
+      const auto ticks_to_pct = [&](std::int64_t p_ticks)
+      {
+        return static_cast<double>(p_ticks) /
+               static_cast<double>(config_.clock_ticks_) / elapsed * 100;
+      };
+      row.cpu_pct_ =
+          ticks_to_pct(Delta(CpuTicks(last_record), CpuTicks(first_record)));
+      row.user_pct_ =
+          ticks_to_pct(Delta(last_record.utime_, first_record.utime_));
+      row.system_pct_ =
+          ticks_to_pct(Delta(last_record.stime_, first_record.stime_));
       if (!last.fallback_)
       {
         row.run_delay_pct_ =

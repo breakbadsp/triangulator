@@ -342,9 +342,10 @@ const topics = {
   },
   procinfo: {
     title: "Process details",
-    source: "`/proc/PID/cmdline`, `exe`, `cwd`, `stat`, and `status`",
+    source:
+      "`/proc/PID/cmdline`, `exe`, `cwd`, `stat`, `status`, and `oom_score_adj`",
     sourceDetail:
-      "When monitoring starts and every 10 seconds after that, the sampler reads `/proc/PID/cmdline`, the links `/proc/PID/exe` and `/proc/PID/cwd`, fields 4 and 22 of `/proc/PID/stat`, and the Uid, Gid, and Cpus_allowed_list lines of `/proc/PID/status`. The topic of each value names its file.",
+      "When monitoring starts and every 10 seconds after that, the sampler reads `/proc/PID/cmdline`, the links `/proc/PID/exe` and `/proc/PID/cwd`, fields 4 and 22 of `/proc/PID/stat`, `/proc/PID/oom_score_adj`, and the Uid, Gid, Cpus_allowed_list, Seccomp, NoNewPrivs, and CapEff lines of `/proc/PID/status`. The topic of each value names its file.",
   },
   cmdline: {
     title: "Command line",
@@ -372,9 +373,33 @@ const topics = {
   },
   parentpid: {
     title: "Parent process",
-    source: "`/proc/PID/stat`: field 4 (ppid)",
+    source: "`/proc/PID/stat`: field 4 (ppid); collector same-host targets",
     sourceDetail:
-      "Field 4 of `/proc/PID/stat`. Check it yourself: `ps -o ppid= -p PID`.",
+      "Field 4 of `/proc/PID/stat`. When another monitored target on the same host has that PID, the collector links to it in `/api/live`. Check it yourself: `ps -o ppid= -p PID`.",
+  },
+  oomscore: {
+    title: "OOM score adj",
+    source: "`/proc/PID/oom_score_adj`",
+    sourceDetail:
+      "The integer adjustment from -1000 (immune to the OOM killer) to 1000 read from `/proc/PID/oom_score_adj`. Check it yourself: `cat /proc/PID/oom_score_adj`.",
+  },
+  seccomp: {
+    title: "Seccomp",
+    source: "`/proc/PID/status`: Seccomp",
+    sourceDetail:
+      "The Seccomp mode line of `/proc/PID/status`: 0 is off, 1 is strict, and 2 is filter. Check it yourself: `grep ^Seccomp /proc/PID/status`.",
+  },
+  nonewprivs: {
+    title: "No new privileges",
+    source: "`/proc/PID/status`: NoNewPrivs",
+    sourceDetail:
+      "The NoNewPrivs flag of `/proc/PID/status` (1 is enabled, 0 is disabled). Check it yourself: `grep ^NoNewPrivs /proc/PID/status`.",
+  },
+  capabilities: {
+    title: "Effective capabilities",
+    source: "`/proc/PID/status`: CapEff",
+    sourceDetail:
+      "The CapEff hexadecimal bitmask from `/proc/PID/status`, decoded in this page using Linux capability bit numbers. Check it yourself: `grep ^CapEff /proc/PID/status`.",
   },
   owner: {
     title: "User & group",
@@ -408,9 +433,9 @@ const topics = {
   },
   cpu: {
     title: "CPU",
-    source: "`/proc/PID/task/TID/stat`: utime + stime",
+    source: "`/proc/PID/task/TID/stat`: utime (user) + stime (system)",
     sourceDetail:
-      "Each sample, the sampler reads `/proc/PID/task/TID/stat` for every thread. Fields 14 (utime) and 15 (stime) are the CPU time the thread used in user and kernel mode, in clock ticks (usually 100 per second). The collector divides the change between two samples by the time between them. Process CPU sums the threads. `top -H -p PID` reads the same counters.",
+      "Each sample, the sampler reads `/proc/PID/task/TID/stat` for every thread. Fields 14 (utime) and 15 (stime) are the CPU time the thread used in user and kernel mode, in clock ticks (usually 100 per second). The collector divides the change in total, user, and system ticks by the elapsed time and stores them in `thread_rollup`. Process CPU sums the threads. `top -H -p PID` reads the same counters.",
   },
   delay: {
     title: "Run delay",
@@ -434,7 +459,7 @@ const topics = {
     title: "Wait channel",
     source: "`/proc/PID/task/TID/wchan`",
     sourceDetail:
-      "Each sample, the sampler reads `/proc/PID/task/TID/wchan`: the kernel function a sleeping thread waits in. Compiler suffixes such as .constprop.0 are removed. The kernel shows 0 for a running thread and to a reader without access to the target. Check it yourself: `cat /proc/PID/task/TID/wchan`.",
+      "Each sample, the sampler reads `/proc/PID/task/TID/wchan`: the kernel function a sleeping thread waits in. Compiler suffixes such as .constprop.0 are removed. Known symbols show a plain-English hint in this page; unknown symbols show only the raw symbol. The kernel shows 0 for a running thread and to a reader without access to the target. Check it yourself: `cat /proc/PID/task/TID/wchan`.",
   },
   map: {
     title: "Thread map",
@@ -539,6 +564,13 @@ const topics = {
     sourceDetail:
       "With each resource sample, the sampler reads read_bytes and write_bytes from `/proc/PID/io`: bytes the process caused the block layer to read or write, including threads that have ended. The collector divides the change by the interval. The file is readable only when the sampler runs as the target user. Check it yourself: `cat /proc/PID/io`.",
   },
+  procio: {
+    title: "Process I/O & syscalls",
+    source:
+      "`/proc/PID/io`: syscr, syscw, rchar, wchar, read_bytes, write_bytes, cancelled_write_bytes",
+    sourceDetail:
+      "With each resource sample, the sampler reads all seven counters from `/proc/PID/io`. The collector turns cumulative changes into per-second rates under `resources.io` in `/api/live`. rchar/wchar and syscr/syscw include cached files, pipes, and sockets; read_bytes/write_bytes measure block-layer I/O; cancelled_write_bytes counts truncated or unlinked dirty data. Check it yourself: `cat /proc/PID/io`.",
+  },
   fds: {
     title: "Open files",
     source: "`/proc/PID/fd` count; `/proc/PID/limits`: Max open files",
@@ -601,10 +633,11 @@ const topics = {
       "Send-Q is the send queue that sock_diag reports for the socket, as `ss` shows it. Buffer fill uses the queued send memory and the send buffer size (wmem_queued and sndbuf) from the same list, as `ss -m` shows them.",
   },
   rtt: {
-    title: "RTT",
-    source: "sock_diag `tcp_info`: tcpi_rtt",
+    title: "RTT & TCP diagnostics",
+    source:
+      "sock_diag `tcp_info`: tcpi_rtt, tcpi_ca_state, tcpi_busy_time, tcpi_last_data_sent/recv",
     sourceDetail:
-      "The sampler asks sock_diag for the kernel tcp_info of each TCP socket of the target, which `ss -ti` also shows. RTT is tcpi_rtt, the smoothed round-trip time in microseconds.",
+      "The sampler asks sock_diag for the kernel tcp_info of each TCP socket of the target, which `ss -ti` also shows. RTT is tcpi_rtt in microseconds. The collector also reports the congestion state (tcpi_ca_state: Open, Disorder, CWR, Recovery, Loss), busy send share (tcpi_busy_time over the interval), and milliseconds since the last data sent or received.",
   },
   retrans: {
     title: "TCP retransmits",
@@ -620,10 +653,11 @@ const topics = {
       "With each resource sample, the sampler reads counters from `/proc/PID/net/netstat` (TcpExt), `/proc/PID/net/snmp` (Tcp and Udp), `/proc/PID/net/snmp6` (Udp6, added to Udp), and `/proc/PID/net/dev` (every interface except lo). These files describe the network namespace of the target. Each counter topic names its line. Check it yourself: `cat /proc/PID/net/netstat`.",
   },
   endpoint: {
-    title: "Socket",
-    source: "sock_diag socket list",
+    title: "Socket & counterparty",
+    source:
+      "sock_diag socket list; collector fleet correlation and `[endpoints]` in collector.toml",
     sourceDetail:
-      "Kind, state, and the local and peer addresses come from the sock_diag entry of the socket, as `ss -tuxan` lists them. Unix socket paths come from the same list. A socket belongs to the target when its inode appears in `/proc/PID/fd`.",
+      "Kind, state, and local and peer addresses come from sock_diag, as `ss -tuxan` lists them. The collector correlates TCP/UDP sockets against other live targets by reverse 4-tuple (scoping loopback addresses to the same host) or by matching a monitored TCP LISTEN socket, and applies optional `[endpoints]` labels from collector.toml.",
   },
   sockdrops: {
     title: "Socket drops",
@@ -835,6 +869,12 @@ const topics = {
     source: "`/proc/PID/maps`",
     sourceDetail:
       "Each bar groups adjacent lines of `/proc/PID/maps` of the same kind. The kind comes from the path column ([heap], [stack], a file, or none for anonymous memory) and the permissions.",
+  },
+  memdiff: {
+    title: "Mapping changes (what grew?)",
+    source: "Computed in this page from `/api/memory-map` snapshots",
+    sourceDetail:
+      "This page compares complete `/proc/PID/maps` layouts against the session baseline (or the previous layout) for the same PID and session, matching `[heap]`, `[stack]`, named files/libraries, and overlapping anonymous regions (excluding `PROT_NONE` guard pages) to report byte and VMA deltas.",
   },
   memzoom: {
     title: "Region zoom",
