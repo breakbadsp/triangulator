@@ -125,21 +125,18 @@ class SharedState
     PublishFleetDescription();
   }
 
-  // The last-target view of an archived target, for the slot that takes its
-  // key over. nullptr when there is none.
-  [[nodiscard]] std::shared_ptr<const std::string> ArchivedLastTarget(
-      std::string_view p_key)
+  // The archived target with this key, for the slot that takes the key over.
+  [[nodiscard]] std::optional<PublishedTarget> Archived(std::string_view p_key)
   {
     std::lock_guard lock{mutex_};
     for (const auto& archived : archived_)
     {
-      if (archived.target_.key_ == p_key && archived.target_.last_target_ &&
-          *archived.target_.last_target_ != R"({"available":false})")
+      if (archived.target_.key_ == p_key)
       {
-        return archived.target_.last_target_;
+        return archived.target_;
       }
     }
-    return nullptr;
+    return std::nullopt;
   }
 
   // Match the session too: a stale tile must not remove a replacement.

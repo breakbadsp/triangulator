@@ -74,6 +74,9 @@ struct TargetSlot
   std::optional<Json> last_target_;
   std::uint64_t published_layout_ = 0;
   RecordingGate recording_gate_;
+  std::string published_key_;
+  // The exit that ended the target before the collector restarted, or null.
+  Json adopted_exit_;
 };
 
 }  // namespace triangulator::collector

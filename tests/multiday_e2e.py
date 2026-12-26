@@ -602,27 +602,41 @@ def run_down_up_lifecycle_checks(results: list[CheckResult]) -> None:
 
             # Check /api/last-target before vs after collector restart during downtime
             _, last_before = harness.get(f"/api/last-target?target={urllib.parse.quote(key_named)}")
-            harness.stop()
-            harness.start()
-            # Sampler continues sending TARGET_ABSENT after collector restarts while target is down
-            for seq in range(6, 10):
-                harness.send(pack_announce(s2, "daily-named", host, pid=0, flags=FLAG_NAME_SELECTED))
-                harness.send(pack_tick(s2, None, seq, interval_ms=200))
-                time.sleep(0.25)
-            harness.wait_for(lambda: harness.get(f"/api/live?target={urllib.parse.quote(key_named)}")[0] == 200)
-            _, last_after = harness.get(f"/api/last-target?target={urllib.parse.quote(key_named)}")
-            has_last_before = bool(last_before.get("threads"))
-            has_last_after = bool(last_after.get("threads"))
+            # The real sampler sends a tick every second but its announcement only every 10 s, so after
+            # a restart the first datagram is usually a tick without a name. Test both orders. The exit
+            # report is not repeated.
+            after = {}
+            for order in ("announcement first", "ticks first"):
+                harness.stop()
+                harness.start()
+                if order == "ticks first":
+                    for seq in range(6, 12):
+                        harness.send(pack_tick(s2, None, seq, interval_ms=200))
+                        time.sleep(0.25)
+                for seq in range(12, 16):
+                    harness.send(pack_announce(s2, "daily-named", host, pid=0, flags=FLAG_NAME_SELECTED))
+                    harness.send(pack_tick(s2, None, seq, interval_ms=200))
+                    time.sleep(0.25)
+                quoted = urllib.parse.quote(key_named)
+                registered = harness.wait_for(lambda: any(
+                    t["key"] == key_named and not t.get("archived")
+                    for t in harness.get("/api/fleet")[1]["list"]["targets"]))
+                time.sleep(0.6)
+                live_after = harness.get(f"/api/live?target={quoted}")[1]
+                after[order] = {
+                    "registered": registered,
+                    "threads": bool(harness.get(f"/api/last-target?target={quoted}")[1].get("threads")),
+                    "named": bool(live_after["health"].get("last_target")),
+                    "exit": (live_after.get("exit") or {}).get("exit_code") == 0,
+                }
+            kept = bool(last_before.get("threads")) and all(all(checks.values()) for checks in after.values())
             results.append(CheckResult(
                 id="DOWN-02",
                 category="down-up",
-                title="/api/last-target survives collector restart while target is down",
-                status="PASS" if (has_last_before and has_last_after) else "FAIL",
-                detail=(
-                    f"before_restart={has_last_before}, after_restart={has_last_after}. "
-                    + ("" if has_last_after else "BUG: last-target is memory-only; after collector restart during downtime, UI loses final view.")
-                ),
-                evidence={"has_last_before": has_last_before, "has_last_after": has_last_after},
+                title="The final view and the exit survive collector restarts while target is down",
+                status="PASS" if kept else "FAIL",
+                detail=f"before={bool(last_before.get('threads'))}; after={after}",
+                evidence=after,
             ))
 
             # Process comes back up next day with NEW PID 2002 (session s3)

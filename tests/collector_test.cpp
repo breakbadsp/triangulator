@@ -2026,11 +2026,12 @@ void TestRecordedTargetsAreRestored()
   Require(keys == std::vector<std::string>{"h/returned", "h/running",
                                            "h/mismatch", "h/weekly"},
           "usable targets are listed once, oldest first");
-  const auto last_view = state.ArchivedLastTarget("h/weekly");
-  Require(last_view && last_view->contains(R"("session":"1")"),
-          "a target that is down keeps its last live view");
-  Require(!state.ArchivedLastTarget("h/mismatch"),
-          "a view of another session is not the last live view");
+  Require(
+      state.Archived("h/weekly")->last_target_->contains(R"("session":"1")"),
+      "a target that is down keeps its last live view");
+  Require(
+      *state.Archived("h/mismatch")->last_target_ == R"({"available":false})",
+      "a view of another session is not the last live view");
   const auto running = state.Select("h/running");
   Require(running && running->restored_ && running->session_ == 3 &&
               running->live_->contains(R"("sampler_silent":true)"),

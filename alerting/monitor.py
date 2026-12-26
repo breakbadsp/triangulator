@@ -234,9 +234,12 @@ class FleetAlertEvaluator:
             and exit_info.get("next_session") == session
             and target_absent
         )
+        # After a restart of the sampler or the collector, a target that is still down can
+        # have no matching exit report. It has not returned, so its exit alert stands.
+        still_down = target_absent and not matched_exit and ("process_exited", key, 0) in self.engine.open
         if matched_exit and _is_clean_exit(exit_info):
             self._clean_exits.add(key)
-        else:
+        elif not still_down:
             self._clean_exits.discard(key)
         if matched_exit:
             reason = exit_info.get("reason") or "exited"
@@ -251,7 +254,7 @@ class FleetAlertEvaluator:
                 "target_absent", key, 0, False, now, base_meta,
                 "Replaced by exit notification.", severity="warning", immediate=True,
             )
-        else:
+        elif not still_down:
             self.engine.evaluate(
                 "process_exited", key, 0, False, now, base_meta,
                 f"Target {key} is running.", severity="critical", immediate=True,

@@ -326,6 +326,10 @@ def audit_soak(soak_dir: Path, run_browser: bool) -> dict:
             planned = ("soak-wk-batch", "soak-daily", "soak-ch-dup")
             reminders = [e for e in recent if e.get("rule") == "process_exited" and e.get("status") == "reminder"
                          and any(name in (e.get("group") or "") for name in planned)]
+            absent = [e for e in recent if e.get("rule") == "target_absent" and e.get("status") == "opened"
+                      and any(name in (e.get("group") or "") for name in planned)]
+            if absent:
+                add_finding("fail", "fp_planned_stop_absent", f"{len(absent)} target_absent alert(s) for planned clean stops", absent[:5])
             if reminders:
                 add_finding("fail", "fp_planned_stop_reminder", f"{len(reminders)} process_exited reminder(s) after planned clean stops", reminders[:5])
 

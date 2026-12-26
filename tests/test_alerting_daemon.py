@@ -429,6 +429,25 @@ class FleetEvaluatorTests(unittest.TestCase):
         self.assertEqual(sent("h/nightly", "reminder"), [])
         self.assertGreater(len(sent("h/crasher", "reminder")), 5)
 
+    def test_restart_during_a_planned_stop_sends_nothing_until_the_process_returns(self):
+        t = 1700005000.0
+        waiting = sample_target("h/nightly", status="absent", name_selected=True)
+        gone = {"pid": 50, "ended_at": t - 1, "reason": "exited", "exit_code": 0, "next_session": "s2"}
+
+        def down(at, target=waiting, session="s2", exit_info=None):
+            return self.fleet([target], {"h/nightly": sample_live(
+                now=at, session=session, pid=0, target_absent=True, threads=[], exit_info=exit_info)})
+
+        self.evaluator.poll_once(down(t, exit_info=gone), t)
+        restored = dict(waiting, archived=True, restored=True)
+        self.evaluator.poll_once(down(t + 6, target=restored, exit_info=gone), t + 6)
+        # The sampler no longer repeats the exit report, and it can restart too.
+        for second in range(10, 2 * 3600, 60):
+            self.evaluator.poll_once(down(t + second, session="s2" if second < 3600 else "s3"), t + second)
+        self.assertEqual([(e["rule"], e["status"]) for e in self.events], [("process_exited", "opened")])
+        self.evaluator.poll_once(self.fleet([waiting], {"h/nightly": sample_live(now=t + 7300, session="s4")}), t + 7300)
+        self.assertEqual([(e["rule"], e["status"]) for e in self.events][1:], [("process_exited", "resolved")])
+
     def test_absence_of_a_name_is_not_reported_before_the_sampler_looked_for_it(self):
         t = 1700004000.0
         targets = [sample_target("h/named", name_selected=True), sample_target("h/pid")]

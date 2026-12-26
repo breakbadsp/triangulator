@@ -101,12 +101,27 @@ class SaveOnUnwind
   int exceptions_ = std::uncaught_exceptions();
 };
 
-// Gives a slot the last live view of the archived target whose key it takes
-// over: a target that is down when the collector restarts keeps its final view.
-void AdoptLastTarget(TargetSlot& p_slot,
-                     std::shared_ptr<const std::string> p_body)
+// Gives a slot what is known of the archived target whose key it takes over.
+// A target that is down when the collector restarts keeps its final view and
+// its exit: the sampler repeats an exit report only for a few ticks.
+void AdoptArchived(TargetSlot& p_slot, const PublishedTarget& p_archived)
 {
-  const auto view = ParseJson(*p_body);
+  const auto own_session = std::to_string(p_slot.session_);
+  if (const auto live = ParseJson(*p_archived.live_))
+  {
+    const auto* exit = live->Find("exit");
+    const auto* next = exit ? exit->Find("next_session") : nullptr;
+    if (next && next->IsString() && next->AsString() == own_session)
+    {
+      p_slot.adopted_exit_ = *exit;
+    }
+  }
+  if (p_slot.last_metadata_ &&
+      p_slot.last_metadata_->session_.View() == own_session)
+  {
+    return;  // The slot already has a newer view of this target.
+  }
+  const auto view = ParseJson(*p_archived.last_target_);
   const auto* health = view ? view->Find("health") : nullptr;
   const auto* session = health ? health->Find("session") : nullptr;
   const auto* pid = health ? health->Find("pid") : nullptr;
@@ -121,8 +136,8 @@ void AdoptLastTarget(TargetSlot& p_slot,
       static_cast<std::uint32_t>(pid->AsInt()), recorded_at->AsNumber()};
   p_slot.last_target_ = JsonObject{
       {"session", *session}, {"pid", *pid}, {"recorded_at", *recorded_at}};
-  p_slot.last_body_ = p_body;
-  p_slot.state_.SetLastTarget(std::move(p_body));
+  p_slot.last_body_ = p_archived.last_target_;
+  p_slot.state_.SetLastTarget(p_archived.last_target_);
 }
 
 int Run(const std::filesystem::path& p_config_path, bool p_check_config)
@@ -251,6 +266,9 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
         }
         const auto key =
             std::format("{}/{}", slot.host_.View(), slot.id_.View());
+        // Ticks can arrive before the announcement that names their target, so
+        // a slot can publish a temporary key first and take its own key later.
+        const bool takes_key = slot.reset_view_ || slot.published_key_ != key;
         if (slot.reset_view_)
         {
           // The writer keeps running: SetRoot below moves it without a join.
@@ -261,16 +279,21 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
           slot.last_body_.reset();
           slot.last_metadata_.reset();
           slot.published_layout_ = 0;
-          slot.recording_gate_ = {};
           slot.state_.SetLastTarget(
               std::make_shared<const std::string>(R"({"available":false})"));
           slot.state_.SetMemoryMap(
               std::make_shared<const std::string>(R"({"available":false})"));
-          if (auto archived = state.ArchivedLastTarget(key))
-          {
-            AdoptLastTarget(slot, std::move(archived));
-          }
           slot.reset_view_ = false;
+        }
+        if (takes_key)
+        {
+          slot.published_key_ = key;
+          slot.recording_gate_ = {};
+          slot.adopted_exit_ = nullptr;
+          if (const auto archived = state.Archived(key))
+          {
+            AdoptArchived(slot, *archived);
+          }
         }
         if (slot.previous_body_ && slot.previous_metadata_)
         {
@@ -434,7 +457,9 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
           resources.Drain(now);
           live.Set("resources", resources.Snapshot(now));
           live.Set("memory", memory.Snapshot(now));
-          live.Set("exit", exits.Snapshot());
+          auto exit = exits.Snapshot();
+          live.Set("exit",
+                   exit.IsNull() ? slot.adopted_exit_ : std::move(exit));
           live.Set("process", process.Snapshot());
           if (memory.LayoutVersion() != published_layout)
           {
