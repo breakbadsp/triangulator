@@ -208,6 +208,9 @@ int main()
   ThreadCache kept{1024};
   ThreadCache reopened{ThreadCache::kReservedDescriptors};
   ResourceProbe probe;
+  ResourceProbe overflow_probe{{2, 2, 2, 2, 2}};
+  ResourceTargetState resource_state;
+  ResourceTargetState overflow_state;
   HostMemoryProbe host_memory;
   MemoryProbe memory;
   ProcessInfoProbe process_info;
@@ -309,6 +312,45 @@ int main()
                 resource_wire::HasFlag(sample.flags_,
                                        resource_wire::Flags::SocketsTruncated),
             "resource sample keeps the fullest sockets");
+    // Shared sock_diag cache: deterministic cycle refresh (miss + sort),
+    // cache hit, and overflow + backoff + warning must allocate nothing.
+    const Nanoseconds sample_time = Nanoseconds{tick + 1} * 20'000'000'000;
+    const auto shared_miss =
+        probe.Sample(pid, host_memory,
+                     ResourceSampleOptions{.now_ = sample_time,
+                                           .share_sockets_ = true,
+                                           .refresh_socket_cache_ = true,
+                                           .target_state_ = &resource_state});
+    Require(shared_miss.sockets_.size() == resource_wire::kMaxSockets,
+            "shared socket cache populate allocates nothing");
+    const auto hits_before = probe.SocketCacheHits();
+    const auto shared_hit =
+        probe.Sample(pid, host_memory,
+                     ResourceSampleOptions{.now_ = sample_time + 200ms,
+                                           .share_sockets_ = true,
+                                           .refresh_socket_cache_ = false,
+                                           .target_state_ = &resource_state});
+    Require(shared_hit.sockets_.size() == resource_wire::kMaxSockets &&
+                probe.SocketCacheHits() > hits_before,
+            "shared socket cache hit allocates nothing");
+    const auto overflows_before = overflow_probe.SocketCacheOverflows();
+    const auto overflow_sample = overflow_probe.Sample(
+        pid, host_memory,
+        ResourceSampleOptions{.now_ = sample_time,
+                              .share_sockets_ = true,
+                              .refresh_socket_cache_ = true,
+                              .target_state_ = &overflow_state});
+    Require(overflow_sample.sockets_.size() == resource_wire::kMaxSockets &&
+                overflow_probe.SocketCacheOverflows() > overflows_before,
+            "shared socket cache overflow and warning allocate nothing");
+    const auto backoff_sample = overflow_probe.Sample(
+        pid, host_memory,
+        ResourceSampleOptions{.now_ = sample_time + 200ms,
+                              .share_sockets_ = true,
+                              .refresh_socket_cache_ = false,
+                              .target_state_ = &overflow_state});
+    Require(backoff_sample.sockets_.size() == resource_wire::kMaxSockets,
+            "shared socket cache overflow backoff allocates nothing");
     // A memory-map sample split over two calls, as over two ticks, then a
     // summary-only sample.
     memory.Start(pid, true);

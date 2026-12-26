@@ -224,11 +224,11 @@ class TargetSampler final
     }
   }
 
-  void ScanResources(const HostMemoryProbe& p_host)
+  void ScanResources(const HostMemoryProbe& p_host, bool p_share_sockets)
   {
     if (previous_target_)
     {
-      SendResources(*previous_target_, p_host);
+      SendResources(*previous_target_, p_host, p_share_sockets);
     }
   }
 
@@ -563,11 +563,15 @@ class TargetSampler final
   // Sends one resource sample: the summary, then the fullest sockets. It
   // shares the thread ticks' session, so the collector can match the two.
   void SendResources(const TargetIdentity& p_target,
-                     const HostMemoryProbe& p_host)
+                     const HostMemoryProbe& p_host, bool p_share_sockets)
   {
     const auto monotonic = ClockNow(CLOCK_MONOTONIC);
     const auto wall = ClockNow(CLOCK_REALTIME);
-    const auto sample = scratch_.resources_.Sample(p_target.pid_, p_host);
+    const auto sample = scratch_.resources_.Sample(
+        p_target.pid_, p_host,
+        ResourceSampleOptions{.now_ = monotonic,
+                              .share_sockets_ = p_share_sockets,
+                              .target_state_ = &resource_state_});
     const resource_wire::Header header{
         .parts_ = resource_wire::PartCount(sample.sockets_.size()),
         .session_ = session_,
@@ -607,6 +611,7 @@ class TargetSampler final
     session_ = *session;
     sequence_ = 0;
     resource_sequence_ = 0;
+    resource_state_ = {};
     if (memory_busy_)
     {
       scratch_.memory_.Cancel();
@@ -717,6 +722,7 @@ class TargetSampler final
   std::uint8_t flags_ = 0;  // target_wire flags; 0 for a target table
   std::uint32_t sequence_ = 0;
   std::uint32_t resource_sequence_ = 0;
+  ResourceTargetState resource_state_{};
   MemoryTargetState memory_state_{};
   bool memory_busy_ = false;
   std::uint32_t memory_sequence_ = 0;
@@ -1049,7 +1055,7 @@ class Sampler final
     });
     if (resource_target)
     {
-      ScanResources(p_live, *resource_target, now);
+      ScanResources(p_live, *resource_target, now, live_targets);
     }
     else
     {
@@ -1060,13 +1066,23 @@ class Sampler final
   // Resources of live target number p_number. A target that ended since the
   // cycle started leaves its position empty.
   void ScanResources(std::span<const bool> p_live, std::size_t p_number,
-                     Nanoseconds p_now)
+                     Nanoseconds p_now, std::size_t p_live_targets)
   {
+    const auto resource_interval = Nanoseconds{
+        std::chrono::seconds{config_.settings_.resource_interval_s_}};
     // One /proc/meminfo read serves every target's samples within half an
     // interval, so no sample's host values are older than that.
-    host_memory_.Refresh(p_now, Nanoseconds{std::chrono::seconds{
-                                    config_.settings_.resource_interval_s_}} /
-                                    2);
+    host_memory_.Refresh(p_now, resource_interval / 2);
+    // Invalidate the shared sock_diag cache at deterministic positions in the
+    // heavy-scan round-robin cycle, not by a timer, so a target's sample age
+    // changes only when the sockets of the targets before it change.
+    const auto bucket_size =
+        SocketCacheBucketSize(resource_interval, config_.Interval());
+    if (p_number % bucket_size == 0)
+    {
+      scratch_->resources_.InvalidateSocketCache();
+    }
+    const bool share_sockets = p_live_targets > 1 && bucket_size > 1;
     auto& samplers = pool_;
     std::size_t number = 0;
     for (std::size_t index = 0; index < samplers.size(); ++index)
@@ -1075,7 +1091,7 @@ class Sampler final
       {
         if (number == p_number)
         {
-          samplers[index]->ScanResources(host_memory_);
+          samplers[index]->ScanResources(host_memory_, share_sockets);
           return;
         }
         ++number;
@@ -1151,6 +1167,10 @@ class Sampler final
     }
     heavy_schedule_.Reset();
     memory_cursor_ = 0;
+    if (!p_keep_sessions)
+    {
+      scratch_->resources_.ResetSocketCache();
+    }
     return {};
   }
 
