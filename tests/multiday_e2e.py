@@ -364,7 +364,8 @@ def seed_day_files(
 
 
 class CollectorHarness:
-    def __init__(self, workdir: Path, retention_days: int = 7, replay_interval_s: float = 0.5):
+    def __init__(self, workdir: Path, retention_days: int = 7, replay_interval_s: float = 0.5,
+                 sampler_ip: str = "127.0.0.1"):
         self.workdir = workdir
         self.data_dir = workdir / "data"
         self.http_port = free_port(socket.SOCK_STREAM)
@@ -382,11 +383,12 @@ class CollectorHarness:
             f'max_targets = 16\n'
             f'max_live_samples = 20000\n'
             f'replay_interval_s = {replay_interval_s}\n'
-            f'sampler_ips = ["127.0.0.1"]\n',
+            f'sampler_ips = {json.dumps(sorted({"127.0.0.1", sampler_ip}))}\n',
             encoding="utf-8",
         )
         self.proc: subprocess.Popen | None = None
         self.sender = socket.socket(type=socket.SOCK_DGRAM)
+        self.sender.bind((sampler_ip, 0))
 
     def start(self) -> None:
         self.proc = subprocess.Popen(
@@ -401,7 +403,7 @@ class CollectorHarness:
                 return
             except OSError:
                 time.sleep(0.05)
-        raise RuntimeError("collector did not become ready")
+        raise RuntimeError(f"collector did not become ready: {self.stop()}")
 
     def stop(self) -> str:
         if self.proc is None:
@@ -724,6 +726,52 @@ def run_down_up_lifecycle_checks(results: list[CheckResult]) -> None:
             harness.close()
 
 
+def run_temporary_name_check(results: list[CheckResult]) -> None:
+    """A view restored under the temporary name "<peer>/default" must not follow the slot to its real name."""
+    host, peer = "omarchy-e2e-2", "127.0.0.2"
+    with tempfile.TemporaryDirectory(prefix="tri-multiday-names-") as tmp:
+        # 127.0.0.1 owns the data from before targets had names, so use a second sampler.
+        harness = CollectorHarness(Path(tmp), sampler_ip=peer)
+        shown = lambda key: harness.get(f"/api/last-target?target={urllib.parse.quote(key)}")[1]
+        listed = lambda key: any(t["key"] == key and not t.get("archived")
+                                 for t in harness.get("/api/fleet")[1]["list"]["targets"])
+        try:
+            harness.start()
+            # Target A runs, and its ticks arrive before its announcement.
+            for seq in range(10):
+                harness.send(pack_tick(70001, 1001, seq, comm="A-worker", interval_ms=200))
+                time.sleep(0.25)
+            recorded = harness.wait_for(lambda: shown(f"{peer}/default").get("threads"))
+            time.sleep(0.8)
+            harness.stop()
+            harness.start()
+            # Target B never ran. Its ticks also come first.
+            for seq in range(8):
+                harness.send(pack_tick(70002, None, seq, interval_ms=200))
+                time.sleep(0.25)
+            adopted = bool(shown(f"{peer}/default").get("threads"))
+            for seq in range(8, 12):
+                harness.send(pack_announce(70002, "B", host, pid=0, flags=FLAG_NAME_SELECTED))
+                harness.send(pack_tick(70002, None, seq, interval_ms=200))
+                time.sleep(0.25)
+            registered = harness.wait_for(lambda: listed(f"{host}/B"))
+            time.sleep(0.6)
+            foreign = bool(shown(f"{host}/B").get("threads"))
+            pointer = harness.get(f"/api/live?target={urllib.parse.quote(f'{host}/B')}")[1]["health"].get("last_target")
+            evidence = {"recorded": recorded, "adopted_under_temporary_name": adopted, "registered": registered,
+                        "foreign_view": foreign, "pointer": pointer}
+            results.append(CheckResult(
+                id="DOWN-04",
+                category="down-up",
+                title="A target never shows the final view of another target",
+                status="PASS" if recorded and adopted and registered and not foreign and not pointer else "FAIL",
+                detail=str(evidence),
+                evidence=evidence,
+            ))
+        finally:
+            harness.close()
+
+
 def run_alerting_fp_fn_checks(results: list[CheckResult]) -> None:
     """Scenario 4: Alerting false positives / false negatives over 48h simulated down/up & faults."""
     with tempfile.TemporaryDirectory(prefix="tri-multiday-alerts-") as tmp:
@@ -989,6 +1037,7 @@ def main() -> int:
     results: list[CheckResult] = []
     run_retention_and_multiday_checks(results)
     run_down_up_lifecycle_checks(results)
+    run_temporary_name_check(results)
     run_alerting_fp_fn_checks(results)
     run_scout_multiday_checks(results)
 

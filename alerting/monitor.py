@@ -34,7 +34,7 @@ class FleetAlertEvaluator:
         self.alerts = alerts_config
         self.dashboard_url = dashboard_url.rstrip("/")
         self._collector_down_since = None
-        self._clean_exits = set()
+        self._clean_exits = {}  # Target key -> the absent session that a planned stop began.
         self._restored_since = {}
         self._target_sessions = {}
         self._target_tids = {}
@@ -108,7 +108,7 @@ class FleetAlertEvaluator:
                         f"Target {key} archived after clean exit (code 0).",
                         severity="critical", immediate=True,
                     )
-                self._clean_exits.discard(key)
+                self._clean_exits.pop(key, None)
                 self._retire_live_rules(key, now, "Target archived")
                 continue
             self._restored_since.pop(key, None)
@@ -228,20 +228,34 @@ class FleetAlertEvaluator:
                 severity="critical", immediate=True,
             )
 
-        target_absent = bool(health.get("target_absent"))
+        # None until the first tick of a session is processed. That is not "present": to resolve
+        # or open an alert on it reports a return that did not happen.
+        presence_known = isinstance(health.get("target_absent"), bool)
+        target_absent = health.get("target_absent") is True
         matched_exit = (
             isinstance(exit_info, dict)
             and exit_info.get("next_session") == session
             and target_absent
         )
         # After a restart of the sampler or the collector, a target that is still down can
-        # have no matching exit report. It has not returned, so its exit alert stands.
+        # have no matching exit report. It is not running, so its exit alert stands.
         still_down = target_absent and not matched_exit and ("process_exited", key, 0) in self.engine.open
         if matched_exit and _is_clean_exit(exit_info):
-            self._clean_exits.add(key)
-        elif not still_down:
-            self._clean_exits.discard(key)
-        if matched_exit:
+            self._clean_exits[key] = session
+        elif still_down and self._clean_exits.get(key, session) != session:
+            # A new session without an exit report: the sampler restarted, or the target ran
+            # and ended while nobody listened. The two look the same, so say so once.
+            self._clean_exits[key] = session
+            self.engine.remind(
+                ("process_exited", key, 0), now,
+                f"Target {key} is still down, but contact with it was lost for a time. "
+                "How it last ended is unknown.",
+            )
+        elif presence_known and not still_down:
+            self._clean_exits.pop(key, None)
+        if not presence_known:
+            pass
+        elif matched_exit:
             reason = exit_info.get("reason") or "exited"
             pid = exit_info.get("pid")
             self.engine.evaluate(
@@ -263,7 +277,9 @@ class FleetAlertEvaluator:
                 self._absent_since.setdefault(key, now)
                 absent_for = now - self._absent_since[key]
                 limit = self.alerts["target_absent_secs"]
-                if target.get("name_selected"):
+                # Ticks can come before the announcement that names their target. Until then
+                # the target has the temporary name "<peer>/default".
+                if target.get("name_selected") or key.endswith("/default"):
                     limit = max(limit, DISCOVERY_SECS)
                 if absent_for >= limit:
                     self.engine.evaluate(
@@ -284,6 +300,9 @@ class FleetAlertEvaluator:
             f"Packet loss {loss:.1f}% exceeds {self.alerts['packet_loss_pct']}% on {key}.",
             severity="warning", immediate=True,
         )
+
+        if not presence_known:
+            return  # No thread of this session has reported yet.
 
         # If sampler is silent or target is absent, retire active per-thread alerts and stop.
         if is_silent or sampler_silent_flag or target_absent:

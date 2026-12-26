@@ -75,6 +75,9 @@ struct TargetSlot
   std::uint64_t published_layout_ = 0;
   RecordingGate recording_gate_;
   std::string published_key_;
+  // The view taken from the archive under published_key_. It belongs to that
+  // key, so a slot that takes another key must not keep it.
+  std::shared_ptr<const std::string> adopted_body_;
   // The exit that ended the target before the collector restarted, or null.
   Json adopted_exit_;
 };

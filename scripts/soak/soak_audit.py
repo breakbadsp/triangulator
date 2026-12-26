@@ -322,9 +322,11 @@ def audit_soak(soak_dir: Path, run_browser: bool) -> dict:
                 if stuck_fault:
                     add_finding("fail", "fp_stuck_fault_alert", f"FALSE POSITIVE: cpu alert still open {now_ts - latest_fault_end:.0f}s after fault ended", stuck_fault)
 
-            # A planned stop is reported once: no reminder may follow it.
+            # A planned stop is reported once: no reminder may follow it. A sampler restart gives one
+            # notice that the last exit is unknown; proc_crashed reports that restart itself.
             planned = ("soak-wk-batch", "soak-daily", "soak-ch-dup")
             reminders = [e for e in recent if e.get("rule") == "process_exited" and e.get("status") == "reminder"
+                         and "last ended is unknown" not in (e.get("detail") or "")
                          and any(name in (e.get("group") or "") for name in planned)]
             absent = [e for e in recent if e.get("rule") == "target_absent" and e.get("status") == "opened"
                       and any(name in (e.get("group") or "") for name in planned)]

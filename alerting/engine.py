@@ -229,10 +229,14 @@ class AlertEngine:
         if changed:
             self._save_state()
 
+    def remind(self, key, now, detail):
+        event = self.open[key]
+        self.open[key] = self.event(key, {"name": event["name"], "session": event["session"]},
+                                    "reminder", now, detail, event["severity"])
+
     def reminders(self, now, skip=()):
         for key, event in list(self.open.items()):
             if key in self.acks or key in skip:
                 continue
             if now - event["ts"] >= self.config["reminder_secs"]:
-                self.open[key] = self.event(key, {"name": event["name"], "session": event["session"]},
-                                            "reminder", now, event["detail"], event["severity"])
+                self.remind(key, now, event["detail"])

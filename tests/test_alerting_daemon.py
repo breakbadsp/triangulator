@@ -434,19 +434,69 @@ class FleetEvaluatorTests(unittest.TestCase):
         waiting = sample_target("h/nightly", status="absent", name_selected=True)
         gone = {"pid": 50, "ended_at": t - 1, "reason": "exited", "exit_code": 0, "next_session": "s2"}
 
-        def down(at, target=waiting, session="s2", exit_info=None):
+        def down(at, target=waiting, session="s2", exit_info=None, absent=True):
             return self.fleet([target], {"h/nightly": sample_live(
-                now=at, session=session, pid=0, target_absent=True, threads=[], exit_info=exit_info)})
+                now=at, session=session, pid=0, target_absent=absent, threads=[], exit_info=exit_info)})
 
         self.evaluator.poll_once(down(t, exit_info=gone), t)
         restored = dict(waiting, archived=True, restored=True)
         self.evaluator.poll_once(down(t + 6, target=restored, exit_info=gone), t + 6)
-        # The sampler no longer repeats the exit report, and it can restart too.
+        # The collector does not know yet whether the target runs. The sampler no longer
+        # repeats the exit report.
+        self.evaluator.poll_once(down(t + 8, absent=None), t + 8)
         for second in range(10, 2 * 3600, 60):
-            self.evaluator.poll_once(down(t + second, session="s2" if second < 3600 else "s3"), t + second)
+            self.evaluator.poll_once(down(t + second), t + second)
         self.assertEqual([(e["rule"], e["status"]) for e in self.events], [("process_exited", "opened")])
         self.evaluator.poll_once(self.fleet([waiting], {"h/nightly": sample_live(now=t + 7300, session="s4")}), t + 7300)
         self.assertEqual([(e["rule"], e["status"]) for e in self.events][1:], [("process_exited", "resolved")])
+
+    def test_new_absent_session_without_an_exit_report_is_told_once_as_unknown(self):
+        # The sampler restarted during a planned stop, or the target returned and crashed while
+        # the collector was down. Both give these views, so neither silence nor "ended: exited"
+        # is right.
+        t = 1700006000.0
+        waiting = sample_target("h/nightly", status="absent", name_selected=True)
+        gone = {"pid": 50, "ended_at": t - 1, "reason": "exited", "exit_code": 0, "next_session": "s2"}
+
+        def poll(at, session, absent=True, exit_info=None):
+            self.evaluator.poll_once(self.fleet([waiting], {"h/nightly": sample_live(
+                now=at, session=session, pid=0, target_absent=absent, threads=[], exit_info=exit_info)}), at)
+
+        poll(t, "s2", exit_info=gone)
+        poll(t + 60, "s4", absent=None)
+        for second in range(62, 6 * 3600, 60):
+            poll(t + second, "s4")
+        self.assertEqual([(e["rule"], e["status"]) for e in self.events],
+                         [("process_exited", "opened"), ("process_exited", "reminder")])
+        self.assertIn("unknown", self.events[-1]["detail"])
+        # A crash that is reported is not a planned stop, so its reminders continue.
+        crash = {"pid": 70, "ended_at": t, "reason": "signal", "next_session": "s6"}
+        self.events.clear()
+        for second in range(6 * 3600, 8 * 3600, 60):
+            poll(t + second, "s6", exit_info=crash)
+        self.assertGreater(len([e for e in self.events if e["status"] == "reminder"]), 2)
+
+    def test_unknown_presence_neither_resolves_nor_opens_an_alert(self):
+        t = 1700007000.0
+        target = sample_target("h/crasher")
+        crash = {"pid": 60, "ended_at": t, "reason": "oom_kill", "next_session": "s2"}
+        view = lambda at, **kw: self.fleet([target], {"h/crasher": sample_live(now=at, pid=0, threads=[], **kw)})
+        self.evaluator.poll_once(view(t, session="s2", target_absent=True, exit_info=crash), t)
+        for second in range(2, 20, 2):
+            self.evaluator.poll_once(view(t + second, session="s3", target_absent=None), t + second)
+        self.assertEqual([(e["rule"], e["status"]) for e in self.events], [("process_exited", "opened")])
+
+    def test_temporary_name_is_not_reported_absent_before_the_announcement(self):
+        t = 1700008000.0
+        target = sample_target("10.0.0.2/default")
+        for second in range(0, 11):  # The sampler announces its targets every 10 s.
+            self.evaluator.poll_once(self.fleet([target], {"10.0.0.2/default": sample_live(
+                now=t + second, pid=0, target_absent=True, threads=[])}), t + second)
+        self.assertEqual(self.events, [])
+        # An old sampler never announces: its absent target must still be reported.
+        self.evaluator.poll_once(self.fleet([target], {"10.0.0.2/default": sample_live(
+            now=t + 16, pid=0, target_absent=True, threads=[])}), t + 16)
+        self.assertEqual([(e["rule"], e["status"]) for e in self.events], [("target_absent", "opened")])
 
     def test_absence_of_a_name_is_not_reported_before_the_sampler_looked_for_it(self):
         t = 1700004000.0

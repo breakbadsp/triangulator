@@ -137,6 +137,7 @@ void AdoptArchived(TargetSlot& p_slot, const PublishedTarget& p_archived)
   p_slot.last_target_ = JsonObject{
       {"session", *session}, {"pid", *pid}, {"recorded_at", *recorded_at}};
   p_slot.last_body_ = p_archived.last_target_;
+  p_slot.adopted_body_ = p_archived.last_target_;
   p_slot.state_.SetLastTarget(p_archived.last_target_);
 }
 
@@ -290,6 +291,15 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
           slot.published_key_ = key;
           slot.recording_gate_ = {};
           slot.adopted_exit_ = nullptr;
+          if (slot.adopted_body_ && slot.last_body_ == slot.adopted_body_)
+          {
+            slot.last_target_.reset();
+            slot.last_body_.reset();
+            slot.last_metadata_.reset();
+            slot.state_.SetLastTarget(
+                std::make_shared<const std::string>(R"({"available":false})"));
+          }
+          slot.adopted_body_.reset();
           if (const auto archived = state.Archived(key))
           {
             AdoptArchived(slot, *archived);
