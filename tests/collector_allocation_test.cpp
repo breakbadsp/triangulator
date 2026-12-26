@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -171,6 +172,8 @@ void Require(bool p_condition, const char* p_message)
 }
 
 constexpr std::size_t kThreads = 25;  // three datagrams per tick
+constexpr std::uint32_t kWarmupTicks = 30;
+constexpr std::uint32_t kTicks = 90;  // warm-up and steady state
 constexpr std::uint64_t kSession = 7;
 
 struct Phase
@@ -415,6 +418,36 @@ void Run(Ingest& p_ingest, Monitor& p_monitor, Storage& p_storage,
   }
 }
 
+// Rows in raw_sample over every day file in p_directory.
+std::int64_t RawSampleRows(const std::filesystem::path& p_directory)
+{
+  std::int64_t rows = 0;
+  for (const auto& entry : std::filesystem::directory_iterator{p_directory})
+  {
+    if (entry.path().extension() != ".sqlite3")
+    {
+      continue;
+    }
+    sqlite3* opened = nullptr;
+    const int open_result = sqlite3_open_v2(entry.path().c_str(), &opened,
+                                            SQLITE_OPEN_READONLY, nullptr);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database{
+        opened, &sqlite3_close};
+    Require(open_result == SQLITE_OK, "day file opens");
+    sqlite3_stmt* prepared = nullptr;
+    const int prepare_result =
+        sqlite3_prepare_v2(database.get(), "SELECT COUNT(*) FROM raw_sample",
+                           -1, &prepared, nullptr);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> count{
+        prepared, &sqlite3_finalize};
+    Require(
+        prepare_result == SQLITE_OK && sqlite3_step(count.get()) == SQLITE_ROW,
+        "raw_sample row count");
+    rows += sqlite3_column_int64(count.get(), 0);
+  }
+  return rows;
+}
+
 std::size_t Measure(bool p_store_raw)
 {
   const auto directory =
@@ -440,11 +473,12 @@ std::size_t Measure(bool p_store_raw)
   // Warm-up covers startup: the first session, every thread, the first
   // windows and the first resource samples.
   Totals warmup;
-  Run(ingest, monitor, storage, 1, 30, warmup);
+  Run(ingest, monitor, storage, 1, kWarmupTicks, warmup);
   // Steady state: more than ten windows, 12 resource samples.
   Totals steady;
   const auto sqlite_before = g_sqlite_allocations;
-  Run(ingest, monitor, storage, 31, 60, steady);
+  Run(ingest, monitor, storage, kWarmupTicks + 1, kTicks - kWarmupTicks,
+      steady);
   // Health and Snapshot allocate, so they run after the measurement. They
   // show that no chunk was dropped as late and that every thread is live.
   const double end = 1'700'000'000.0 + 90;
@@ -466,6 +500,13 @@ std::size_t Measure(bool p_store_raw)
   std::printf("  %-36s %zu (not in the total)\n",
               "SQLite allocations (separate)",
               g_sqlite_allocations - sqlite_before);
+  // Without this, a build that never writes raw samples also passes the
+  // allocation check.
+  Require(storage.Close().has_value(), "close storage");
+  const std::int64_t expected_rows =
+      p_store_raw ? std::int64_t{kTicks} * std::int64_t{kThreads} : 0;
+  Require(RawSampleRows(directory) == expected_rows,
+          "store_raw decides whether raw_sample gets every thread sample");
   std::filesystem::remove_all(directory);
   return steady.Sum();
 }

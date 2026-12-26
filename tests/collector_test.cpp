@@ -1595,8 +1595,9 @@ void TestReplayTargetFilter()
           "no key reads every frame");
 }
 
-// Omitted settings enable raw storage and recording; explicit values disable
-// them. Invalid recording intervals and live sample limits fail validation.
+// Omitted settings leave raw storage off and enable one-second recording;
+// explicit values enable raw storage or disable recording. Invalid recording
+// intervals and live sample limits fail validation.
 void TestReplayConfig()
 {
   // Sender lists accept normalized addresses and reject mixed or invalid forms.
@@ -1621,8 +1622,12 @@ void TestReplayConfig()
           "[[target]]\nhost=\"host-a\"\nid=\"orders\"\nreplay_interval_s=-1\n"),
       "invalid per-target recording interval");
   const auto defaults = ParseConfig("");
-  Require(defaults && defaults->store_raw_ && defaults->replay_interval_s_ == 1,
-          "raw storage and one-second recording default to enabled");
+  Require(
+      defaults && !defaults->store_raw_ && defaults->replay_interval_s_ == 1,
+      "raw storage defaults to off and one-second recording to enabled");
+  const auto enabled = ParseConfig("store_raw=true\n");
+  Require(enabled && enabled->store_raw_,
+          "raw storage can be enabled explicitly");
   const auto disabled = ParseConfig("store_raw=false\nreplay_interval_s=0\n");
   Require(
       disabled && !disabled->store_raw_ && disabled->replay_interval_s_ == 0,
