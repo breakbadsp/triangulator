@@ -1963,7 +1963,9 @@ void TestResourceProbeSharedSocketCache()
               static_cast<ssize_t>(sizeof(child_reader_fd)),
           "child reports initial socket fd");
 
-  ResourceProbe probe;
+  // Room for any test host, so its other sockets never cause an overflow.
+  constexpr std::size_t kRoomy = 65536;
+  ResourceProbe probe{{kRoomy, kRoomy, kRoomy, kRoomy, kRoomy}};
   HostMemoryProbe host;
   host.Refresh(Nanoseconds{0}, Nanoseconds{0});
   ResourceTargetState parent_state;
@@ -2156,8 +2158,8 @@ void TestResourceProbeSharedSocketCache()
   const auto* in_time_socket = FindSocket(in_time, child_reader_fd);
   Require(in_time_socket != nullptr && in_time_socket->rx_queue_ == 750,
           "a dump at the age limit is still shared");
-  const auto delayed = cached(
-      child, 114s + ResourceProbe::kMaxSocketCacheAge + 1ms, child_state);
+  const auto delayed =
+      cached(child, 114s + 2 * ResourceProbe::kMaxSocketCacheAge, child_state);
   const auto* delayed_socket = FindSocket(delayed, child_reader_fd);
   Require(delayed_socket != nullptr && delayed_socket->rx_queue_ == 1050,
           "an expired dump is taken again");
@@ -2178,29 +2180,71 @@ void TestResourceProbeSharedSocketCache()
                 ::getsockname(listener.Get(), generic, &length) == 0 &&
                 ::connect(client.Get(), generic, length) == 0,
             "loopback TCP connection");
-    ResourceTargetState tcp_state;
-    const auto has_limited = [&](const ResourceSample& p_sample)
+    // The kernel's own answer, so a sampler that always drops the flag fails.
+    tcp_info info{};
+    socklen_t info_length = sizeof(info);
+    Require(::getsockopt(client.Get(), IPPROTO_TCP, TCP_INFO, &info,
+                         &info_length) == 0,
+            "TCP_INFO");
+    if (info_length >= offsetof(tcp_info, tcpi_sndbuf_limited) +
+                           sizeof(info.tcpi_sndbuf_limited))
     {
-      const auto* socket = FindSocket(p_sample, client.Get());
-      Require(socket != nullptr, "TCP client socket is listed");
-      return (socket->flags_ &
-              std::to_underlying(resource_wire::SocketFlags::TcpLimited)) != 0;
-    };
-    fill(120s);
-    // The first sample has no state, so it dumps live: age 0.
-    if (has_limited(cached(::getpid(), 120s, tcp_state)))
-    {
-      fill(121s + 200ms);
-      Require(!has_limited(cached(::getpid(), 122s, tcp_state)),
+      // Frozen: no time passes inside a scan. Stalled: 150 ms pass before
+      // each dump, more than 1/20 of the 2 s between samples.
+      const auto frozen = +[]
+      {
+        return Nanoseconds{0};
+      };
+      const auto stalled = +[]
+      {
+        static Nanoseconds now{0};
+        now += 150ms;
+        return now;
+      };
+      ResourceTargetState tcp_state;
+      const auto sample = [&](Nanoseconds p_now, ResourceTargetState& p_state,
+                              bool p_share, bool p_refresh, auto p_clock)
+      {
+        return probe.Sample(
+            ::getpid(), host,
+            ResourceSampleOptions{.now_ = p_now,
+                                  .share_sockets_ = p_share,
+                                  .refresh_socket_cache_ = p_refresh,
+                                  .target_state_ = &p_state,
+                                  .clock_ = p_clock});
+      };
+      const auto limited = [&](const ResourceSample& p_sample)
+      {
+        const auto* socket = FindSocket(p_sample, client.Get());
+        Require(socket != nullptr, "TCP client socket is listed");
+        return (socket->flags_ &
+                std::to_underlying(resource_wire::SocketFlags::TcpLimited)) !=
+               0;
+      };
+      // Another target dumps at p_dump; the watched one shares it at p_now.
+      const auto shared =
+          [&](Nanoseconds p_dump, Nanoseconds p_now, auto p_dump_clock)
+      {
+        static_cast<void>(
+            sample(p_dump, filler_state, true, true, p_dump_clock));
+        return limited(sample(p_now, tcp_state, true, false, frozen));
+      };
+      const auto direct = [&](Nanoseconds p_now, auto p_clock)
+      {
+        return limited(sample(p_now, tcp_state, false, false, p_clock));
+      };
+      Require(direct(120s, frozen), "the first sample has limited times");
+      Require(!shared(121s + 200ms, 122s, frozen),
               "a moved dump leaves out limited times");
-      fill(123s + 200ms);
-      Require(has_limited(cached(::getpid(), 124s, tcp_state)),
+      Require(shared(123s + 200ms, 124s, frozen),
               "limited times return once the age is steady");
-      Require(!has_limited(
-                  probe.Sample(::getpid(), host,
-                               ResourceSampleOptions{
-                                   .now_ = 126s, .target_state_ = &tcp_state})),
-              "a direct dump after a shared one leaves them out too");
+      Require(!shared(125s + 200ms, 126s, stalled),
+              "a stall inside the shared scan leaves them out");
+      Require(!direct(128s, frozen),
+              "a direct dump after a shared one leaves them out");
+      Require(direct(130s, frozen), "steady direct dumps have limited times");
+      Require(!direct(132s, stalled),
+              "a stall inside a direct scan leaves them out");
     }
   }
   netlink_fd.Reset();

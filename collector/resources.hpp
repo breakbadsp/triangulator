@@ -639,10 +639,21 @@ class ResourceMonitor
     return found != sockets.end() ? &*found : nullptr;
   }
 
+  // Whether shares of the interval may be shown for TCP limited times. The
+  // sampler can read them earlier than the rest of a sample, and withholds
+  // them when that lead changes. A lost sample hides such a change, so the
+  // growth over the gap has no known interval.
+  [[nodiscard]] static bool LimitedShareKnown(const ResourceSample& p_sample,
+                                              const ResourceSample* p_previous)
+  {
+    return p_previous != nullptr &&
+           p_sample.header_.sequence_ == p_previous->header_.sequence_ + 1;
+  }
+
   // One socket for the live view; p_previous gives per-socket growth.
   [[nodiscard]] static Json SocketJson(const resource_wire::Socket& p_socket,
                                        const ResourceSample* p_previous,
-                                       double p_elapsed)
+                                       double p_elapsed, bool p_limited_known)
   {
     using resource_wire::SocketFlags;
     const auto fill = Fill(p_socket);
@@ -701,7 +712,7 @@ class ResourceMonitor
                              std::uint64_t p_before) -> Json
     {
       const auto growth = grew(p_now, p_before);
-      if (!growth || p_elapsed <= 0 ||
+      if (!growth || p_elapsed <= 0 || !p_limited_known ||
           !resource_wire::HasFlag(p_socket.flags_, SocketFlags::TcpLimited))
       {
         return Json{};
@@ -825,7 +836,8 @@ class ResourceMonitor
     JsonArray top;
     for (const auto& socket : p_sample.Sockets())
     {
-      top.push_back(SocketJson(socket, p_previous, elapsed));
+      top.push_back(SocketJson(socket, p_previous, elapsed,
+                               LimitedShareKnown(p_sample, p_previous)));
     }
     sockets.Set("top", std::move(top));
     result.Set("sockets", std::move(sockets));
@@ -1251,7 +1263,7 @@ class ResourceMonitor
         text(",\"rwnd_limited_pct\":");
         const auto growth = grew(socket.rwnd_limited_us_,
                                  before ? before->rwnd_limited_us_ : 0);
-        if (growth && elapsed > 0 &&
+        if (growth && elapsed > 0 && LimitedShareKnown(p_sample, p_previous) &&
             HasFlag(socket.flags_, SocketFlags::TcpLimited))
         {
           fitted &= AppendDouble(

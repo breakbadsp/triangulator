@@ -247,6 +247,11 @@ struct ResourceTargetState
   std::optional<Nanoseconds> sampled_at_;
 };
 
+[[nodiscard]] inline Nanoseconds MonotonicNow()
+{
+  return ClockNow(CLOCK_MONOTONIC);
+}
+
 // Controls shared sock_diag caching in ResourceProbe::Sample(). The defaults
 // run the direct target-filtered path with zero cross-target state.
 struct ResourceSampleOptions
@@ -261,6 +266,8 @@ struct ResourceSampleOptions
   // boundaries in the heavy-scan round-robin cycle).
   bool refresh_socket_cache_ = false;
   ResourceTargetState* target_state_ = nullptr;
+  // Measures how long after now_ each family is dumped. Tests replace it.
+  Nanoseconds (*clock_)() = MonotonicNow;
 };
 
 // Number of consecutive resource-scan positions in a heavy-scan cycle that
@@ -389,6 +396,7 @@ class ResourceProbe final
     {
       InvalidateSocketCache();
     }
+    started_ = p_options.clock_();
     ResourceSample sample;
     p_host.CopyTo(sample.summary_);
     ReadPressure(p_pid, sample);
@@ -715,7 +723,16 @@ class ResourceProbe final
     }
   }
 
-  // Records the age of a family's data. Returns whether the collector can
+  // The time of a dump that starts now, on the scale of the sample's own
+  // timestamp. Reads before the dump can stall, and that time counts too.
+  [[nodiscard]] Nanoseconds DumpTime(
+      const ResourceSampleOptions& p_options) const
+  {
+    return p_options.now_ + (p_options.clock_() - started_);
+  }
+
+  // Records the age of a family's data, negative when it was dumped after
+  // the sample's timestamp. Returns whether the collector can
   // still divide the growth of its counters by the time between samples.
   [[nodiscard]] bool NoteAge(std::size_t p_family_index, Nanoseconds p_age,
                              const ResourceSampleOptions& p_options)
@@ -841,8 +858,9 @@ class ResourceProbe final
       cache.valid_ = false;
       cache.overflowed_ = false;
     }
+    const auto dumped_at = DumpTime(p_options);
     const bool rates_usable =
-        NoteAge(p_family_index, Nanoseconds{0}, p_options);
+        NoteAge(p_family_index, now - dumped_at, p_options);
     SocketFd* target_entry = nullptr;
     bool overflowed = false;
     const auto match_inode = [&](std::uint64_t p_inode) noexcept -> bool
@@ -931,7 +949,7 @@ class ResourceProbe final
       else
       {
         std::ranges::sort(cache.sockets_, {}, &resource_wire::Socket::inode_);
-        cache.captured_at_ = now;
+        cache.captured_at_ = dumped_at;
         cache.valid_ = true;
         cache.overflowed_ = false;
       }
@@ -992,7 +1010,8 @@ class ResourceProbe final
         break;
       }
       ++family_index;
-      rates_usable = NoteAge(family_index, Nanoseconds{0}, p_options);
+      rates_usable = NoteAge(family_index, p_options.now_ - DumpTime(p_options),
+                             p_options);
       ++diag_dumps_;
       if (auto dumped = diag_->DumpInetFiltered(
               static_cast<std::uint8_t>(family),
@@ -1209,6 +1228,7 @@ class ResourceProbe final
   // Sorted by inode. Capacity is reserved at startup and never exceeded.
   std::vector<SocketFd> socket_fds_;
   FullestSockets fullest_;
+  Nanoseconds started_{0};  // the sample's clock_ reading at its start
   std::array<std::optional<Nanoseconds>, 2> tcp_ages_{};  // this sample's
   std::array<SocketFamilyCache, 5> socket_cache_{};
   std::uint64_t diag_dumps_ = 0;
