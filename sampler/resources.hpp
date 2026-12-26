@@ -232,23 +232,153 @@ class HostMemoryProbe
   bool read_ = false;
 };
 
-class ResourceProbe
+// Per-target state that survives across resource samples, separated from
+// ResourceProbe's scratch buffers and shared socket cache so one
+// ResourceProbe can serve all targets sequentially. Reset on session change
+// so a reused PID never inherits an earlier target's unmatched baseline.
+struct ResourceTargetState
+{
+  // Unmatched socket count observed on this target's most recent live
+  // sock_diag dump (e.g. AF_NETLINK, AF_PACKET, or unbound UDP sockets).
+  // nullopt until the target completes a live dump in this session.
+  std::optional<std::uint64_t> direct_unmatched_;
+};
+
+// Controls shared sock_diag caching in ResourceProbe::Sample(). The defaults
+// run the direct target-filtered path with zero cross-target state.
+struct ResourceSampleOptions
+{
+  Nanoseconds now_{0};
+  // Share sock_diag dumps across targets confirmed to be in the sampler's
+  // network namespace. Enable only when multiple live targets share a
+  // multi-slot bucket so a single-target host keeps the target-filtered path.
+  bool share_sockets_ = false;
+  // Drop cached socket families before sampling (set at deterministic bucket
+  // boundaries in the heavy-scan round-robin cycle).
+  bool refresh_socket_cache_ = false;
+  ResourceTargetState* target_state_ = nullptr;
+};
+
+// Number of consecutive resource-scan positions in a heavy-scan cycle that
+// share one sock_diag snapshot before refreshing. Bounded so cached sockets
+// stay within min(p_resource_interval / 2, p_max_age), and deterministic by
+// cycle position so every target keeps the same sample age across consecutive
+// cycles (avoiding wall-clock boundary jitter on tcp_info deltas).
+[[nodiscard]] constexpr std::size_t SocketCacheBucketSize(
+    Nanoseconds p_resource_interval, Nanoseconds p_tick,
+    Nanoseconds p_max_age = std::chrono::seconds{1}) noexcept
+{
+  if (p_resource_interval <= Nanoseconds{0} || p_tick <= Nanoseconds{0})
+  {
+    return 1;
+  }
+  const auto max_age = std::min(p_resource_interval / 2, p_max_age);
+  if (max_age < p_tick)
+  {
+    return 1;
+  }
+  return std::max<std::size_t>(1, static_cast<std::size_t>(max_age / p_tick));
+}
+
+static_assert(SocketCacheBucketSize(std::chrono::seconds{2},
+                                    std::chrono::milliseconds{200}) == 5);
+static_assert(SocketCacheBucketSize(std::chrono::seconds{2},
+                                    std::chrono::seconds{1}) == 1);
+static_assert(SocketCacheBucketSize(std::chrono::seconds{1},
+                                    std::chrono::milliseconds{200}) == 2);
+static_assert(SocketCacheBucketSize(std::chrono::seconds{2},
+                                    std::chrono::milliseconds{100}) == 10);
+static_assert(SocketCacheBucketSize(std::chrono::seconds{60},
+                                    std::chrono::milliseconds{200}) == 5);
+
+class ResourceProbe final
 {
  public:
   // Descriptor links read per sample. A process with more descriptors is
   // still counted, but sockets past this many are not matched.
   static constexpr std::size_t kMaxDescriptorLinks = 4096;
   static constexpr std::size_t kDiagBufferSize = 65536;
+  static constexpr Nanoseconds kMaxSocketCacheAge = std::chrono::seconds{1};
+  // Backoff before retrying cache population for a family whose namespace
+  // socket count exceeded its fixed buffer.
+  static constexpr Nanoseconds kSocketOverflowBackoff =
+      std::chrono::seconds{10};
+  // Per-family socket cache capacities reserved once at startup (8,192
+  // sockets, ~1.25 MiB total across the single shared ResourceProbe).
+  static constexpr std::array<std::size_t, 5> kSocketCacheCapacities{
+      4096,  // AF_UNIX
+      512,   // UDP4
+      512,   // UDP6
+      2048,  // TCP4
+      1024,  // TCP6
+  };
 
   // All of the probe's heap storage is allocated here, at startup.
-  ResourceProbe() : diag_buffer_(kDiagBufferSize)
+  ResourceProbe() : ResourceProbe(kSocketCacheCapacities)
+  {
+  }
+
+  // Explicit capacities for tests exercising overflow and backoff without
+  // creating thousands of OS sockets.
+  explicit ResourceProbe(std::array<std::size_t, 5> p_socket_cache_capacities)
+      : diag_buffer_(kDiagBufferSize)
   {
     socket_fds_.reserve(kMaxDescriptorLinks);
+    for (std::size_t index = 0; index < socket_cache_.size(); ++index)
+    {
+      socket_cache_[index].capacity_ = p_socket_cache_capacities[index];
+      socket_cache_[index].sockets_.reserve(p_socket_cache_capacities[index]);
+    }
+  }
+
+  // Drops cached socket snapshots while keeping overflow backoff intact.
+  void InvalidateSocketCache() noexcept
+  {
+    for (auto& family : socket_cache_)
+    {
+      family.sockets_.clear();
+      family.valid_ = false;
+    }
+  }
+
+  // Drops cached socket snapshots and clears overflow backoff (for reload).
+  void ResetSocketCache() noexcept
+  {
+    for (auto& family : socket_cache_)
+    {
+      family.sockets_.clear();
+      family.valid_ = false;
+      family.overflowed_ = false;
+      family.overflowed_at_ = Nanoseconds{0};
+    }
+  }
+
+  [[nodiscard]] std::uint64_t SocketDiagDumps() const noexcept
+  {
+    return diag_dumps_;
+  }
+  [[nodiscard]] std::uint64_t SocketCacheHits() const noexcept
+  {
+    return cache_hits_;
+  }
+  [[nodiscard]] std::uint64_t SocketCacheOverflows() const noexcept
+  {
+    return cache_overflows_;
   }
 
   // The result views the probe's storage until the next call.
   [[nodiscard]] ResourceSample Sample(int p_pid, const HostMemoryProbe& p_host)
   {
+    return Sample(p_pid, p_host, ResourceSampleOptions{});
+  }
+
+  [[nodiscard]] ResourceSample Sample(int p_pid, const HostMemoryProbe& p_host,
+                                      const ResourceSampleOptions& p_options)
+  {
+    if (p_options.refresh_socket_cache_)
+    {
+      InvalidateSocketCache();
+    }
     ResourceSample sample;
     p_host.CopyTo(sample.summary_);
     ReadPressure(p_pid, sample);
@@ -264,7 +394,7 @@ class ResourceProbe
     }
     else
     {
-      ReadSockets(sample);
+      ReadSockets(same_namespace, p_options, sample);
       ReadSocketLimits(sample);
     }
     ReadNamespaceCounters(p_pid, sample);
@@ -276,12 +406,23 @@ class ResourceProbe
 
   static constexpr std::size_t kTcpStates = Field("tcp_established");
   static_assert(Field("tcp_closing") == kTcpStates + 9);
+  static constexpr std::array<std::string_view, 5> kFamilyNames{
+      "unix", "udp4", "udp6", "tcp4", "tcp6"};
 
   // A socket descriptor of the target, found by the socket's inode.
   struct SocketFd
   {
     std::uint64_t inode_;
     std::uint32_t fd_;
+  };
+
+  struct SocketFamilyCache
+  {
+    std::vector<resource_wire::Socket> sockets_;
+    std::size_t capacity_ = 0;
+    bool valid_ = false;
+    bool overflowed_ = false;
+    Nanoseconds overflowed_at_{0};
   };
 
   // Contents of p_path, valid until the next read, or nullopt.
@@ -533,88 +674,340 @@ class ResourceProbe
                             static_cast<std::size_t>(target_length)};
   }
 
-  void ReadSockets(ResourceSample& p_sample)
+  [[nodiscard]] bool EnsureDiag(ResourceSample& p_sample)
+  {
+    if (diag_)
+    {
+      return true;
+    }
+    auto opened = SocketDiag::Open(diag_buffer_);
+    if (!opened)
+    {
+      Fail(p_sample, "open", opened.error());
+      return false;
+    }
+    diag_.emplace(std::move(*opened));
+    return true;
+  }
+
+  void MatchCachedFamily(const SocketFamilyCache& p_cache,
+                         resource_wire::SummaryValues& p_totals,
+                         std::uint64_t& p_matched)
+  {
+    ++cache_hits_;
+    for (const auto& entry : socket_fds_)
+    {
+      auto found = std::ranges::lower_bound(p_cache.sockets_, entry.inode_, {},
+                                            &resource_wire::Socket::inode_);
+      while (found != p_cache.sockets_.end() && found->inode_ == entry.inode_)
+      {
+        auto socket = *found;
+        socket.fd_ = entry.fd_;
+        ++p_matched;
+        CountSocket(p_totals, socket);
+        fullest_.Add(socket);
+        ++found;
+      }
+    }
+  }
+
+  // Runs one family dump (index 0 = UNIX, 1..4 = UDP4, UDP6, TCP4, TCP6)
+  // against the shared cache. Returns false on a fatal dump error (after
+  // calling Fail()).
+  [[nodiscard]] bool DumpOrMatchFamily(std::size_t p_family_index,
+                                       Nanoseconds p_now,
+                                       ResourceSample& p_sample,
+                                       resource_wire::SummaryValues& p_totals,
+                                       std::uint64_t& p_matched,
+                                       bool& p_used_cached_family)
+  {
+    constexpr std::array<std::pair<int, int>, 4> kInetFamilies{
+        std::pair{AF_INET, IPPROTO_UDP}, std::pair{AF_INET6, IPPROTO_UDP},
+        std::pair{AF_INET, IPPROTO_TCP}, std::pair{AF_INET6, IPPROTO_TCP}};
+    auto& cache = socket_cache_[p_family_index];
+    if (cache.valid_)
+    {
+      p_used_cached_family = true;
+      MatchCachedFamily(cache, p_totals, p_matched);
+      return true;
+    }
+    if (!EnsureDiag(p_sample))
+    {
+      return false;
+    }
+    const bool backed_off =
+        cache.overflowed_ && p_now >= cache.overflowed_at_ &&
+        p_now - cache.overflowed_at_ < kSocketOverflowBackoff;
+    const bool populate_cache = !backed_off && cache.capacity_ > 0;
+    if (populate_cache)
+    {
+      cache.sockets_.clear();
+      cache.valid_ = false;
+      cache.overflowed_ = false;
+    }
+    bool target_hit = false;
+    std::uint32_t matched_fd = 0;
+    bool overflowed = false;
+    const auto match_inode = [&](std::uint64_t p_inode) noexcept -> bool
+    {
+      // Kernel sockets with inode 0 (e.g. closing or anonymous Unix entries)
+      // cannot match any /proc/PID/fd socket:[inode] link.
+      if (p_inode == 0)
+      {
+        return false;
+      }
+      const auto found =
+          std::ranges::lower_bound(socket_fds_, p_inode, {}, &SocketFd::inode_);
+      target_hit = found != socket_fds_.end() && found->inode_ == p_inode;
+      if (target_hit)
+      {
+        matched_fd = found->fd_;
+      }
+      if (!populate_cache)
+      {
+        return target_hit;
+      }
+      if (!overflowed && cache.sockets_.size() < cache.capacity_)
+      {
+        return true;
+      }
+      overflowed = true;
+      return target_hit;
+    };
+    const auto keep = [&](resource_wire::Socket p_socket)
+    {
+      if (populate_cache && !overflowed)
+      {
+        cache.sockets_.push_back(p_socket);
+      }
+      if (target_hit)
+      {
+        p_socket.fd_ = matched_fd;
+        ++p_matched;
+        CountSocket(p_totals, p_socket);
+        fullest_.Add(p_socket);
+      }
+    };
+    ++diag_dumps_;
+    if (p_family_index == 0)
+    {
+      if (auto dumped = diag_->DumpUnixFiltered(match_inode, keep);
+          !dumped && dumped.error() != ENOENT)
+      {
+        if (populate_cache)
+        {
+          cache.sockets_.clear();
+        }
+        Fail(p_sample, "unix dump", dumped.error());
+        return false;
+      }
+    }
+    else
+    {
+      const auto [family, protocol] = kInetFamilies[p_family_index - 1];
+      if (auto dumped = diag_->DumpInetFiltered(
+              static_cast<std::uint8_t>(family),
+              static_cast<std::uint8_t>(protocol), match_inode, keep);
+          !dumped && dumped.error() != EAFNOSUPPORT && dumped.error() != ENOENT)
+      {
+        if (populate_cache)
+        {
+          cache.sockets_.clear();
+        }
+        Fail(p_sample, "inet dump", dumped.error());
+        return false;
+      }
+    }
+    if (populate_cache)
+    {
+      if (overflowed)
+      {
+        cache.sockets_.clear();
+        cache.valid_ = false;
+        cache.overflowed_ = true;
+        cache.overflowed_at_ = p_now;
+        ++cache_overflows_;
+        logger_.Warn(
+            "shared {} sock_diag cache exceeded {} sockets; using "
+            "per-target filtering for {} s",
+            kFamilyNames[p_family_index], cache.capacity_,
+            std::chrono::duration_cast<std::chrono::seconds>(
+                kSocketOverflowBackoff)
+                .count());
+      }
+      else
+      {
+        std::ranges::sort(cache.sockets_, {}, &resource_wire::Socket::inode_);
+        cache.valid_ = true;
+        cache.overflowed_ = false;
+      }
+    }
+    return true;
+  }
+
+  // Direct target-filtered dump (identical to single-target master path).
+  void ReadSocketsDirect(ResourceTargetState* p_state, ResourceSample& p_sample)
+  {
+    auto totals = p_sample.summary_;
+    ClearSocketTotals(totals);
+    std::uint64_t matched = 0;
+    fullest_.Clear();
+    if (!EnsureDiag(p_sample))
+    {
+      return;
+    }
+    // Cache the matched fd between the inode pre-filter and the full
+    // attribute decode, avoiding a second binary search per matched socket.
+    std::uint32_t matched_fd = 0;
+    const auto match_inode = [&](std::uint64_t p_inode) noexcept -> bool
+    {
+      const auto found =
+          std::ranges::lower_bound(socket_fds_, p_inode, {}, &SocketFd::inode_);
+      if (found != socket_fds_.end() && found->inode_ == p_inode)
+      {
+        matched_fd = found->fd_;
+        return true;
+      }
+      return false;
+    };
+    const auto keep = [&](resource_wire::Socket p_socket)
+    {
+      p_socket.fd_ = matched_fd;
+      ++matched;
+      CountSocket(totals, p_socket);
+      fullest_.Add(p_socket);
+    };
+    // Dump cheap families first (UNIX ~0.17 ms, UDP ~0.02 ms) before TCP4
+    // and TCP6 (~1.2-1.7 ms each for the kernel ehash table walk). Once
+    // every deduplicated socket inode of the target has been matched, skip
+    // the remaining families.
+    ++diag_dumps_;
+    if (auto dumped = diag_->DumpUnixFiltered(match_inode, keep);
+        !dumped && dumped.error() != ENOENT)
+    {
+      Fail(p_sample, "unix dump", dumped.error());
+      return;
+    }
+    for (const auto& [family, protocol] :
+         {std::pair{AF_INET, IPPROTO_UDP}, std::pair{AF_INET6, IPPROTO_UDP},
+          std::pair{AF_INET, IPPROTO_TCP}, std::pair{AF_INET6, IPPROTO_TCP}})
+    {
+      if (matched >= socket_fds_.size())
+      {
+        break;
+      }
+      ++diag_dumps_;
+      if (auto dumped = diag_->DumpInetFiltered(
+              static_cast<std::uint8_t>(family),
+              static_cast<std::uint8_t>(protocol), match_inode, keep);
+          !dumped)
+      {
+        // EAFNOSUPPORT/ENOENT: no IPv6 or no UDP diag module; nothing of
+        // that kind exists to list.
+        if (dumped.error() != EAFNOSUPPORT && dumped.error() != ENOENT)
+        {
+          Fail(p_sample, "inet dump", dumped.error());
+          return;
+        }
+      }
+    }
+    const std::uint64_t unmatched =
+        socket_fds_.size() -
+        std::min<std::uint64_t>(socket_fds_.size(), matched);
+    if (p_state != nullptr)
+    {
+      p_state->direct_unmatched_ = unmatched;
+    }
+    totals[Field("sockets_matched")] = matched;
+    totals[Field("sockets_unmatched")] = unmatched;
+    p_sample.summary_ = totals;
+    p_sample.sockets_ = fullest_.Sorted();
+    if (fullest_.Truncated())
+    {
+      p_sample.flags_ = p_sample.flags_ | Flags::SocketsTruncated;
+    }
+  }
+
+  void ReadSockets(std::optional<bool> p_same_namespace,
+                   const ResourceSampleOptions& p_options,
+                   ResourceSample& p_sample)
   {
     if (links_hidden_ ||
         p_sample.summary_[Field("fd_sockets")] == resource_wire::kUnavailable)
     {
       return;
     }
+    if (socket_fds_.empty())
+    {
+      ClearSocketTotals(p_sample.summary_);
+      p_sample.summary_[Field("sockets_matched")] = 0;
+      p_sample.summary_[Field("sockets_unmatched")] = 0;
+      if (p_options.target_state_ != nullptr)
+      {
+        p_options.target_state_->direct_unmatched_ = 0;
+      }
+      return;
+    }
+    // Share dumps only across targets confirmed to be in the sampler's own
+    // network namespace (never when ns/net was unreadable).
+    const bool use_cache = p_options.share_sockets_ && p_same_namespace == true;
+    if (!use_cache)
+    {
+      ReadSocketsDirect(p_options.target_state_, p_sample);
+      return;
+    }
     // Count into a copy, so a failed dump leaves the totals unavailable.
     auto totals = p_sample.summary_;
     ClearSocketTotals(totals);
     std::uint64_t matched = 0;
+    bool used_cached_family = false;
     fullest_.Clear();
-    if (!socket_fds_.empty())
+    for (std::size_t family = 0; family < socket_cache_.size(); ++family)
     {
-      if (!diag_)
+      if (matched >= socket_fds_.size())
       {
-        auto opened = SocketDiag::Open(diag_buffer_);
-        if (!opened)
-        {
-          Fail(p_sample, "open", opened.error());
-          return;
-        }
-        diag_.emplace(std::move(*opened));
+        break;
       }
-      // Cache the matched fd between the inode pre-filter and the full
-      // attribute decode, avoiding a second binary search per matched socket.
-      std::uint32_t matched_fd = 0;
-      const auto match_inode = [&](std::uint64_t p_inode) noexcept -> bool
+      if (!DumpOrMatchFamily(family, p_options.now_, p_sample, totals, matched,
+                             used_cached_family))
       {
-        const auto found = std::ranges::lower_bound(socket_fds_, p_inode, {},
-                                                    &SocketFd::inode_);
-        if (found != socket_fds_.end() && found->inode_ == p_inode)
-        {
-          matched_fd = found->fd_;
-          return true;
-        }
-        return false;
-      };
-      const auto keep = [&](resource_wire::Socket p_socket)
-      {
-        p_socket.fd_ = matched_fd;
-        ++matched;
-        CountSocket(totals, p_socket);
-        fullest_.Add(p_socket);
-      };
-      // Dump cheap families first (UNIX ~0.17 ms, UDP ~0.02 ms) before TCP4
-      // and TCP6 (~1.2-1.7 ms each for the kernel ehash table walk). Once
-      // every deduplicated socket inode of the target has been matched, skip
-      // the remaining families.
-      if (auto dumped = diag_->DumpUnixFiltered(match_inode, keep);
-          !dumped && dumped.error() != ENOENT)
-      {
-        Fail(p_sample, "unix dump", dumped.error());
         return;
       }
-      for (const auto& [family, protocol] :
-           {std::pair{AF_INET, IPPROTO_UDP}, std::pair{AF_INET6, IPPROTO_UDP},
-            std::pair{AF_INET, IPPROTO_TCP}, std::pair{AF_INET6, IPPROTO_TCP}})
+    }
+    const std::uint64_t unmatched =
+        socket_fds_.size() -
+        std::min<std::uint64_t>(socket_fds_.size(), matched);
+    if (!used_cached_family)
+    {
+      if (p_options.target_state_ != nullptr)
       {
-        if (matched >= socket_fds_.size())
-        {
-          break;
-        }
-        if (auto dumped = diag_->DumpInetFiltered(
-                static_cast<std::uint8_t>(family),
-                static_cast<std::uint8_t>(protocol), match_inode, keep);
-            !dumped)
-        {
-          // EAFNOSUPPORT/ENOENT: no IPv6 or no UDP diag module; nothing of
-          // that kind exists to list.
-          if (dumped.error() != EAFNOSUPPORT && dumped.error() != ENOENT)
-          {
-            Fail(p_sample, "inet dump", dumped.error());
-            return;
-          }
-        }
+        p_options.target_state_->direct_unmatched_ = unmatched;
+      }
+    }
+    else
+    {
+      const std::uint64_t baseline =
+          p_options.target_state_ != nullptr &&
+                  p_options.target_state_->direct_unmatched_.has_value()
+              ? *p_options.target_state_->direct_unmatched_
+              : 0;
+      if (unmatched > baseline)
+      {
+        // Newly opened socket(s) absent from the earlier shared dump (or no
+        // non-listable baseline yet): fall back to a direct target-filtered
+        // dump so live sockets are never hidden or marked unmatched.
+        ReadSocketsDirect(p_options.target_state_, p_sample);
+        return;
+      }
+      if (p_options.target_state_ != nullptr)
+      {
+        // Follow closed non-listable sockets down. A stale, higher baseline
+        // would hide the next socket the target opens after a shared dump.
+        p_options.target_state_->direct_unmatched_ = unmatched;
       }
     }
     totals[Field("sockets_matched")] = matched;
-    totals[Field("sockets_unmatched")] =
-        socket_fds_.size() -
-        std::min<std::uint64_t>(socket_fds_.size(), matched);
+    totals[Field("sockets_unmatched")] = unmatched;
     p_sample.summary_ = totals;
     p_sample.sockets_ = fullest_.Sorted();
     if (fullest_.Truncated())
@@ -767,6 +1160,10 @@ class ResourceProbe
   // Sorted by inode. Capacity is reserved at startup and never exceeded.
   std::vector<SocketFd> socket_fds_;
   FullestSockets fullest_;
+  std::array<SocketFamilyCache, 5> socket_cache_{};
+  std::uint64_t diag_dumps_ = 0;
+  std::uint64_t cache_hits_ = 0;
+  std::uint64_t cache_overflows_ = 0;
   bool links_hidden_ = false;
 };
 

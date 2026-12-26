@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -1866,6 +1867,459 @@ void TestResourceProbe()
           "PSI avg10 is a percentage in hundredths");
 }
 
+// Exercises the shared sock_diag cache across two processes in the same
+// network namespace: cache hit with per-target fds, real refresh after socket
+// queue mutation, direct fallback when a target opens a new socket after the
+// cached dump, non-listable baseline tracking + ResetSession() clearing,
+// cross-namespace isolation, overflow/backoff/warning, and deterministic
+// cycle-bucket rate stability.
+void TestResourceProbeSharedSocketCache()
+{
+  int parent_unix[2]{};
+  Require(
+      ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, parent_unix) == 0,
+      "parent unix socketpair");
+  FileDescriptor parent_writer{parent_unix[0]};
+  FileDescriptor parent_reader{parent_unix[1]};
+  const std::string parent_msg(200, 'p');
+  Require(::write(parent_writer.Get(), parent_msg.data(), parent_msg.size()) ==
+              static_cast<ssize_t>(parent_msg.size()),
+          "parent unix write");
+
+  int cmd_pipe[2]{};
+  int reply_pipe[2]{};
+  Require(
+      ::pipe2(cmd_pipe, O_CLOEXEC) == 0 && ::pipe2(reply_pipe, O_CLOEXEC) == 0,
+      "child control pipes");
+  const pid_t child = ::fork();
+  Require(child >= 0, "fork child for shared socket cache test");
+  if (child == 0)
+  {
+    ::close(cmd_pipe[1]);
+    ::close(reply_pipe[0]);
+    int child_unix[2]{};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, child_unix) != 0)
+    {
+      ::_exit(1);
+    }
+    const std::string initial(450, 'c');
+    if (::write(child_unix[0], initial.data(), initial.size()) !=
+        static_cast<ssize_t>(initial.size()))
+    {
+      ::_exit(2);
+    }
+    const std::uint32_t fd1 = static_cast<std::uint32_t>(child_unix[1]);
+    if (::write(reply_pipe[1], &fd1, sizeof(fd1)) !=
+        static_cast<ssize_t>(sizeof(fd1)))
+    {
+      ::_exit(3);
+    }
+    int extra_unix[2]{-1, -1};
+    char command = 0;
+    while (::read(cmd_pipe[0], &command, 1) == 1)
+    {
+      if (command == 'm')
+      {
+        // Mutate existing socket queue length so a refresh must observe growth.
+        const std::string extra(300, 'm');
+        if (::write(child_unix[0], extra.data(), extra.size()) !=
+            static_cast<ssize_t>(extra.size()))
+        {
+          ::_exit(4);
+        }
+        const std::uint32_t ack = 1;
+        static_cast<void>(::write(reply_pipe[1], &ack, sizeof(ack)));
+      }
+      else if (command == 'n')
+      {
+        // Open a brand-new socket after the parent already populated the cache.
+        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, extra_unix) !=
+            0)
+        {
+          ::_exit(5);
+        }
+        const std::string fresh(123, 'n');
+        if (::write(extra_unix[0], fresh.data(), fresh.size()) !=
+            static_cast<ssize_t>(fresh.size()))
+        {
+          ::_exit(6);
+        }
+        const std::uint32_t fd2 = static_cast<std::uint32_t>(extra_unix[1]);
+        static_cast<void>(::write(reply_pipe[1], &fd2, sizeof(fd2)));
+      }
+      else
+      {
+        break;
+      }
+    }
+    ::_exit(0);
+  }
+  ::close(cmd_pipe[0]);
+  ::close(reply_pipe[1]);
+  FileDescriptor cmd_fd{cmd_pipe[1]};
+  FileDescriptor reply_fd{reply_pipe[0]};
+  std::uint32_t child_reader_fd = 0;
+  Require(::read(reply_fd.Get(), &child_reader_fd, sizeof(child_reader_fd)) ==
+              static_cast<ssize_t>(sizeof(child_reader_fd)),
+          "child reports initial socket fd");
+
+  ResourceProbe probe;
+  HostMemoryProbe host;
+  host.Refresh(Nanoseconds{0}, Nanoseconds{0});
+  ResourceTargetState parent_state;
+  ResourceTargetState child_state;
+
+  // Cycle 1, position 0: parent refreshes and populates the shared cache.
+  const auto parent_c1 =
+      probe.Sample(::getpid(), host,
+                   ResourceSampleOptions{.now_ = 100s,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = true,
+                                         .target_state_ = &parent_state});
+  const auto dumps_after_parent = probe.SocketDiagDumps();
+  Require(dumps_after_parent >= 1 && probe.SocketCacheHits() == 0,
+          "first target in bucket populates cache via live sock_diag dumps");
+  const auto* parent_sock_c1 = FindSocket(parent_c1, parent_reader.Get());
+  Require(parent_sock_c1 != nullptr && parent_sock_c1->rx_queue_ == 200,
+          "parent socket matched on populate");
+
+  // Cycle 1, position 1: child hits cached UNIX dump with 0 new netlink dumps
+  // and receives its own fd number and queue depth.
+  const auto child_c1 =
+      probe.Sample(child, host,
+                   ResourceSampleOptions{.now_ = 100s + 200ms,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = false,
+                                         .target_state_ = &child_state});
+  Require(probe.SocketDiagDumps() == dumps_after_parent &&
+              probe.SocketCacheHits() >= 1,
+          "second target in same netns hits shared sock_diag cache");
+  const auto* child_sock_c1 = FindSocket(child_c1, child_reader_fd);
+  Require(child_sock_c1 != nullptr && child_sock_c1->rx_queue_ == 450 &&
+              child_sock_c1->fd_ == child_reader_fd,
+          "child socket matched from cache with child's own fd");
+  Require(child_c1.summary_[Field("sockets_unmatched")] == 0,
+          "child has zero unmatched sockets on clean cache hit");
+
+  // Mutate both parent and child socket queues, then start cycle 2 with
+  // refresh_socket_cache_ = true and verify both targets see the new queues.
+  const std::string parent_more(150, 'q');
+  Require(
+      ::write(parent_writer.Get(), parent_more.data(), parent_more.size()) ==
+          static_cast<ssize_t>(parent_more.size()),
+      "mutate parent socket queue");
+  const char mutate_cmd = 'm';
+  std::uint32_t ack = 0;
+  Require(::write(cmd_fd.Get(), &mutate_cmd, 1) == 1 &&
+              ::read(reply_fd.Get(), &ack, sizeof(ack)) ==
+                  static_cast<ssize_t>(sizeof(ack)),
+          "child mutated its socket queue");
+
+  const auto parent_c2 =
+      probe.Sample(::getpid(), host,
+                   ResourceSampleOptions{.now_ = 102s,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = true,
+                                         .target_state_ = &parent_state});
+  const auto dumps_after_c2_parent = probe.SocketDiagDumps();
+  const auto* parent_sock_c2 = FindSocket(parent_c2, parent_reader.Get());
+  Require(parent_sock_c2 != nullptr && parent_sock_c2->rx_queue_ == 350,
+          "parent observes mutated queue after cache refresh");
+
+  const auto child_c2 =
+      probe.Sample(child, host,
+                   ResourceSampleOptions{.now_ = 102s + 200ms,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = false,
+                                         .target_state_ = &child_state});
+  Require(probe.SocketDiagDumps() == dumps_after_c2_parent,
+          "child hits refreshed cycle-2 cache without extra dumps");
+  const auto* child_sock_c2 = FindSocket(child_c2, child_reader_fd);
+  Require(child_sock_c2 != nullptr && child_sock_c2->rx_queue_ == 750,
+          "child observes mutated queue from refreshed cache");
+
+  // S1: Child opens a brand-new socket AFTER cycle 2 populated the cache.
+  // The unmatched count exceeds child_state.direct_unmatched_ (0), forcing an
+  // immediate direct target-filtered fallback so the new socket is not hidden.
+  const char new_sock_cmd = 'n';
+  std::uint32_t child_new_fd = 0;
+  Require(::write(cmd_fd.Get(), &new_sock_cmd, 1) == 1 &&
+              ::read(reply_fd.Get(), &child_new_fd, sizeof(child_new_fd)) ==
+                  static_cast<ssize_t>(sizeof(child_new_fd)),
+          "child opened new socket after cached dump");
+  const auto dumps_before_new = probe.SocketDiagDumps();
+  const auto child_new =
+      probe.Sample(child, host,
+                   ResourceSampleOptions{.now_ = 102s + 400ms,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = false,
+                                         .target_state_ = &child_state});
+  Require(probe.SocketDiagDumps() > dumps_before_new,
+          "newly opened socket triggers direct sock_diag fallback");
+  const auto* found_new = FindSocket(child_new, child_new_fd);
+  Require(
+      found_new != nullptr && found_new->rx_queue_ == 123 &&
+          child_new.summary_[Field("sockets_unmatched")] == 0,
+      "newly opened socket is matched immediately, never falsely unmatched");
+
+  // S1 + ResetSession: a target with a permanent non-listable AF_NETLINK
+  // socket learns its baseline on its first fallback, then hits cache on
+  // subsequent cycles; clearing ResourceTargetState (PID reuse / ResetSession)
+  // forces re-establishing the baseline.
+  FileDescriptor netlink_fd{
+      ::socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG)};
+  Require(static_cast<bool>(netlink_fd), "open non-listable netlink socket");
+  ResourceTargetState netlink_state;
+  // Populate cache using child first so parent tries the cached path.
+  static_cast<void>(
+      probe.Sample(child, host,
+                   ResourceSampleOptions{.now_ = 104s,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = true,
+                                         .target_state_ = &child_state}));
+  const auto dumps_before_baseline = probe.SocketDiagDumps();
+  const auto parent_learn =
+      probe.Sample(::getpid(), host,
+                   ResourceSampleOptions{.now_ = 104s + 200ms,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = false,
+                                         .target_state_ = &netlink_state});
+  Require(probe.SocketDiagDumps() > dumps_before_baseline &&
+              netlink_state.direct_unmatched_.has_value() &&
+              *netlink_state.direct_unmatched_ >= 1 &&
+              parent_learn.summary_[Field("sockets_unmatched")] ==
+                  *netlink_state.direct_unmatched_,
+          "first cached sample with non-listable socket establishes baseline");
+  // Next cycle: child refreshes all 5 families or UNIX, then parent hits cache
+  // without falling back because unmatched <= baseline.
+  const auto dumps_before_reuse = probe.SocketDiagDumps();
+  const auto hits_before_reuse = probe.SocketCacheHits();
+  static_cast<void>(
+      probe.Sample(::getpid(), host,
+                   ResourceSampleOptions{.now_ = 104s + 400ms,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = false,
+                                         .target_state_ = &netlink_state}));
+  Require(probe.SocketDiagDumps() == dumps_before_reuse &&
+              probe.SocketCacheHits() > hits_before_reuse,
+          "steady non-listable socket matches baseline and stays on cache hit");
+  // Closing the non-listable socket lowers the baseline on a cache hit, so it
+  // cannot mask a socket opened after a later shared dump.
+  const auto baseline_before_close = *netlink_state.direct_unmatched_;
+  netlink_fd.Reset();
+  static_cast<void>(
+      probe.Sample(::getpid(), host,
+                   ResourceSampleOptions{.now_ = 104s + 500ms,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = false,
+                                         .target_state_ = &netlink_state}));
+  Require(probe.SocketDiagDumps() == dumps_before_reuse &&
+              netlink_state.direct_unmatched_ == baseline_before_close - 1,
+          "closed non-listable socket lowers the baseline without a dump");
+  // Simulate ResetSession() on PID reuse: cleared state re-runs direct dump.
+  netlink_state = {};
+  const auto dumps_before_reset = probe.SocketDiagDumps();
+  static_cast<void>(
+      probe.Sample(::getpid(), host,
+                   ResourceSampleOptions{.now_ = 104s + 600ms,
+                                         .share_sockets_ = true,
+                                         .refresh_socket_cache_ = false,
+                                         .target_state_ = &netlink_state}));
+  Require(probe.SocketDiagDumps() > dumps_before_reset &&
+              netlink_state.direct_unmatched_.has_value(),
+          "ResetSession clears direct_unmatched_ baseline on PID reuse");
+
+  // Cleanup first child.
+  cmd_fd.Reset();
+  int status = 0;
+  Require(::waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "same-netns child exited cleanly");
+
+  // Cross-namespace isolation: a child in a separate network namespace must
+  // NEVER read the sampler's shared socket cache.
+  {
+    int ns_ready[2]{};
+    int ns_stop[2]{};
+    Require(
+        ::pipe2(ns_ready, O_CLOEXEC) == 0 && ::pipe2(ns_stop, O_CLOEXEC) == 0,
+        "netns child pipes");
+    const pid_t isolated = ::fork();
+    Require(isolated >= 0, "fork isolated netns child");
+    if (isolated == 0)
+    {
+      ::close(ns_ready[0]);
+      ::close(ns_stop[1]);
+      char result = 'o';
+      if (::unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0)
+      {
+        result = 's';
+      }
+      else
+      {
+        int sock[2]{};
+        static_cast<void>(
+            ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sock));
+      }
+      static_cast<void>(::write(ns_ready[1], &result, 1));
+      char byte = 0;
+      static_cast<void>(::read(ns_stop[0], &byte, 1));
+      ::_exit(0);
+    }
+    ::close(ns_ready[1]);
+    ::close(ns_stop[0]);
+    FileDescriptor ns_ready_fd{ns_ready[0]};
+    FileDescriptor ns_stop_fd{ns_stop[1]};
+    char ns_status = 0;
+    Require(::read(ns_ready_fd.Get(), &ns_status, 1) == 1,
+            "netns child reported status");
+    if (ns_status == 'o')
+    {
+      // Populate parent cache, then sample the isolated child.
+      static_cast<void>(
+          probe.Sample(::getpid(), host,
+                       ResourceSampleOptions{.now_ = 110s,
+                                             .share_sockets_ = true,
+                                             .refresh_socket_cache_ = true,
+                                             .target_state_ = &parent_state}));
+      const auto hits_before_iso = probe.SocketCacheHits();
+      const auto dumps_before_iso = probe.SocketDiagDumps();
+      const auto iso_sample =
+          probe.Sample(isolated, host,
+                       ResourceSampleOptions{.now_ = 110s + 200ms,
+                                             .share_sockets_ = true,
+                                             .refresh_socket_cache_ = false});
+      Require(
+          resource_wire::HasFlag(iso_sample.flags_,
+                                 resource_wire::Flags::OtherNetworkNamespace),
+          "isolated child flagged as OtherNetworkNamespace");
+      Require(probe.SocketCacheHits() == hits_before_iso &&
+                  probe.SocketDiagDumps() == dumps_before_iso &&
+                  iso_sample.sockets_.empty() &&
+                  iso_sample.summary_[Field("sockets_matched")] ==
+                      resource_wire::kUnavailable,
+              "different-netns target never reads sampler-netns socket cache");
+    }
+    ns_stop_fd.Reset();
+    int iso_status = 0;
+    Require(::waitpid(isolated, &iso_status, 0) == isolated,
+            "isolated child reaped");
+  }
+
+  // S3: Cache overflow triggers direct target-filtered fallback, increments
+  // overflow count, backs off for kSocketOverflowBackoff, and retries after.
+  {
+    int extra_pair[2]{};
+    Require(
+        ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, extra_pair) == 0,
+        "extra unix socketpair for overflow test");
+    FileDescriptor extra_a{extra_pair[0]};
+    FileDescriptor extra_b{extra_pair[1]};
+    ResourceProbe tiny_probe{{2, 2, 2, 2, 2}};
+    ResourceTargetState tiny_state;
+    const auto direct_ref =
+        probe.Sample(::getpid(), host, ResourceSampleOptions{});
+    const auto first =
+        tiny_probe.Sample(::getpid(), host,
+                          ResourceSampleOptions{.now_ = 200s,
+                                                .share_sockets_ = true,
+                                                .refresh_socket_cache_ = true,
+                                                .target_state_ = &tiny_state});
+    Require(tiny_probe.SocketCacheOverflows() >= 1 &&
+                tiny_probe.SocketCacheHits() == 0,
+            "undersized UNIX cache overflows and logs warning");
+    Require(FindSocket(first, parent_reader.Get()) != nullptr &&
+                first.summary_[Field("unix_sockets")] >= 4 &&
+                first.summary_[Field("sockets_matched")] ==
+                    direct_ref.summary_[Field("sockets_matched")] &&
+                first.summary_[Field("sockets_matched")] +
+                        first.summary_[Field("sockets_unmatched")] ==
+                    first.summary_[Field("fd_sockets")],
+            "overflowing sample matches every target socket via fallback");
+    const auto overflows_after_first = tiny_probe.SocketCacheOverflows();
+    // Within backoff window: skips cache population, no new overflow.
+    const auto during_backoff =
+        tiny_probe.Sample(::getpid(), host,
+                          ResourceSampleOptions{.now_ = 200s + 1s,
+                                                .share_sockets_ = true,
+                                                .refresh_socket_cache_ = false,
+                                                .target_state_ = &tiny_state});
+    Require(tiny_probe.SocketCacheOverflows() == overflows_after_first &&
+                tiny_probe.SocketCacheHits() == 0 &&
+                FindSocket(during_backoff, parent_reader.Get()) != nullptr,
+            "overflow backoff skips cache population while keeping matches");
+    // Past kSocketOverflowBackoff: retries cache population cleanly.
+    const auto after_backoff = tiny_probe.Sample(
+        ::getpid(), host,
+        ResourceSampleOptions{
+            .now_ = 200s + ResourceProbe::kSocketOverflowBackoff + 1s,
+            .share_sockets_ = true,
+            .refresh_socket_cache_ = true,
+            .target_state_ = &tiny_state});
+    Require(tiny_probe.SocketCacheOverflows() > overflows_after_first &&
+                FindSocket(after_backoff, parent_reader.Get()) != nullptr,
+            "cache retries population after overflow backoff expires");
+  }
+
+  // S2: Verify deterministic cycle-bucket invalidation keeps exact 1.000x
+  // dump_delta == header_delta across 4, 6, 12, and 16 targets at 1 Hz and
+  // 5 Hz (including cycles stretched by a memory turn).
+  for (const auto tick_ms : {200, 1000})
+  {
+    const auto tick = std::chrono::milliseconds{tick_ms};
+    const auto resource_interval = std::chrono::seconds{2};
+    const auto bucket = SocketCacheBucketSize(resource_interval, tick);
+    const auto interval_ticks = IntervalTicks(resource_interval, tick);
+    for (const std::size_t targets : {4u, 6u, 12u, 16u})
+    {
+      HeavySchedule schedule;
+      std::array<std::optional<std::int64_t>, 16> prev_header_ms{};
+      std::array<std::optional<std::int64_t>, 16> prev_dump_ms{};
+      std::array<std::optional<std::int64_t>, 16> prev_age_ms{};
+      std::optional<std::int64_t> active_dump_ms;
+      std::int64_t now_ms = 0;
+      std::size_t cycle = 0;
+      for (int step = 0; step < 200; ++step, now_ms += tick_ms)
+      {
+        const bool memory_waiting = (cycle == 2 || cycle == 4);
+        const auto pos = schedule.Next({.resource_targets_ = targets,
+                                        .memory_waiting_ = memory_waiting,
+                                        .interval_ticks_ = interval_ticks});
+        if (!pos)
+        {
+          continue;
+        }
+        if (*pos == 0)
+        {
+          ++cycle;
+        }
+        if (*pos % bucket == 0)
+        {
+          active_dump_ms.reset();
+        }
+        if (!active_dump_ms)
+        {
+          active_dump_ms = now_ms;
+        }
+        const auto age_ms = now_ms - *active_dump_ms;
+        Require(age_ms >= 0 && age_ms <= 1000,
+                "cached socket age stays bounded within 1 s");
+        if (prev_header_ms[*pos])
+        {
+          const auto header_delta = now_ms - *prev_header_ms[*pos];
+          const auto dump_delta = *active_dump_ms - *prev_dump_ms[*pos];
+          Require(age_ms == *prev_age_ms[*pos] && dump_delta == header_delta,
+                  "deterministic bucket keeps exact 1.0x delta ratio");
+        }
+        prev_header_ms[*pos] = now_ms;
+        prev_dump_ms[*pos] = *active_dump_ms;
+        prev_age_ms[*pos] = age_ms;
+      }
+      Require(cycle >= 5, "simulated at least five heavy cycles");
+    }
+  }
+}
+
 }  // namespace
 
 std::size_t OpenDescriptors()
@@ -3418,6 +3872,7 @@ int main()
     TestMemoryCgroupAndInterfaceParsing();
     TestSocketRanking();
     TestResourceProbe();
+    TestResourceProbeSharedSocketCache();
     TestMemoryParsing();
     TestMemoryProbe();
     TestMemoryProbePartialMaps();
