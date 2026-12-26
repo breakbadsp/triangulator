@@ -1,5 +1,6 @@
 """Check target routing and API isolation with real UDP and HTTP sockets."""
 
+import itertools
 import json
 import os
 from pathlib import Path
@@ -701,9 +702,15 @@ class SocketPeerTests(CollectorCase):
         self.send(announce(101, "orders", pid=123))
         self.send(announce(202, "billing", pid=456))
         self.send(announce(303, "report", pid=789))
-        self.send(tick(101, pid=123))
-        self.send(tick(202, pid=456))
-        self.send(tick(303, pid=789))
+        ticks = itertools.count()
+
+        def tick_all():
+            # A view is rebuilt on new data, so tick like a real sampler does.
+            sequence = next(ticks)
+            for session, pid in ((101, 123), (202, 456), (303, 789)):
+                self.send(tick(session, pid=pid, sequence=sequence))
+
+        tick_all()
         for packet in (*tcp_sample(101, 123, orders, billing),
                        *tcp_sample(202, 456, billing, orders),
                        *tcp_sample(303, 789, ("10.0.0.3", 41001), ("10.0.0.9", 5432)),
@@ -714,6 +721,7 @@ class SocketPeerTests(CollectorCase):
             return self.fetch(f"/api/live?target=host-a/{target}")
 
         def peer(target):
+            tick_all()
             top = view(target)["resources"]["sockets"]["top"]
             return top[0].get("counterparty") if top else None
 
@@ -722,7 +730,7 @@ class SocketPeerTests(CollectorCase):
                                           "id": "billing", "pid": 456, "match": "connection"})
         self.assertEqual(peer("billing")["key"], "host-a/orders")
         self.assertEqual(peer("report"), {"kind": "label", "label": "orders-db"})
-        self.wait_for(lambda: view("billing")["process"]["parent_target"])
+        self.wait_for(lambda: tick_all() or view("billing")["process"]["parent_target"])
         self.assertEqual(view("billing")["process"]["parent_target"],
                          {"key": "host-a/orders", "host": "host-a", "id": "orders", "pid": 123})
 
