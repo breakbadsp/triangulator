@@ -41,6 +41,40 @@ export function frame(
   };
 }
 describe("displayed observations", () => {
+  it.each([
+    ["a planned stop", { reason: "exited", exit_code: 0 }, "live"],
+    ["a failed exit", { reason: "exited", exit_code: 3 }, "final"],
+    ["a kill", { reason: "killed", signal: 9 }, "final"],
+    ["an unknown exit", { reason: "not_reported", exit_code: null }, "final"],
+  ])(
+    "after %s, a new process shows the right view (case %#)",
+    (_name, end, mode) => {
+      const exit = {
+        pid: 9,
+        session: "old",
+        name: "app",
+        ended_at: 2001,
+        next_session: "down",
+        ...end,
+      };
+      const down = {
+        ...frame(2001, "down", 0),
+        threads: [],
+        exit,
+      };
+      down.health.target_absent = true;
+      let state = receiveLive(initialObservations("x"), frame(2000), 2000);
+      state = receiveLive(state, down, 2001);
+      expect(displayed(state)?.mode.kind).toBe("final");
+      // The new session starts before its first thread sample.
+      const starting = { ...frame(2002, "new", 10), threads: [], exit };
+      state = receiveLive(state, starting, 2002);
+      expect(displayed(state)?.mode.kind).toBe("final");
+      state = receiveLive(state, { ...frame(2003, "new", 10), exit }, 2003);
+      expect(displayed(state)?.mode.kind).toBe(mode);
+      expect(displayed(state)?.view.health.pid).toBe(mode === "live" ? 10 : 9);
+    },
+  );
   it("keeps recorded analysis isolated while retaining every live graph point", () => {
     let state = receiveLive(
       initialObservations("host/app"),

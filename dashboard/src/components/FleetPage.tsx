@@ -14,7 +14,7 @@ import { useTargetControl } from "../hooks/useTargetControl";
 import { TargetDialog } from "./TargetDialog";
 import { getJson } from "../api/client";
 import { readTileOrder, saveTileOrder } from "../api/fleetOrder";
-import { lastTarget } from "../api/viewStorage";
+import { lastTarget, markDeparture } from "../api/viewStorage";
 import { appendToSavedSeries } from "../hooks/useObservation";
 import { parseLive } from "../api/replay";
 import type { FleetResponse, LiveResponse } from "../api/types";
@@ -374,6 +374,10 @@ export function FleetPage() {
       location.pathname + (query ? "?" + query : ""),
     );
   }
+  function onTargetNavigate(key: string) {
+    const previous = lastTarget();
+    if (previous && previous !== key) markDeparture(previous, key);
+  }
   const renderTile = (tile: TileModel) => (
     <article
       key={tile.key}
@@ -425,6 +429,9 @@ export function FleetPage() {
           draggable={false}
           aria-describedby="fleet-order-hint"
           aria-label={`${tile.name}, ${tile.host} · ${tile.id}: ${tile.level === "unknown" && !tile.archived ? "no data" : tile.verdict}. Open its dashboard.`}
+          onClick={() => {
+            onTargetNavigate(tile.key);
+          }}
         >
           {tile.name}
         </a>
@@ -582,6 +589,9 @@ export function FleetPage() {
                         <a
                           className="fa-link"
                           href={targetHref(tile.key, query)}
+                          onClick={() => {
+                            onTargetNavigate(tile.key);
+                          }}
                         >
                           {tile.name}
                         </a>

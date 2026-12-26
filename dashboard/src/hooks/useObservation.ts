@@ -28,6 +28,7 @@ import {
   type Observation,
 } from "../lib/observation";
 import {
+  emptySeries,
   ingest,
   restoreSeries,
   threadsEntry,
@@ -46,12 +47,34 @@ function read(name: string, target: string): unknown {
     return null;
   }
 }
-function restored(target: string, session: string | null | undefined) {
-  return restoreSeries(
+function liveTickOf(view: LiveResponse): number {
+  let tick = 0;
+  for (const thread of view.threads)
+    tick = Math.max(tick, thread.last_sample || 0);
+  return tick;
+}
+function restored(
+  target: string,
+  session: string | null | undefined,
+  liveView?: LiveResponse,
+) {
+  const series = restoreSeries(
     read("triangulator:buffer", target),
     read("triangulator:threads", target),
     session,
   );
+  // Guard against stale tab caches left behind by browser Back/Forward or tab
+  // sleep: splicing a stale pre-gap tail onto live ticks draws a broken gap.
+  if (liveView && series.points.length > 0 && series.lastTick > 0) {
+    const incoming = liveTickOf(liveView);
+    const intervalS = Math.max(
+      1,
+      (liveView.health.sample_interval_ms ?? 1000) / 1000,
+    );
+    if (incoming > 0 && incoming - series.lastTick > 3.5 * intervalS)
+      return emptySeries;
+  }
+  return series;
 }
 function save(target: string, observation: Observation | undefined) {
   if (observation) saveSeries(target, observation.series);
@@ -141,7 +164,7 @@ export function useObservation(
       type: "live",
       view: latest.view,
       now: latest.now,
-      restored: restored(target, latest.view.health.session),
+      restored: restored(target, latest.view.health.session, latest.view),
       frozen,
     });
   }, [target, latest]);
@@ -269,8 +292,20 @@ export function useObservation(
     });
   }, [target, kept, wantFinal]);
   const final = next.final;
+  const hadFinal = useRef(false);
   useEffect(() => {
-    if (!final) return;
+    if (!final) {
+      if (hadFinal.current) {
+        hadFinal.current = false;
+        try {
+          sessionStorage.removeItem(storageKey("triangulator:frozen", target));
+        } catch {
+          /* Storage is blocked. */
+        }
+      }
+      return;
+    }
+    hadFinal.current = true;
     save(target, final);
     try {
       sessionStorage.setItem(
@@ -294,13 +329,19 @@ export function useObservation(
       setUnsaved(true);
     }
   }, [target, final]);
+  // Count received ticks rather than points.length: once the 15-min buffer
+  // saturates at 901 points, points.length % 5 stays 1 and would never save.
+  const saveCounter = useRef({ target: "", lastTick: 0, count: 0 });
   useEffect(() => {
-    if (
-      !next.final &&
-      next.live?.series.points.length &&
-      next.live.series.points.length % 5 === 0
-    )
-      save(target, next.live);
+    if (next.final || !next.live?.series.points.length) return;
+    const tick = next.live.series.lastTick;
+    if (saveCounter.current.target !== target) {
+      saveCounter.current = { target, lastTick: 0, count: 0 };
+    }
+    if (tick <= saveCounter.current.lastTick) return;
+    saveCounter.current.lastTick = tick;
+    saveCounter.current.count += 1;
+    if (saveCounter.current.count % 5 === 0) save(target, next.live);
   }, [target, next.live, next.final]);
   useEffect(() => {
     const hide = () => {

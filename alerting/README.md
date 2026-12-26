@@ -29,7 +29,7 @@ python3 -m alerting --config ~/triangulator/config/collector.toml --poll-secs 2 
 ## Rules
 
 - **Thread rules:** `cpu_warn`, `cpu_critical` (sustained for `cpu_sustain_secs`, resets on sampling gaps), `starved` (`run_delay_pct >= starve_run_delay_pct` across `sustain_windows`), `kernel_wait` (all samples in state `D` for `kernel_wait_secs`).
-- **Process & resource rules:** `process_frozen` (every active thread stopped), `process_exited` (recorded process exit), `fd_exhaustion` (`fd_warn_pct` warning escalating to `fd_crit_pct` critical), `cgroup_oom` (`oom_kill_delta > 0`), `socket_drops` (listen overflows/drops or UDP receive drops), `watched_stuck` (watched thread overdue or spinning).
+- **Process & resource rules:** `process_frozen` (every active thread stopped), `process_exited` (recorded process exit; an exit with code 0 sends no reminders, and resolves when the target is released; a stopped target that reappears in a new sampler session without an exit report gets one notice that its last exit is unknown), `fd_exhaustion` (`fd_warn_pct` warning escalating to `fd_crit_pct` critical), `cgroup_oom` (`oom_kill_delta > 0`), `socket_drops` (listen overflows/drops or UDP receive drops), `watched_stuck` (watched thread overdue or spinning).
 - **Monitor & self-health rules:** `sampler_silent`, `target_absent`, `packet_loss`, `access_lost` (>50% unreadable threads), `collector_unreachable` (collector HTTP API down for `collector_silent_secs`).
 
 ## Local HTTP API (`--status-port`)

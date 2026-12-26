@@ -106,6 +106,15 @@ export function matchingExit(view: LiveResponse, exit: LiveResponse["exit"]) {
     ? exit
     : null;
 }
+function isCleanExit(exit: LiveResponse["exit"]): boolean {
+  return (
+    exit !== null &&
+    exit !== undefined &&
+    exit.reason === "exited" &&
+    exit.exit_code === 0 &&
+    !exit.signal
+  );
+}
 export function receiveLive(
   state: Observations,
   view: LiveResponse,
@@ -114,16 +123,32 @@ export function receiveLive(
 ): Observations {
   let next = { ...state, latest: { view, now } };
   if (next.final) {
-    const ended = matchingExit(next.final.view, view.exit);
-    if (next.final.mode.kind === "final" && !next.final.mode.exit && ended)
-      next = {
-        ...next,
-        final: {
-          ...next.final,
-          mode: { kind: "final", exit: ended },
-          view: { ...next.final.view, exit: ended },
-        },
+    let frozen = next.final;
+    const ended = matchingExit(frozen.view, view.exit);
+    if (frozen.mode.kind === "final" && !frozen.mode.exit && ended) {
+      frozen = {
+        ...frozen,
+        mode: { kind: "final", exit: ended },
+        view: { ...frozen.view, exit: ended },
       };
+      next = { ...next, final: frozen };
+    }
+    // Scheduled daily/weekly processes exit cleanly (code 0) and restart later
+    // with a new PID. Automatically resume live monitoring once the replacement
+    // process is reporting threads; crashes/kills/unknown exits stay frozen.
+    const replaced =
+      !view.health.target_absent &&
+      view.threads.length > 0 &&
+      view.health.session !== frozen.view.health.session;
+    if (replaced && isCleanExit(frozen.view.exit)) {
+      return {
+        ...next,
+        final: undefined,
+        settleSince: null,
+        generation: next.generation + 1,
+        live: observe(state.target, view, now, undefined, restored),
+      };
+    }
     return next;
   }
   const kept = next.live;
