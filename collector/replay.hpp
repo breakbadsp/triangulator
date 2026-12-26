@@ -120,6 +120,15 @@ class ReplayWriter
       Prune(p_day);
     }
     day_ = p_day;
+    // Retention removes the directory of a target with no recordings left. A
+    // target can return after that, so the writer must not rely on Create.
+    std::error_code error;
+    std::filesystem::create_directories(directory_, error);
+    if (error)
+    {
+      return std::unexpected(std::format("cannot create {}: {}",
+                                         directory_.string(), error.message()));
+    }
     auto opened =
         OpenDatabase(directory_ / (DayName(p_day) + ".sqlite3"), false);
     if (!opened)
@@ -168,6 +177,49 @@ class ReplayWriter
   }
 };
 
+// Chooses which views of one target to record. The view of an absent target
+// does not change, so a frame each minute (and one for each change) is enough.
+// Not zero frames: the Timeline must show that the target was down, not that
+// the collector recorded nothing.
+class RecordingGate
+{
+ public:
+  static constexpr double kAbsentIntervalS = 60;
+  enum class Choice
+  {
+    AtInterval = 0,  // Offer at the normal cadence.
+    Immediately,
+    Skip,
+  };
+
+  [[nodiscard]] Choice Next(double p_now, bool p_absent,
+                            std::int64_t p_exit_count)
+  {
+    if (!p_absent)
+    {
+      absent_.reset();
+      return Choice::AtInterval;
+    }
+    // A clock that moved back must not stop the recording.
+    if (absent_ && absent_->exit_count_ == p_exit_count &&
+        p_now >= absent_->recorded_at_ &&
+        p_now - absent_->recorded_at_ < kAbsentIntervalS)
+    {
+      return Choice::Skip;
+    }
+    absent_ = AbsentFrame{p_now, p_exit_count};
+    return Choice::Immediately;
+  }
+
+ private:
+  struct AbsentFrame
+  {
+    double recorded_at_{};
+    std::int64_t exit_count_{};
+  };
+  std::optional<AbsentFrame> absent_;
+};
+
 // Records the dashboard view on its own thread. The main loop only hands
 // over the view it already serialized for /api/live; it never waits for
 // SQLite. If the writer falls behind, a newer view replaces the waiting
@@ -176,13 +228,19 @@ class ReplayWriter
 class SnapshotRecorder
 {
  public:
+  // Longer than the interval between frames of an absent target.
+  static constexpr std::chrono::milliseconds kIdleClose =
+      std::chrono::minutes{5};
+
   SnapshotRecorder(std::filesystem::path p_data_dir,
-                   std::int64_t p_retention_days, double p_interval_s)
+                   std::int64_t p_retention_days, double p_interval_s,
+                   std::chrono::milliseconds p_idle_close = kIdleClose)
       : directory_(ReplayDirectory(p_data_dir)),
         retention_days_(p_retention_days),
         interval_(
             std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::duration<double>{p_interval_s}))
+                std::chrono::duration<double>{p_interval_s})),
+        idle_close_(p_idle_close)
   {
   }
   ~SnapshotRecorder()
@@ -258,7 +316,9 @@ class SnapshotRecorder
   }
 
   // Called by the main loop on every refresh; keeps one view per interval.
-  void Offer(double p_timestamp, std::shared_ptr<const std::string> p_view)
+  // p_force records a change of state that arrives within the interval.
+  void Offer(double p_timestamp, std::shared_ptr<const std::string> p_view,
+             bool p_force = false)
   {
     if (!worker_.joinable() ||
         interval_ <= std::chrono::steady_clock::duration::zero())
@@ -266,7 +326,7 @@ class SnapshotRecorder
       return;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now < next_offer_)
+    if (!p_force && now < next_offer_)
     {
       return;
     }
@@ -289,6 +349,7 @@ class SnapshotRecorder
   std::uint64_t root_generation_ = 0;
   std::int64_t retention_days_;
   std::chrono::steady_clock::duration interval_;
+  std::chrono::milliseconds idle_close_;
   // Read and written by the main loop only.
   std::chrono::steady_clock::time_point next_offer_{};
   std::mutex mutex_;
@@ -308,11 +369,19 @@ class SnapshotRecorder
       std::uint64_t generation = 0;
       {
         std::unique_lock lock{mutex_};
-        ready_.wait(lock,
-                    [&]
-                    {
-                      return p_stop.stop_requested() || pending_.has_value();
-                    });
+        const auto wake = [&]
+        {
+          return p_stop.stop_requested() || pending_.has_value();
+        };
+        // An open file keeps its disk space after retention deletes it, so a
+        // writer without work closes its day file.
+        if (writer && !ready_.wait_for(lock, idle_close_, wake))
+        {
+          lock.unlock();
+          writer.reset();
+          continue;
+        }
+        ready_.wait(lock, wake);
         if (!pending_)
         {
           return;

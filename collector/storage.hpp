@@ -805,10 +805,22 @@ class Storage
     }
     const auto cutoff =
         today - std::chrono::days{static_cast<int>(retention_days_ - 1)};
-    for (const auto& path : DayFiles(directory_))
+    PruneDirectory(directory_, cutoff);
+    // ReplayWriter::Prune runs only when its target records. A target that
+    // stopped or was renamed would keep its expired recordings forever.
+    PruneDirectory(directory_ / "replay", cutoff);
+    PruneTargetReplays(directory_ / "targets", cutoff);
+    last_prune_ = today;
+    return {};
+  }
+
+  static void PruneDirectory(const std::filesystem::path& p_directory,
+                             Days p_cutoff)
+  {
+    for (const auto& path : DayFiles(p_directory))
     {
       const auto day = ParseDay(path.stem().string());
-      if (day && *day < cutoff)
+      if (day && *day < p_cutoff)
       {
         for (const std::string_view suffix : {"", "-wal", "-shm"})
         {
@@ -817,8 +829,34 @@ class Storage
         }
       }
     }
-    last_prune_ = today;
-    return {};
+  }
+
+  static void PruneTargetReplays(const std::filesystem::path& p_targets_root,
+                                 Days p_cutoff)
+  {
+    constexpr std::size_t kMaxDirectories = 4096;
+    std::error_code error;
+    std::size_t visited = 0;
+    for (std::filesystem::directory_iterator entry{p_targets_root, error}, end;
+         !error && entry != end && visited < kMaxDirectories;
+         entry.increment(error), ++visited)
+    {
+      std::error_code type_error;
+      if (!entry->is_directory(type_error) || type_error)
+      {
+        continue;
+      }
+      const auto replay_dir = entry->path() / "replay";
+      PruneDirectory(replay_dir, p_cutoff);
+      // remove() deletes only an empty directory. Without recordings the
+      // "removed" marker (restore.hpp) has nothing left to hide.
+      std::error_code remove_error;
+      if (std::filesystem::remove(replay_dir, remove_error))
+      {
+        std::filesystem::remove(entry->path() / "removed", remove_error);
+        std::filesystem::remove(entry->path(), remove_error);
+      }
+    }
   }
 
   // Commits and closes every file. A failed commit doesn't stop the others;

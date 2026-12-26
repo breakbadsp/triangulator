@@ -36,6 +36,7 @@ struct PublishedTarget
   std::string peer_;
   std::uint8_t flags_ = 0;  // target_wire flags of the last announcement
   bool local_ = false;      // its packets come from a loopback address
+  bool restored_ = false;   // read from disk; not registered since startup
 };
 
 // The latest /api/live, /api/last-target and /api/memory-map payloads,
@@ -43,6 +44,8 @@ struct PublishedTarget
 class SharedState
 {
  public:
+  static constexpr std::size_t kMaxArchivedTargets = 64;
+
   void SetLive(std::shared_ptr<const std::string> p_live)
   {
     std::lock_guard lock{mutex_};
@@ -112,6 +115,31 @@ class SharedState
       last_target_ = target.last_target_;
       memory_map_ = target.memory_map_;
     }
+  }
+
+  // Adds one target read from disk at startup, as if it was just released.
+  void AddArchived(PublishedTarget p_target, Json p_description)
+  {
+    std::lock_guard lock{mutex_};
+    Archive({std::move(p_target), std::move(p_description)});
+    PublishFleetDescription();
+  }
+
+  // The last-target view of an archived target, for the slot that takes its
+  // key over. nullptr when there is none.
+  [[nodiscard]] std::shared_ptr<const std::string> ArchivedLastTarget(
+      std::string_view p_key)
+  {
+    std::lock_guard lock{mutex_};
+    for (const auto& archived : archived_)
+    {
+      if (archived.target_.key_ == p_key && archived.target_.last_target_ &&
+          *archived.target_.last_target_ != R"({"available":false})")
+      {
+        return archived.target_.last_target_;
+      }
+    }
+    return nullptr;
   }
 
   // Match the session too: a stale tile must not remove a replacement.
@@ -207,6 +235,16 @@ class SharedState
     Json description_;
   };
 
+  // The oldest entry expires when the list is full.
+  void Archive(ArchivedTarget p_target)
+  {
+    if (archived_.size() == kMaxArchivedTargets)
+    {
+      archived_.erase(archived_.begin());
+    }
+    archived_.push_back(std::move(p_target));
+  }
+
   void PublishFleetDescription()
   {
     auto description = descriptions_;
@@ -222,7 +260,6 @@ class SharedState
   // The oldest entries expire first; a returning key replaces its old view.
   void RetainReleased(const std::vector<PublishedTarget>& p_next)
   {
-    constexpr std::size_t kMaxArchivedTargets = 64;
     const auto returning = [&](const PublishedTarget& p_target)
     {
       return std::ranges::find(p_next, p_target.key_, &PublishedTarget::key_) !=
@@ -252,11 +289,7 @@ class SharedState
         archived.description_.Set("local", false);
         archived.description_.Set("name_selected", false);
         archived.description_.Set("other_rule_selected", false);
-        if (archived_.size() == kMaxArchivedTargets)
-        {
-          archived_.erase(archived_.begin());
-        }
-        archived_.push_back(std::move(archived));
+        Archive(std::move(archived));
         break;
       }
     }

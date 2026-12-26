@@ -73,6 +73,7 @@ struct TargetSlot
   std::uint32_t pid_ = 0;
   std::optional<Json> last_target_;
   std::uint64_t published_layout_ = 0;
+  RecordingGate recording_gate_;
 };
 
 }  // namespace triangulator::collector

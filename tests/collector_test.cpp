@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@
 #include "../collector/process.hpp"
 #include "../collector/replay.hpp"
 #include "../collector/resources.hpp"
+#include "../collector/restore.hpp"
 #include "../collector/shared_state.hpp"
 #include "../collector/target_fleet.hpp"
 #include "../collector/target_watches.hpp"
@@ -1829,6 +1832,228 @@ void TestRetainedTargetViews()
           "publication does not restore a removed view");
 }
 
+// Retention deletes the expired recordings of every target, also of one that
+// no longer records, and leaves newer files and unrelated files alone.
+void TestRetentionPrunesStoppedTargets()
+{
+  MonitorFixture fixture;
+  const auto root = fixture.directory_.Path();
+  const auto stopped = TargetDataRoot(root, "h/stopped");
+  const auto recent = TargetDataRoot(root, "h/recent");
+  const auto legacy = ReplayDirectory(root);
+  for (const auto& directory :
+       {ReplayDirectory(stopped), ReplayDirectory(recent), legacy})
+  {
+    std::filesystem::create_directories(directory);
+    for (const std::string_view name :
+         {"2023-11-14.sqlite3", "2023-11-14.sqlite3-wal"})
+    {
+      std::ofstream{directory / name} << "old";
+    }
+  }
+  std::ofstream{stopped / "removed"} << "1\n";
+  std::ofstream{ReplayDirectory(recent) / "2023-11-23.sqlite3"} << "new";
+  std::ofstream{ReplayDirectory(recent) / "notes.txt"} << "mine";
+  // 2023-11-24, with a retention period of 7 days.
+  Require(fixture.storage_.Flush(1'700'000'000 + 10 * 86400).has_value(),
+          "a flush on a later day succeeds");
+  Require(!std::filesystem::exists(stopped),
+          "a target without recordings leaves no directory");
+  Require(DayFiles(legacy).empty(), "old legacy recordings are deleted");
+  Require(DayFiles(ReplayDirectory(recent)).size() == 1 &&
+              !std::filesystem::exists(ReplayDirectory(recent) /
+                                       "2023-11-14.sqlite3-wal"),
+          "only the expired day is deleted");
+  Require(std::filesystem::exists(ReplayDirectory(recent) / "notes.txt"),
+          "files that are not day files stay");
+}
+
+// A target can return after retention removed its directory: the writer that
+// it had before must record again.
+void TestWriterRecordsAfterRetentionRemovedDirectory()
+{
+  TempDirectory directory;
+  const auto root = directory.Path() / "target";
+  auto writer = ReplayWriter::Create(ReplayDirectory(root), 7);
+  Require(writer && writer->Write(1'700'000'000, R"({"recorded_at":1})"),
+          "the first run is recorded");
+  std::filesystem::remove_all(root);
+  Require(writer->Write(1'700'000'000 + 9 * 86400, R"({"recorded_at":2})")
+              .has_value(),
+          "the next run is recorded");
+  Require(Replay(root, {}).last_.has_value(), "the recording is readable");
+}
+
+// A recorder without new views closes its day file, because an open file
+// keeps its disk space after retention deletes it. It records again later.
+void TestIdleRecorderClosesItsFile()
+{
+  TempDirectory directory;
+  const auto view = std::make_shared<const std::string>("{}");
+  const auto is_open = [&]
+  {
+    for (const auto& entry :
+         std::filesystem::directory_iterator{"/proc/self/fd"})
+    {
+      std::error_code error;
+      const auto target = std::filesystem::read_symlink(entry.path(), error);
+      if (!error && target.string().starts_with(directory.Path().string()))
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto wait_for = [](const auto& p_done)
+  {
+    for (int attempt = 0; attempt < 500 && !p_done(); ++attempt)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return p_done();
+  };
+  SnapshotRecorder recorder{directory.Path(), 7, 0.5,
+                            std::chrono::milliseconds{200}};
+  Require(recorder.Start().has_value(), "the recorder starts");
+  recorder.Offer(1'700'006'410, view);
+  Require(wait_for(is_open), "a recorder with work holds its file open");
+  Require(wait_for(
+              [&]
+              {
+                return !is_open();
+              }),
+          "an idle recorder closes its file");
+  recorder.Offer(1'700'006'420, view, true);
+  recorder.Stop();
+  Require(Replay(directory.Path(), {}).last_ == 1'700'006'420,
+          "an idle recorder records the next view");
+}
+
+// While a target is down, only changes and one frame a minute are recorded.
+void TestRecordingGate()
+{
+  using Choice = RecordingGate::Choice;
+  RecordingGate gate;
+  Require(gate.Next(100, false, 0) == Choice::AtInterval &&
+              gate.Next(100.5, false, 0) == Choice::AtInterval,
+          "a running target records at its interval");
+  Require(gate.Next(101, true, 0) == Choice::Immediately,
+          "the first absent view is recorded at once");
+  Require(gate.Next(102, true, 0) == Choice::Skip,
+          "an unchanged absent view is not recorded");
+  Require(gate.Next(103, true, 1) == Choice::Immediately &&
+              gate.Next(104, true, 1) == Choice::Skip,
+          "the exit report is recorded once");
+  int recorded = 0;
+  for (int second = 0; second < 86400; ++second)
+  {
+    recorded += gate.Next(104 + second, true, 1) == Choice::Immediately;
+  }
+  Require(recorded == 1440 || recorded == 1439,
+          "a day of downtime records one frame a minute");
+  Require(gate.Next(50, true, 1) == Choice::Immediately,
+          "a clock that moved back does not stop the recording");
+  Require(gate.Next(51, false, 1) == Choice::AtInterval &&
+              gate.Next(52, true, 1) == Choice::Immediately,
+          "the next downtime starts with a frame");
+}
+
+// Targets that are down when the collector restarts come back from their
+// recordings, with their last live view. Removed and damaged ones do not.
+void TestRecordedTargetsAreRestored()
+{
+  TempDirectory directory;
+  Config config;
+  config.data_dir_ = directory.Path().string();
+  const auto save = [&](std::string_view p_key, double p_at, int p_session,
+                        bool p_absent, Json p_last_target)
+  {
+    Json view = JsonObject{
+        {"health", JsonObject{{"session", std::to_string(p_session)},
+                              {"pid", p_absent ? 0 : 42},
+                              {"target_absent", p_absent},
+                              {"sampler_silent", false},
+                              {"last_target", std::move(p_last_target)}}},
+        {"threads", p_absent ? JsonArray{} : JsonArray{JsonObject{{"tid", 1}}}},
+        {"target", p_key},
+        {"recorded_at", p_at}};
+    auto writer = ReplayWriter::Create(
+        ReplayDirectory(TargetDataRoot(directory.Path(), p_key)), 7);
+    Require(writer && writer->Write(p_at, DumpJson(view)),
+            "a view is recorded");
+  };
+  constexpr double kStart = 1'700'000'000;
+  const auto last = [](int p_session, double p_at)
+  {
+    return Json{JsonObject{{"session", std::to_string(p_session)},
+                           {"pid", 42},
+                           {"recorded_at", p_at}}};
+  };
+  // The live view is one day older than the newest absent frame.
+  save("h/weekly", kStart, 1, false, nullptr);
+  save("h/weekly", kStart + 86400, 2, true, last(1, kStart + 0.5));
+  save("h/running", kStart + 5, 3, false, nullptr);
+  save("h/mismatch", kStart, 4, false, nullptr);
+  save("h/mismatch", kStart + 9, 6, true, last(5, kStart + 3));
+  save("h/gone", kStart, 7, false, nullptr);
+  save("h/returned", kStart, 8, false, nullptr);
+  for (const std::string_view key : {"h/gone", "h/returned", "h/unknown"})
+  {
+    Require(MarkTargetRemoved(directory.Path(), key, kStart + 1).has_value(),
+            "a target is marked as removed");
+  }
+  Require(
+      !std::filesystem::exists(TargetDataRoot(directory.Path(), "h/unknown")),
+      "a target without recordings gets no directory");
+  save("h/returned", kStart + 2, 9, false, nullptr);
+  const auto damaged =
+      ReplayDirectory(TargetDataRoot(directory.Path(), "h/damaged"));
+  std::filesystem::create_directories(damaged);
+  std::ofstream{damaged / "2023-11-14.sqlite3"} << "not a database";
+  // A copied directory must not list another target's key twice.
+  std::filesystem::copy(TargetDataRoot(directory.Path(), "h/running"),
+                        directory.Path() / "targets" / "copy",
+                        std::filesystem::copy_options::recursive);
+
+  SharedState state;
+  std::vector<std::string> keys;
+  for (auto& target : ReadRecordedTargets(config))
+  {
+    keys.push_back(target.target_.key_);
+    state.AddArchived(std::move(target.target_),
+                      std::move(target.description_));
+  }
+  Require(keys == std::vector<std::string>{"h/returned", "h/running",
+                                           "h/mismatch", "h/weekly"},
+          "usable targets are listed once, oldest first");
+  const auto last_view = state.ArchivedLastTarget("h/weekly");
+  Require(last_view && last_view->contains(R"("session":"1")"),
+          "a target that is down keeps its last live view");
+  Require(!state.ArchivedLastTarget("h/mismatch"),
+          "a view of another session is not the last live view");
+  const auto running = state.Select("h/running");
+  Require(running && running->restored_ && running->session_ == 3 &&
+              running->live_->contains(R"("sampler_silent":true)"),
+          "a restored view does not look live");
+  Require(running->last_target_->contains(R"("sampler_silent":false)"),
+          "the last live view stays as it was recorded");
+  Require(state.TargetCount() == 0 && !state.Select(""),
+          "restored targets use no slots and are never the default");
+  Require(state.Fleet().targets_->contains(R"("restored":true)"),
+          "clients can tell a restored target from a released one");
+
+  PublishedTarget live;
+  live.key_ = "h/running";
+  live.id_ = "running";
+  live.live_ = std::make_shared<const std::string>("{}");
+  state.PublishTargets(
+      {live},
+      JsonObject{{"targets", JsonArray{JsonObject{{"key", "h/running"}}}}});
+  Require(
+      !state.Select("h/running")->restored_ && state.Fleet().live_.size() == 4,
+      "a target that registers again replaces its restored view");
+}
+
 // Classifies exit statuses: a kernel message names the reason first; the
 // status names it when there is none, also with the log unreadable. The
 // live snapshot decodes the status.
@@ -3372,6 +3597,11 @@ int main()
     TestExitReports();
     TestExitStatus();
     TestRetainedTargetViews();
+    TestRetentionPrunesStoppedTargets();
+    TestWriterRecordsAfterRetentionRemovedDirectory();
+    TestIdleRecorderClosesItsFile();
+    TestRecordingGate();
+    TestRecordedTargetsAreRestored();
     TestProcessInfo();
     TestAllowedSenders();
     TestEverySlotKeepsFullHistoryBudget();

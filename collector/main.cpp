@@ -33,6 +33,7 @@
 #include "protocol.hpp"
 #include "replay.hpp"
 #include "resources.hpp"
+#include "restore.hpp"
 #include "storage.hpp"
 #include "target_fleet.hpp"
 #include "target_watches.hpp"
@@ -100,6 +101,30 @@ class SaveOnUnwind
   int exceptions_ = std::uncaught_exceptions();
 };
 
+// Gives a slot the last live view of the archived target whose key it takes
+// over: a target that is down when the collector restarts keeps its final view.
+void AdoptLastTarget(TargetSlot& p_slot,
+                     std::shared_ptr<const std::string> p_body)
+{
+  const auto view = ParseJson(*p_body);
+  const auto* health = view ? view->Find("health") : nullptr;
+  const auto* session = health ? health->Find("session") : nullptr;
+  const auto* pid = health ? health->Find("pid") : nullptr;
+  const auto* recorded_at = view ? view->Find("recorded_at") : nullptr;
+  if (!session || !session->IsString() || !pid || !pid->IsInt() ||
+      !recorded_at || !recorded_at->IsNumber())
+  {
+    return;
+  }
+  p_slot.last_metadata_ = LastTargetMetadata{
+      FixedText<24>{session->AsString()},
+      static_cast<std::uint32_t>(pid->AsInt()), recorded_at->AsNumber()};
+  p_slot.last_target_ = JsonObject{
+      {"session", *session}, {"pid", *pid}, {"recorded_at", *recorded_at}};
+  p_slot.last_body_ = p_body;
+  p_slot.state_.SetLastTarget(std::move(p_body));
+}
+
 int Run(const std::filesystem::path& p_config_path, bool p_check_config)
 {
   auto loaded = LoadConfig(p_config_path);
@@ -165,6 +190,11 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
   StorageSink sink{storage};
   TargetFleet fleet{config, WallNow(), storage, sink};
   SharedState state;
+  for (auto& recorded : ReadRecordedTargets(config))
+  {
+    state.AddArchived(std::move(recorded.target_),
+                      std::move(recorded.description_));
+  }
   DashboardServer server{config, state, watches};
   if (auto started = server.Start(); !started)
   {
@@ -231,10 +261,15 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
           slot.last_body_.reset();
           slot.last_metadata_.reset();
           slot.published_layout_ = 0;
+          slot.recording_gate_ = {};
           slot.state_.SetLastTarget(
               std::make_shared<const std::string>(R"({"available":false})"));
           slot.state_.SetMemoryMap(
               std::make_shared<const std::string>(R"({"available":false})"));
+          if (auto archived = state.ArchivedLastTarget(key))
+          {
+            AdoptLastTarget(slot, std::move(archived));
+          }
           slot.reset_view_ = false;
         }
         if (slot.previous_body_ && slot.previous_metadata_)
@@ -369,11 +404,14 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
           auto live = monitor.Snapshot(
               now, watch_state ? watch_state->rules_ : config.watches_);
           const auto* absent = health.Find("target_absent");
+          const bool is_absent =
+              absent != nullptr && absent->IsBool() && absent->AsBool();
           // A view of the target needs its threads. When a new sampler session
           // starts, the Monitor drops the old threads at once but reports
           // target_absent only after the new session's first tick is processed,
           // so a view without threads can still say the target is present.
-          const bool target_view = absent->IsBool() && !absent->AsBool() &&
+          const bool target_view = absent != nullptr && absent->IsBool() &&
+                                   !absent->AsBool() &&
                                    !live.Find("threads")->AsArray().empty();
           if (target_view)
           {
@@ -384,7 +422,7 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
                                      {"pid", *health.Find("pid")},
                                      {"recorded_at", now}};
           }
-          else if (absent->IsBool() && absent->AsBool() && last_target)
+          else if (is_absent && last_target)
           {
             // Tells the dashboard which view /api/last-target holds.
             health.Set("last_target", *last_target);
@@ -406,11 +444,22 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
           }
           live.Set("target", key);
           live.Set("recorded_at", now);
-          live.Set("recording_interval_s", slot.config_.replay_interval_s_);
+          // The Timeline reports a gap when the next frame is later than this.
+          live.Set("recording_interval_s",
+                   is_absent && slot.config_.replay_interval_s_ > 0
+                       ? RecordingGate::kAbsentIntervalS
+                       : slot.config_.replay_interval_s_);
           auto body = std::make_shared<const std::string>(DumpJson(live));
           if (live.Find("health")->Find("session")->IsString())
           {
-            recorder.Offer(now, body);
+            const auto* exit_count = live.Find("exit")->Find("count");
+            const auto choice = slot.recording_gate_.Next(
+                now, is_absent, exit_count ? exit_count->AsInt() : 0);
+            if (choice != RecordingGate::Choice::Skip)
+            {
+              recorder.Offer(now, body,
+                             choice == RecordingGate::Choice::Immediately);
+            }
           }
           if (target_view)
           {

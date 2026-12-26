@@ -30,6 +30,7 @@
 #include "log.hpp"
 #include "peer.hpp"
 #include "replay.hpp"
+#include "restore.hpp"
 #include "shared_state.hpp"
 #include "storage.hpp"
 #include "target_control.hpp"
@@ -472,6 +473,14 @@ class DashboardServer
                               "removed. Refresh Targets."}});
       return;
     }
+    if (auto marked =
+            MarkTargetRemoved(config_.data_dir_, key->AsString(), WallNow());
+        !marked)
+    {
+      Log(LogLevel::Warning,
+          std::format("{} can return to Targets after a restart: {}",
+                      key->AsString(), marked.error()));
+    }
     RespondJson(p_response, 200,
                 JsonObject{{"message",
                             "Removed from Targets. Stored history and "
@@ -771,7 +780,8 @@ class DashboardServer
   // The selected published target; else, for a "host/id" key, a target with
   // stored data whose sampler has not registered since the collector started
   // (IsRecordedTarget). Legacy ownership can have moved between "default"
-  // targets, so a recorded "default" target reads both replay roots.
+  // targets, so a recorded or restored "default" target reads both replay
+  // roots.
   // nullopt: the key names no target.
   [[nodiscard]] std::optional<StoredTarget> StoredTargetFor(
       const Request& p_request)
@@ -784,7 +794,8 @@ class DashboardServer
                                   target->id_ == "default" ? target->peer_ : "",
                                   target->legacy_replay_},
           .replay_root_ = target->replay_root_,
-          .merge_legacy_ = target->legacy_replay_,
+          .merge_legacy_ = target->legacy_replay_ ||
+                           (target->restored_ && target->id_ == "default"),
           .replay_interval_s_ = target->replay_interval_s_};
     }
     const std::filesystem::path data_dir{config_.data_dir_};
