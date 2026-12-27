@@ -8,6 +8,7 @@
 #include "exits.hpp"
 #include "ingest.hpp"
 #include "memory.hpp"
+#include "pipeline.hpp"
 #include "process.hpp"
 #include "replay.hpp"
 #include "resources.hpp"
@@ -34,7 +35,7 @@ struct TargetSlot
         recorder_(p_config.data_dir_, p_config.retention_days_,
                   p_config.replay_interval_s_),
         ingest_(p_config.sampler_ips_, monitor_, resources_, memory_, exits_,
-                process_, p_storage, p_sink)
+                process_, p_storage, p_sink, &pipeline_)
   {
   }
 
@@ -44,6 +45,7 @@ struct TargetSlot
   MemoryMonitor memory_;
   ExitMonitor exits_;
   ProcessMonitor process_;
+  PipelineMonitor pipeline_;
   SnapshotRecorder recorder_;
   Ingest ingest_;
   SharedState state_;

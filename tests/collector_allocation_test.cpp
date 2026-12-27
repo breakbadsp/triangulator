@@ -352,14 +352,37 @@ struct Totals
   Phase resources_{"resource datagrams (decode, rows)"};
   Phase memory_{"memory-map datagrams (decode, layout)"};
   Phase process_{"process-info datagrams (decode, keep)"};
+  Phase pipeline_{"pipeline datagrams (decode, rows)"};
   Phase flush_{"Storage::Flush"};
 
   [[nodiscard]] std::size_t Sum() const
   {
     return threads_.allocations_ + resources_.allocations_ +
-           memory_.allocations_ + process_.allocations_ + flush_.allocations_;
+           memory_.allocations_ + process_.allocations_ +
+           pipeline_.allocations_ + flush_.allocations_;
   }
 };
+
+void RunPipeline(Ingest& p_ingest, const PeerText& p_peer,
+                 std::uint32_t p_sequence, double p_now, Phase& p_phase)
+{
+  pipeline_wire::StageHistPacket stage{};
+  stage.header_.kind_ = pipeline_wire::PartKind::StageHist;
+  stage.header_.session_ = 5;
+  stage.header_.monotonic_ns_ = p_sequence * 1'000'000'000ULL;
+  stage.header_.wall_ns_ = static_cast<std::uint64_t>(p_now * 1e9);
+  stage.stage_id_ = 1;
+  stage.exited_ = p_sequence;
+  stage.svc_buckets_.fill(1);
+  pipeline_wire::TailSpansPacket tail{};
+  tail.header_ = stage.header_;
+  tail.header_.kind_ = pipeline_wire::PartKind::TailSpans;
+  tail.header_.count_ = pipeline_wire::kMaxTailSpansPerPart;
+  Counter counter{p_phase};
+  Require(p_ingest.Handle(wire::AsBytes(stage), p_peer, p_now).has_value() &&
+              p_ingest.Handle(wire::AsBytes(tail), p_peer, p_now).has_value(),
+          "pipeline datagrams");
+}
 
 // Feeds p_ticks thread ticks, one resource sample per five ticks and one
 // memory-map sample per ten ticks, through
@@ -411,6 +434,7 @@ void Run(Ingest& p_ingest, Monitor& p_monitor, Storage& p_storage,
       Require(p_ingest.Handle(datagram, peer, now).has_value(),
               "process-info datagram");
     }
+    RunPipeline(p_ingest, peer, sequence, now, p_totals.pipeline_);
     {
       Counter counter{p_totals.flush_};
       Require(p_storage.Flush(now).has_value(), "flush");
@@ -467,8 +491,9 @@ std::size_t Measure(bool p_store_raw)
   MemoryMonitor memory;
   ExitMonitor exits;
   ProcessMonitor process;
-  Ingest ingest{std::nullopt, monitor, resources, memory,
-                exits,        process, storage,   sink};
+  PipelineMonitor pipeline;
+  Ingest ingest{std::nullopt, monitor, resources, memory,   exits,
+                process,      storage, sink,      &pipeline};
 
   // Warm-up covers startup: the first session, every thread, the first
   // windows and the first resource samples.
@@ -490,8 +515,9 @@ std::size_t Measure(bool p_store_raw)
               memory.Layout().Find("regions")->AsArray().size() == 50,
           "every memory-map layout is complete");
   std::printf("%s\n", p_store_raw ? "store_raw = true" : "store_raw = false");
-  for (const auto* phase : {&steady.threads_, &steady.resources_,
-                            &steady.memory_, &steady.process_, &steady.flush_})
+  for (const auto* phase :
+       {&steady.threads_, &steady.resources_, &steady.memory_, &steady.process_,
+        &steady.pipeline_, &steady.flush_})
   {
     std::printf("  %-36s %zu\n", phase->name_, phase->allocations_);
   }

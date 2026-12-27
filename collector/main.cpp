@@ -17,6 +17,7 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -503,6 +504,17 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
             }
           }
           live.Set("process", std::move(process_view));
+          live.Set("pipeline_available", slot.pipeline_.HasData());
+          if (slot.pipeline_.HasData())
+          {
+            state_view.SetPipeline(std::make_shared<const std::string>(
+                DumpJson(slot.pipeline_.Snapshot(now))));
+          }
+          else
+          {
+            state_view.SetPipeline(
+                std::make_shared<const std::string>(R"({"available":false})"));
+          }
           if (memory.LayoutVersion() != published_layout)
           {
             published_layout = memory.LayoutVersion();
@@ -544,7 +556,7 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
              slot.state_.LastTarget(), slot.state_.MemoryMap(), slot.watches_,
              slot.config_.replay_interval_s_, slot.legacy_replay_, slot.pid_,
              std::string{slot.peer_.View()}, slot.announcement_.flags_,
-             IsLoopback(slot.peer_.View())});
+             IsLoopback(slot.peer_.View()), false, slot.state_.Pipeline()});
       }
       if (published.empty())
       {
@@ -574,6 +586,13 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
                                       {"watch_settings_limit_hits",
                                        target_watches.limit_hits_}});
       storage_ok = sink.Status();
+      for (const auto& slot : fleet.Slots())
+      {
+        if (storage_ok)
+        {
+          storage_ok = slot->ingest_.StorePipeline(now - 2);
+        }
+      }
       if (storage_ok)
       {
         storage_ok = storage.Flush(now);
@@ -584,6 +603,14 @@ int Run(const std::filesystem::path& p_config_path, bool p_check_config)
   }
   server.Stop();
   fleet.Close();
+  for (const auto& slot : fleet.Slots())
+  {
+    if (storage_ok)
+    {
+      storage_ok =
+          slot->ingest_.StorePipeline(std::numeric_limits<double>::infinity());
+    }
+  }
   if (storage_ok)
   {
     storage_ok = sink.Status();

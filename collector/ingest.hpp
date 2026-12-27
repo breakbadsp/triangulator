@@ -12,9 +12,12 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -23,6 +26,7 @@
 
 #include "../common/exit_wire.hpp"
 #include "../common/memory_wire.hpp"
+#include "../common/pipeline_wire.hpp"
 #include "../common/process_wire.hpp"
 #include "../common/resource_wire.hpp"
 #include "bounded.hpp"
@@ -31,6 +35,7 @@
 #include "log.hpp"
 #include "memory.hpp"
 #include "peer.hpp"
+#include "pipeline.hpp"
 #include "process.hpp"
 #include "protocol.hpp"
 #include "resources.hpp"
@@ -48,12 +53,13 @@ class Ingest
   Ingest(const std::optional<std::string>& p_sampler_ip, Monitor& p_monitor,
          ResourceMonitor& p_resources, MemoryMonitor& p_memory,
          ExitMonitor& p_exits, ProcessMonitor& p_process, Storage& p_storage,
-         const StorageSink& p_sink)
+         const StorageSink& p_sink, PipelineMonitor* p_pipeline = nullptr)
       : monitor_(p_monitor),
         resources_(p_resources),
         memory_(p_memory),
         exits_(p_exits),
         process_(p_process),
+        pipeline_(p_pipeline),
         storage_(p_storage),
         sink_(p_sink)
   {
@@ -66,9 +72,9 @@ class Ingest
   Ingest(const std::vector<std::string>& p_sampler_ips, Monitor& p_monitor,
          ResourceMonitor& p_resources, MemoryMonitor& p_memory,
          ExitMonitor& p_exits, ProcessMonitor& p_process, Storage& p_storage,
-         const StorageSink& p_sink)
+         const StorageSink& p_sink, PipelineMonitor* p_pipeline = nullptr)
       : Ingest(std::nullopt, p_monitor, p_resources, p_memory, p_exits,
-               p_process, p_storage, p_sink)
+               p_process, p_storage, p_sink, p_pipeline)
   {
     for (const auto& sender : p_sampler_ips)
     {
@@ -144,6 +150,73 @@ class Ingest
       }
     }
     else if (p_data.size() >= 4 &&
+             std::memcmp(p_data.data(), pipeline_wire::kMagic.data(), 4) == 0)
+    {
+      if (Allowed(p_peer, sampler_ip_) && pipeline_ != nullptr)
+      {
+        const auto header = pipeline_wire::DecodeHeader(p_data);
+        if (!header)
+        {
+          ++pipeline_->bad_packets_;
+        }
+        else if (auto stored = StorePipeline(
+                     pipeline_->IsNewSession(header->session_)
+                         ? std::numeric_limits<double>::infinity()
+                         : static_cast<double>(header->wall_ns_) / 1e9 - 1);
+                 !stored)
+        {
+          return stored;
+        }
+        else if (header->kind_ == pipeline_wire::PartKind::Schema)
+        {
+          if (const auto pkt = pipeline_wire::DecodeSchema(p_data))
+          {
+            Pin(p_peer);
+            pipeline_->AcceptSchema(*pkt, p_now);
+          }
+          else
+          {
+            ++pipeline_->bad_packets_;
+          }
+        }
+        else if (header->kind_ == pipeline_wire::PartKind::StageHist)
+        {
+          if (const auto pkt = pipeline_wire::DecodeStageHist(p_data))
+          {
+            Pin(p_peer);
+            pipeline_->AcceptStageHist(*pkt, p_now);
+          }
+          else
+          {
+            ++pipeline_->bad_packets_;
+          }
+        }
+        else if (header->kind_ == pipeline_wire::PartKind::TailSpans)
+        {
+          if (const auto pkt = pipeline_wire::DecodeTailSpans(p_data))
+          {
+            Pin(p_peer);
+            const std::size_t count =
+                pipeline_->AcceptTailSpans(*pkt, p_now, span_rows_);
+            // The sampler sends the longest first. All 16 of each tick would
+            // need more space than the histograms.
+            for (const auto& span :
+                 std::span{span_rows_}.first(std::min<std::size_t>(count, 4)))
+            {
+              if (auto saved = storage_.PipelineSpan(span); !saved)
+              {
+                return saved;
+              }
+            }
+          }
+          else
+          {
+            ++pipeline_->bad_packets_;
+          }
+        }
+      }
+    }
+    else if (p_data.size() >= 4 &&
              std::memcmp(p_data.data(), process_wire::kMagic.data(), 4) == 0)
     {
       if (Allowed(p_peer, sampler_ip_))
@@ -174,15 +247,36 @@ class Ingest
     return sink_.Status();
   }
 
+  // Stores the pipeline rows that started before p_before. The main loop also
+  // calls this, because a target that ended sends nothing that would.
+  [[nodiscard]] SqliteResult StorePipeline(double p_before)
+  {
+    while (pipeline_ != nullptr)
+    {
+      const auto row = pipeline_->TakePending(p_before);
+      if (!row)
+      {
+        break;
+      }
+      if (auto stored = storage_.PipelineStage(*row); !stored)
+      {
+        return stored;
+      }
+    }
+    return {};
+  }
+
  private:
   Monitor& monitor_;
   ResourceMonitor& resources_;
   MemoryMonitor& memory_;
   ExitMonitor& exits_;
   ProcessMonitor& process_;
+  PipelineMonitor* pipeline_ = nullptr;
   Storage& storage_;
   const StorageSink& sink_;
   std::optional<PeerText> sampler_ip_;
+  std::array<PipelineSpanRow, pipeline_wire::kMaxTailSpansPerPart> span_rows_{};
 
   std::vector<PeerText> allowed_senders_;
 

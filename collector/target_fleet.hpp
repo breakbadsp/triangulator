@@ -90,6 +90,17 @@ class TargetFleet final
       session = decoded->header_.session_;
       pid = decoded->header_.pid_;
     }
+    else if (magic == "TPIP")
+    {
+      const auto decoded = pipeline_wire::DecodeHeader(p_data);
+      if (!decoded)
+      {
+        ++bad_packets_;
+        return {};
+      }
+      session = decoded->session_;
+      pid = decoded->pid_;
+    }
     else if (magic == "TPIN")
     {
       const auto decoded = process_wire::Decode(p_data);
@@ -240,6 +251,7 @@ class TargetFleet final
       if (!slot->active_)
       {
         slot->exits_.Clear();
+        slot->pipeline_.Clear();
         // A reused slot must not keep the identity or the views of its
         // previous target.
         slot->announced_ = false;

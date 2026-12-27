@@ -4132,6 +4132,195 @@ void TestTcpDiagnosticsAndCpuSplit()
   Require(storage.Close().has_value(), "close cpu-split storage");
 }
 
+void TestPipelineIngestStorageAndPerfetto()
+{
+  TempDirectory dir;
+  auto created = Storage::Create(dir.Path(), 7);
+  Require(created.has_value(), "create storage");
+  auto& storage = *created;
+  StorageSink sink{storage};
+  Config cfg{};
+  Monitor monitor{cfg, 1000.0, sink};
+  ResourceMonitor resources{sink};
+  MemoryMonitor memory{};
+  ExitMonitor exits{};
+  ProcessMonitor process{};
+  PipelineMonitor pipeline{};
+  Ingest ingest{std::optional<std::string>{"127.0.0.1"},
+                monitor,
+                resources,
+                memory,
+                exits,
+                process,
+                storage,
+                sink,
+                &pipeline};
+  const PeerText peer{"127.0.0.1"};
+
+  pipeline_wire::SchemaPacket schema{};
+  schema.header_ =
+      pipeline_wire::Header{.kind_ = pipeline_wire::PartKind::Schema,
+                            .part_ = 0,
+                            .parts_ = 1,
+                            .session_ = 55,
+                            .sequence_ = 1,
+                            .pid_ = 1234,
+                            .monotonic_ns_ = 1'000'000'000ULL,
+                            .wall_ns_ = 1'700'000'000'000'000'000ULL,
+                            .interval_ms_ = 200,
+                            .count_ = 1};
+  std::memcpy(schema.pipeline_name_.data(), "oms_host", 8);
+  schema.tsc_hz_ = 3'000'000'000ULL;
+  schema.stage_total_ = 1;
+  schema.stages_[0].stage_id_ = 3;
+  schema.stages_[0].sla_ns_ = 5'000'000;
+  schema.stages_[0].queue_capacity_ = 4096;
+  std::memcpy(schema.stages_[0].name_.data(), "wal_log", 7);
+  Require(ingest
+              .Handle(wire::AsBytes(schema).first(
+                          pipeline_wire::SchemaDatagramSize(1)),
+                      peer, 1'700'000'000.0)
+              .has_value(),
+          "ingest schema");
+
+  // The counters start at 5,000: this collector started after the process. The
+  // work before the first datagram must not show as work of its first second.
+  for (std::uint32_t tick = 0; tick < 3; ++tick)
+  {
+    pipeline_wire::StageHistPacket hist{};
+    hist.header_ = pipeline_wire::Header{
+        .kind_ = pipeline_wire::PartKind::StageHist,
+        .part_ = 0,
+        .parts_ = 1,
+        .session_ = 55,
+        .sequence_ = 2 + tick,
+        .pid_ = 1234,
+        .monotonic_ns_ = (2 + tick) * 1'000'000'000ULL,
+        .wall_ns_ = (1'700'000'001ULL + tick) * 1'000'000'000ULL,
+        .interval_ms_ = 1000,
+        .count_ = 1};
+    hist.stage_id_ = 3;
+    hist.enqueued_ = 5'000 + tick * 50;
+    hist.dequeued_ = 5'000 + tick * 50;
+    hist.exited_ = 5'000 + tick * 50;
+    hist.max_queue_depth_ = 4 + tick;
+    hist.wait_buckets_[pipeline_wire::BucketIndex(10'000)] = 50;
+    hist.wait_sum_ns_ = 500'000;
+    hist.wait_max_ns_ = 12'000;
+    hist.svc_buckets_[pipeline_wire::BucketIndex(2'000'000)] = 49;
+    hist.svc_buckets_[pipeline_wire::BucketIndex(10'000'000)] = 1;
+    hist.svc_sum_ns_ = 108'000'000;
+    hist.svc_max_ns_ = 10'000'000;
+    Require(ingest
+                .Handle(wire::AsBytes(hist), peer,
+                        1'700'000'001.0 + static_cast<double>(tick))
+                .has_value(),
+            "ingest stage hist");
+    // UDP can repeat a datagram. Its counts must not go in twice.
+    Require(
+        ingest.Handle(wire::AsBytes(hist), peer, 1'700'000'002.0).has_value(),
+        "ingest repeated stage hist");
+  }
+
+  pipeline_wire::TailSpansPacket tail{};
+  tail.header_ =
+      pipeline_wire::Header{.kind_ = pipeline_wire::PartKind::TailSpans,
+                            .part_ = 0,
+                            .parts_ = 1,
+                            .session_ = 55,
+                            .sequence_ = 4,
+                            .pid_ = 1234,
+                            .monotonic_ns_ = 3'000'000'000ULL,
+                            .wall_ns_ = 1'700'000'002'000'000'000ULL,
+                            .interval_ms_ = 1000,
+                            .count_ = 1};
+  tail.spans_[0] =
+      pipeline_wire::TailSpan{.msg_id_ = 42,
+                              .enqueue_ns_ = 1'700'000'002'000'000'000ULL,
+                              .dequeue_ns_ = 1'700'000'002'000'010'000ULL,
+                              .exit_ns_ = 1'700'000'002'010'010'000ULL,
+                              .wait_ns_ = 10'000,
+                              .svc_ns_ = 10'000'000,
+                              .tid_ = 1235,
+                              .stage_id_ = 3};
+  Require(ingest
+              .Handle(wire::AsBytes(tail).first(
+                          pipeline_wire::TailSpansDatagramSize(1)),
+                      peer, 1'700'000'002.0)
+              .has_value(),
+          "ingest tail spans");
+  storage.RememberTarget(55, "host-a", "oms-host", 1234, 1, 1'700'000'000.0);
+  Require(ingest.StorePipeline(1'700'000'010.0).has_value(),
+          "store the last second");
+  Require(storage.Flush(1'700'000'003.0).has_value(), "flush pipeline rows");
+
+  const auto snap = pipeline.Snapshot(1'700'000'003.0);
+  Require(Field(snap, "available").AsBool(),
+          "live pipeline snapshot available");
+  Require(Field(snap, "stages").AsArray().size() == 1, "one stage in snapshot");
+
+  const auto hist_json =
+      PipelineHistory(dir.Path(), 1'700'000'000.0, 1'700'000'010.0, 1.0,
+                      TargetFilter{"host-a", "oms-host", "", false});
+  Require(Field(hist_json, "available").AsBool(), "history available");
+  const auto& hstages = Field(hist_json, "stages").AsArray();
+  Require(hstages.size() == 1 && Field(hstages[0], "exited").AsInt() == 100 &&
+              Field(hstages[0], "sla_breaches").AsInt() == 3 &&
+              Field(hstages[0], "max_queue_depth").AsInt() == 6 &&
+              Field(Field(hstages[0], "wait"), "count").AsInt() == 150 &&
+              Field(Field(hstages[0], "svc"), "count").AsInt() == 150,
+          "merged historical stage totals");
+
+  const auto spans =
+      PipelineSpans(dir.Path(), 1'700'000'000.0, 1'700'000'010.0, 64,
+                    TargetFilter{"host-a", "oms-host", "", false});
+  Require(spans.size() == 1 && spans[0].msg_id_ == 42 &&
+              spans[0].flags_ == kSpanOverSla,
+          "stored tail span over the SLA");
+  const auto perfetto = RenderPerfettoTraceJson("oms_host", 1234, spans);
+  const auto parsed = ParseJson(perfetto);
+  Require(parsed && parsed->Find("traceEvents") != nullptr &&
+              !parsed->Find("traceEvents")->AsArray().empty(),
+          "valid perfetto trace JSON");
+}
+
+void TestPipelineBuckets()
+{
+  PipelineCounts counts{};
+  counts[0] = 1;
+  counts[40] = 127;
+  counts[41] = 128;
+  counts[95] = UINT32_MAX;
+  PipelineBlob blob;
+  const auto encoded = EncodeBuckets(counts, blob);
+  Require(encoded.size() == 2 + 2 + 3 + 6, "only used buckets take space");
+  PipelineTotals totals{};
+  MergeBuckets(encoded, totals);
+  MergeBuckets(encoded, totals);
+  Require(totals[0] == 2 && totals[40] == 254 && totals[41] == 256 &&
+              totals[95] == 2ULL * UINT32_MAX && totals[1] == 0,
+          "merged buckets, past 32 bits");
+  for (std::size_t size = 0; size < encoded.size(); ++size)
+  {
+    PipelineTotals partial{};
+    MergeBuckets(encoded.first(size), partial);  // Must not read past the end.
+  }
+  const std::array bad{std::byte{200}, std::byte{1}, std::byte{1},
+                       std::byte{1}};
+  PipelineTotals none{};
+  MergeBuckets(bad, none);
+  Require(none == PipelineTotals{}, "unknown bucket index ends the blob");
+
+  PipelineCounts slow{};
+  slow[pipeline_wire::BucketIndex(4'000'000)] = 7;
+  slow[pipeline_wire::BucketIndex(20'000'000)] = 2;
+  Require(CountOverSla(slow, 20'000'000, 5'000'000) == 2 &&
+              CountOverSla(slow, 20'000'000, 0) == 0 &&
+              CountOverSla(slow, 20'000'000, 20'000'000) == 0 &&
+              CountOverSla(slow, 20'000'000, 19'000'000) == 1,
+          "service times over the SLA");
+}
+
 int main()
 {
   try
@@ -4202,6 +4391,8 @@ int main()
     TestExpiredSlotResumesSameSession();
     TestCollectorRestartRebindsEveryTarget();
     TestLegacyOwnerUsesSmallestSenderForWatches();
+    TestPipelineIngestStorageAndPerfetto();
+    TestPipelineBuckets();
     std::puts(
         "C++ collector tests passed (decoding, classification, ticks, "
         "sessions, rollups, storage, health, resource samples, memory map, "
