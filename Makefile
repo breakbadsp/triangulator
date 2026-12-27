@@ -82,7 +82,7 @@ COLLECTOR_LIBS := $(SQLITE_OBJECT) -lm -pthread
 endif
 CPP_SOURCES := examples/buggy-workload/buggy_workload.cpp tests/benchmark_target.cpp tests/benchmark_victim.cpp tests/benchmark_sampling.cpp tests/benchmark_parse_stat.cpp tests/benchmark_parse_number.cpp tests/benchmark_aux_parsing.cpp tests/skip_differential.cpp tests/runtime_threads.hpp $(COMMON_HEADERS) sampler/main.cpp $(SAMPLER_HEADERS) tests/sampler_test.cpp tests/allocation_test.cpp \
 	collector/main.cpp $(COLLECTOR_HEADERS) tests/collector_test.cpp tests/collector_allocation_test.cpp \
-	tests/wire_test.cpp tests/http_server_test.cpp
+	tests/wire_test.cpp tests/pipeline_test.cpp sdk/pipemon.hpp tests/http_server_test.cpp
 
 .PHONY: all check check-asan check-tsan check-sanitizers clean format format-check release scout sqlite-amalgamation dashboard-check FORCE
 all: build/triangulator-sampler build/triangulator-collector
@@ -216,7 +216,7 @@ build/sampler-test: build/sampler-test.o build/compiler_ok Makefile build/build_
 
 # Normal builds use static linkage to count libc and libstdc++ allocations.
 # Sanitizer builds use the runtime allocation hook.
-build/allocation-test.o: tests/allocation_test.cpp sampler/main.cpp $(SAMPLER_HEADERS) $(COMMON_HEADERS) build/compiler_ok Makefile
+build/allocation-test.o: tests/allocation_test.cpp sdk/pipemon.hpp sampler/main.cpp $(SAMPLER_HEADERS) $(COMMON_HEADERS) build/compiler_ok Makefile
 	mkdir -p build
 	$(COMPILER_CACHE) $(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SAMPLER_LDFLAGS) -std=c++23 -pthread $(LDFLAGS) -c $< -o $@
 
@@ -224,6 +224,14 @@ build/allocation-test: build/allocation-test.o build/compiler_ok Makefile build/
 	mkdir -p build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++23 $< $(LDFLAGS) $(SAMPLER_LDFLAGS) \
 		$(if $(SANITIZER),,-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc) $(LDLIBS) -o $@
+
+build/pipeline-test.o: tests/pipeline_test.cpp sdk/pipemon.hpp $(SAMPLER_HEADERS) $(COMMON_HEADERS) build/compiler_ok Makefile
+	mkdir -p build
+	$(COMPILER_CACHE) $(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++23 -pthread $(LDFLAGS) -c $< -o $@
+
+build/pipeline-test: build/pipeline-test.o build/compiler_ok Makefile build/build_options
+	mkdir -p build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++23 $< $(LDFLAGS) $(LDLIBS) -o $@
 
 build/wire-test.o: tests/wire_test.cpp $(COMMON_HEADERS) build/compiler_ok Makefile
 	mkdir -p build
@@ -259,7 +267,7 @@ build/http-server-test: build/http-server-test.o build/compiler_ok Makefile buil
 	mkdir -p build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++23 $< $(LDFLAGS) $(LDLIBS) -o $@
 
-CPP_TESTS := build/wire-test build/http-server-test build/sampler-test build/allocation-test build/collector-allocation-test build/collector-test
+CPP_TESTS := build/wire-test build/pipeline-test build/http-server-test build/sampler-test build/allocation-test build/collector-allocation-test build/collector-test
 dashboard-check: dashboard/node_modules/.package-lock.json
 	cd dashboard && npm run check
 

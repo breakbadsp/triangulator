@@ -99,6 +99,24 @@ one time limit of at most 50 ms for the full tick.
 The sampler sends TTGT at session start and every 10 seconds. Upgrade the
 collector first. Older collectors count TTGT as an invalid packet.
 
+## Pipeline stages of an instrumented process
+
+A process can report the queue wait and the service time of each of its stages.
+C++ code includes [the SDK](../sdk/pipemon.hpp). Start the sampler with
+`--enable-pipeline` to read this data. Without the option, the sampler does no
+work for it. A configuration reload cannot turn it on.
+
+- The sampler attaches to `/dev/shm/pipemon_<pid>` of each target. The file must
+  belong to the user of the sampler, because its owner can truncate it and so
+  stop the sampler.
+- Only one sampler can read a process. A second one takes events from the first.
+- One tick reads at most 65,536 events of one target: 327,680 events/s at 5 Hz.
+  Above this rate, the rings fill and the process drops events. It never waits.
+  The dashboard shows the number of dropped events. The stage counters stay exact.
+- The sampler sends histograms, not events. At 50,000 messages/s the events are
+  6 MB/s, and one lost datagram breaks the pairs in it. SLA checks, rates, and
+  percentiles stay in the collector.
+
 ## CPU budget
 
 `cpu_budget_pct` defaults to `10.0`, or 10% of one CPU core. The allowed range is
