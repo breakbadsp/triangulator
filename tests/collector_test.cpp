@@ -18,6 +18,7 @@
 #include <format>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -4132,7 +4133,7 @@ void TestTcpDiagnosticsAndCpuSplit()
   Require(storage.Close().has_value(), "close cpu-split storage");
 }
 
-void TestPipelineIngestStorageAndPerfetto()
+void TestPipelineIngestStorage()
 {
   TempDirectory dir;
   auto created = Storage::Create(dir.Path(), 7);
@@ -4277,11 +4278,130 @@ void TestPipelineIngestStorageAndPerfetto()
   Require(spans.size() == 1 && spans[0].msg_id_ == 42 &&
               spans[0].flags_ == kSpanOverSla,
           "stored tail span over the SLA");
-  const auto perfetto = RenderPerfettoTraceJson("oms_host", 1234, spans);
-  const auto parsed = ParseJson(perfetto);
-  Require(parsed && parsed->Find("traceEvents") != nullptr &&
-              !parsed->Find("traceEvents")->AsArray().empty(),
+}
+
+// Two messages wait and run in one stage at the same time. A slice of a thread
+// track cannot partly overlap another one, so each span is an async pair.
+void TestPerfettoOverlappingMessages()
+{
+  std::vector<PipelineSpanRow> spans(2);
+  for (std::size_t i = 0; i < spans.size(); ++i)
+  {
+    spans[i].stage_id_ = 3;
+    spans[i].stage_name_ = FixedText<24>{"wal_log"};
+    spans[i].msg_id_ = 42 + i;
+    spans[i].enqueue_ns_ = 1'000'000 + i * 1'000;
+    spans[i].wait_ns_ = 5'000;
+    spans[i].dequeue_ns_ = spans[i].enqueue_ns_ + spans[i].wait_ns_;
+    spans[i].svc_ns_ = 9'000;
+  }
+  const auto parsed =
+      ParseJson(RenderPerfettoTraceJson("oms_host", 1234, spans));
+  Require(parsed && parsed->Find("traceEvents") != nullptr,
           "valid perfetto trace JSON");
+  std::map<std::string, double> open;
+  std::vector<double> durations;
+  for (const auto& event : parsed->Find("traceEvents")->AsArray())
+  {
+    const std::string phase{Field(event, "ph").AsString()};
+    if (phase == "M")
+    {
+      continue;
+    }
+    Require(phase == "b" || phase == "e", "only async slices");
+    const std::string id{Field(event, "id").AsString()};
+    const double at = Field(event, "ts").AsNumber();
+    if (phase == "b")
+    {
+      Require(open.emplace(id, at).second, "each slice has its own ID");
+    }
+    else
+    {
+      Require(open.contains(id), "an end has a begin");
+      durations.push_back(at - open.at(id));
+    }
+  }
+  Require(open.size() == 4 && durations == std::vector<double>{5, 9, 5, 9},
+          "a wait and a service slice for each message");
+}
+
+// The new process of a target runs without pipeline data. The target must not
+// show the stages of the old process, and the last second must be stored.
+void TestPipelineEndsWithItsSession()
+{
+  MonitorFixture fixture;
+  Config config;
+  config.max_targets_ = 1;
+  TargetFleet fleet{config, 1'700'000'000, fixture.storage_, fixture.sink_};
+  const PeerText peer{"127.0.0.1"};
+  const auto announce = [&](std::uint64_t p_session, double p_now)
+  {
+    target_wire::Packet packet;
+    packet.session_ = p_session;
+    packet.pid_ = 123;
+    packet.process_start_ = p_session;
+    packet.effective_millihz_ = 1000;
+    packet.configured_millihz_ = 1000;
+    target_wire::SetText(packet.host_, "host-a");
+    target_wire::SetText(packet.target_, "orders");
+    Require(fleet.Handle(wire::AsBytes(packet), peer, p_now).has_value(),
+            "announcement handled");
+  };
+  announce(1, 1'700'000'000);
+  auto& slot = *fleet.Slots().front();
+
+  pipeline_wire::SchemaPacket schema{};
+  schema.header_ =
+      pipeline_wire::Header{.kind_ = pipeline_wire::PartKind::Schema,
+                            .part_ = 0,
+                            .parts_ = 1,
+                            .session_ = 1,
+                            .sequence_ = 1,
+                            .pid_ = 123,
+                            .monotonic_ns_ = 1'000'000'000ULL,
+                            .wall_ns_ = 1'700'000'000'000'000'000ULL,
+                            .interval_ms_ = 1000,
+                            .count_ = 1};
+  schema.stage_total_ = 1;
+  schema.stages_[0].stage_id_ = 3;
+  std::memcpy(schema.stages_[0].name_.data(), "wal_log", 7);
+  Require(fleet
+              .Handle(wire::AsBytes(schema).first(
+                          pipeline_wire::SchemaDatagramSize(1)),
+                      peer, 1'700'000'000)
+              .has_value(),
+          "schema handled");
+  for (std::uint32_t tick = 0; tick < 2; ++tick)
+  {
+    pipeline_wire::StageHistPacket hist{};
+    hist.header_ = schema.header_;
+    hist.header_.kind_ = pipeline_wire::PartKind::StageHist;
+    hist.header_.sequence_ = 2 + tick;
+    hist.header_.monotonic_ns_ += (1 + tick) * 1'000'000'000ULL;
+    hist.header_.wall_ns_ += (1 + tick) * 1'000'000'000ULL;
+    hist.stage_id_ = 3;
+    hist.enqueued_ = hist.dequeued_ = hist.exited_ = 10 + tick * 5;
+    hist.svc_buckets_[pipeline_wire::BucketIndex(10'000)] = 5;
+    Require(fleet.Handle(wire::AsBytes(hist), peer, 1'700'000'001.0 + tick)
+                .has_value(),
+            "histogram handled");
+  }
+  Require(Field(slot.pipeline_.Snapshot(1'700'000'002), "available").AsBool(),
+          "the old process has pipeline data");
+
+  announce(2, 1'700'000'003);
+  Require(fleet.Slots().front().get() == &slot && slot.session_ == 2,
+          "the new process takes the slot");
+  Require(!slot.pipeline_.HasData(), "the new process has no pipeline data");
+  fixture.storage_.RememberTarget(1, "host-a", "orders", 123, 1,
+                                  1'700'000'000.0);
+  Require(fixture.storage_.Flush(1'700'000'003.0).has_value(), "flush");
+  const auto history = PipelineHistory(
+      fixture.directory_.Path(), 1'700'000'000.0, 1'700'000'010.0, 1.0,
+      TargetFilter{"host-a", "orders", "", false});
+  const auto& stages = Field(history, "stages").AsArray();
+  Require(stages.size() == 1 && Field(stages[0], "exited").AsInt() == 5,
+          "the last second of the old process is stored");
 }
 
 void TestPipelineBuckets()
@@ -4391,7 +4511,9 @@ int main()
     TestExpiredSlotResumesSameSession();
     TestCollectorRestartRebindsEveryTarget();
     TestLegacyOwnerUsesSmallestSenderForWatches();
-    TestPipelineIngestStorageAndPerfetto();
+    TestPipelineIngestStorage();
+    TestPerfettoOverlappingMessages();
+    TestPipelineEndsWithItsSession();
     TestPipelineBuckets();
     std::puts(
         "C++ collector tests passed (decoding, classification, ticks, "

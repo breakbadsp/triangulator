@@ -221,7 +221,7 @@ template <typename TCount>
   };
 
   JsonArray events;
-  events.reserve(p_spans.size() * 2 + 16);
+  events.reserve(p_spans.size() * 4 + 1);
   events.emplace_back(JsonObject{
       {"ph", "M"},
       {"pid", static_cast<std::int64_t>(p_pid)},
@@ -231,27 +231,36 @@ template <typename TCount>
                                        ? std::string{"pipeline"}
                                        : std::string{p_pipeline_name}}}}});
 
-  std::array<bool, pipeline_wire::kMaxStages> emitted_lane{};
+  // Messages overlap in one stage: many wait at the same time, and several
+  // threads can serve it. Perfetto drops slices that partly overlap on one
+  // thread track, so each span is an async pair with its own ID.
+  std::int64_t next_id = 1;
+  const auto add_pair = [&](std::string_view p_category, std::string p_name,
+                            std::uint64_t p_start_ns,
+                            std::uint64_t p_duration_ns,
+                            std::string_view p_color, JsonObject p_args)
+  {
+    const std::string id = std::to_string(next_id++);
+    const auto pid = static_cast<std::int64_t>(p_pid);
+    const double start = to_us(p_start_ns);
+    events.emplace_back(JsonObject{{"ph", "b"},
+                                   {"cat", p_category},
+                                   {"id", id},
+                                   {"pid", pid},
+                                   {"ts", start},
+                                   {"name", p_name},
+                                   {"cname", p_color},
+                                   {"args", std::move(p_args)}});
+    events.emplace_back(
+        JsonObject{{"ph", "e"},
+                   {"cat", p_category},
+                   {"id", id},
+                   {"pid", pid},
+                   {"ts", start + static_cast<double>(p_duration_ns) / 1000.0},
+                   {"name", std::move(p_name)}});
+  };
   for (const auto& span : p_spans)
   {
-    if (span.stage_id_ < pipeline_wire::kMaxStages &&
-        !emitted_lane[span.stage_id_])
-    {
-      emitted_lane[span.stage_id_] = true;
-      events.emplace_back(
-          JsonObject{{"ph", "M"},
-                     {"pid", static_cast<std::int64_t>(p_pid)},
-                     {"tid", static_cast<std::int64_t>(span.stage_id_)},
-                     {"name", "thread_name"},
-                     {"args", JsonObject{{"name", span.stage_name_.View()}}}});
-      events.emplace_back(JsonObject{
-          {"ph", "M"},
-          {"pid", static_cast<std::int64_t>(p_pid)},
-          {"tid", static_cast<std::int64_t>(span.stage_id_)},
-          {"name", "thread_sort_index"},
-          {"args", JsonObject{{"sort_index",
-                               static_cast<std::int64_t>(span.stage_id_)}}}});
-    }
     const bool dropped =
         (span.flags_ &
          static_cast<std::uint8_t>(pipeline_wire::SpanFlags::Dropped)) != 0;
@@ -261,40 +270,26 @@ template <typename TCount>
          static_cast<std::uint8_t>(pipeline_wire::SpanFlags::Substage)) != 0;
     if (!substage && span.wait_ns_ > 0 && span.enqueue_ns_ > 0)
     {
-      events.emplace_back(JsonObject{
-          {"ph", "X"},
-          {"cat", "queue_wait"},
-          {"pid", static_cast<std::int64_t>(p_pid)},
-          {"tid", static_cast<std::int64_t>(span.stage_id_)},
-          {"ts", to_us(span.enqueue_ns_)},
-          {"dur", static_cast<double>(span.wait_ns_) / 1000.0},
-          {"name", "WAIT:" + std::string{span.stage_name_.View()}},
-          {"cname", breach ? "terrible" : "yellow"},
-          {"args",
-           JsonObject{{"msg_id", static_cast<std::int64_t>(span.msg_id_)},
-                      {"wait_ns", static_cast<std::int64_t>(span.wait_ns_)},
-                      {"os_tid", static_cast<std::int64_t>(span.tid_)}}}});
+      add_pair("queue_wait", "WAIT:" + std::string{span.stage_name_.View()},
+               span.enqueue_ns_, span.wait_ns_, breach ? "terrible" : "yellow",
+               JsonObject{{"msg_id", static_cast<std::int64_t>(span.msg_id_)},
+                          {"wait_ns", static_cast<std::int64_t>(span.wait_ns_)},
+                          {"os_tid", static_cast<std::int64_t>(span.tid_)}});
     }
     if (span.dequeue_ns_ > 0)
     {
-      events.emplace_back(JsonObject{
-          {"ph", "X"},
-          {"cat", substage ? "substage" : "service"},
-          {"pid", static_cast<std::int64_t>(p_pid)},
-          {"tid", static_cast<std::int64_t>(span.stage_id_)},
-          {"ts", to_us(span.dequeue_ns_)},
-          {"dur", static_cast<double>(span.svc_ns_) / 1000.0},
-          {"name", span.stage_name_.View()},
-          {"cname", dropped ? "bad" : (breach ? "terrible" : "good")},
-          {"args",
-           JsonObject{
-               {"msg_id", static_cast<std::int64_t>(span.msg_id_)},
-               {"service_ns", static_cast<std::int64_t>(span.svc_ns_)},
-               {"wait_ns", static_cast<std::int64_t>(span.wait_ns_)},
-               {"dropped", dropped},
-               {"drop_reason", static_cast<std::int64_t>(span.drop_reason_)},
-               {"os_tid", static_cast<std::int64_t>(span.tid_)},
-               {"meta", static_cast<std::int64_t>(span.meta_)}}}});
+      add_pair(
+          substage ? "substage" : "service",
+          std::string{span.stage_name_.View()}, span.dequeue_ns_, span.svc_ns_,
+          dropped ? "bad" : (breach ? "terrible" : "good"),
+          JsonObject{
+              {"msg_id", static_cast<std::int64_t>(span.msg_id_)},
+              {"service_ns", static_cast<std::int64_t>(span.svc_ns_)},
+              {"wait_ns", static_cast<std::int64_t>(span.wait_ns_)},
+              {"dropped", dropped},
+              {"drop_reason", static_cast<std::int64_t>(span.drop_reason_)},
+              {"os_tid", static_cast<std::int64_t>(span.tid_)},
+              {"meta", static_cast<std::int64_t>(span.meta_)}});
     }
   }
   return DumpJson(JsonObject{{"displayTimeUnit", "ns"},

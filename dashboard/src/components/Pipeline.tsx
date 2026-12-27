@@ -573,9 +573,11 @@ export function Pipeline({
                           liveStage.peak_3s_queue_depth,
                         )
                       : stage.max_queue_depth;
-                  const qCap =
-                    stage.queue_capacity > 0 ? stage.queue_capacity : 1024;
-                  const fillPct = Math.min(100, (qPeak / qCap) * 100);
+                  // A capacity of 0 means that the stage has no queue.
+                  const fillPct =
+                    stage.queue_capacity > 0
+                      ? Math.min(100, (qPeak / stage.queue_capacity) * 100)
+                      : 0;
                   const breach =
                     liveStage !== null
                       ? liveStage.peak_3s_sla_breach || stage.sla_breaches > 0
@@ -616,7 +618,7 @@ export function Pipeline({
                         )}
                       </td>
                       <td>
-                        {stage.is_substage ? (
+                        {stage.is_substage || stage.queue_capacity === 0 ? (
                           "—"
                         ) : (
                           <span className="pipeline-gauge">

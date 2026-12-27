@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -251,7 +252,6 @@ class TargetFleet final
       if (!slot->active_)
       {
         slot->exits_.Clear();
-        slot->pipeline_.Clear();
         // A reused slot must not keep the identity or the views of its
         // previous target.
         slot->announced_ = false;
@@ -261,6 +261,15 @@ class TargetFleet final
         slot->previous_body_.reset();
         slot->previous_metadata_.reset();
       }
+      // The new process can send no pipeline data, so its first datagram cannot
+      // be what ends the data of the old one.
+      if (auto stored = slot->ingest_.StorePipeline(
+              std::numeric_limits<double>::infinity());
+          !stored)
+      {
+        return stored;
+      }
+      slot->pipeline_.Clear();
       slot->pid_ = 0;
       static_cast<void>(slot->monitor_.PrepareSession(session, p_now));
       slot->resources_.PrepareSession(session, p_now);

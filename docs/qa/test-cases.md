@@ -1059,4 +1059,4 @@
 - Status: NOT_RUN
 - Driver: judged
 - Test: After running load against an instrumented target, switch the Pipeline section to History (5m / 15m / 1h), select different stages, and click **Download Perfetto JSON**.
-- Expected: Historical views merge stored SQLite histogram buckets across the selected range, plot the stage latency trend, and downloading Perfetto JSON returns a valid Chrome Trace JSON document with `queue_wait` and `service` slices.
+- Expected: Historical views merge stored SQLite histogram buckets across the selected range, plot the stage latency trend, and downloading Perfetto JSON returns a valid Chrome Trace JSON document that opens in Perfetto with `queue_wait` and `service` slices. Messages that overlap in a stage all show.
