@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import socket
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -179,6 +180,59 @@ class RegularFileStderrTests(NamedTargetCase):
                 sampler.kill()
                 sampler.wait()
                 receiver.close()
+
+
+class PipelineOptionTests(unittest.TestCase):
+    """The pipeline reader runs only with --enable-pipeline."""
+
+    def run_sampler(self, name, target, *options):
+        """Returns the largest exit count sent, or None with no TPIP datagram."""
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(0.5)
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "sampler.toml"
+            config.write_text(
+                f'collector = "127.0.0.1:{receiver.getsockname()[1]}"\n'
+                f'rate_hz = 10\nprocess_names = ["{name}"]\n')
+            sampler = subprocess.Popen([BINARY, *options, config])
+            exits = None
+            samples = 0
+            mapped = False
+            try:
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    try:
+                        data = receiver.recv(65536)
+                    except socket.timeout:
+                        continue
+                    samples += data[:4] == b"TMON"
+                    # common/pipeline_wire.hpp: kind 2 is StageHist, and
+                    # exited_ is at byte 72.
+                    if data[:4] == b"TPIP" and data[5] == 2:
+                        exits = max(exits or 0, struct.unpack_from("<Q", data, 72)[0])
+                maps = Path(f"/proc/{sampler.pid}/maps").read_text()
+                mapped = f"pipemon_{target.pid}" in maps
+            finally:
+                stop(sampler)
+                receiver.close()
+        self.assertGreater(samples, 0, "the sampler did not find the target")
+        self.assertEqual(mapped, exits is not None)
+        return exits
+
+    def test_reads_the_pipeline_only_with_the_option(self):
+        name = f"pipe-{os.getpid()}"
+        target = subprocess.Popen([ROOT / "build/pipeline-test", "--produce", name])
+        try:
+            self.assertIsNone(self.run_sampler(name, target))
+            self.assertGreater(self.run_sampler(name, target, "--enable-pipeline"), 100)
+        finally:
+            stop(target)
+            Path(f"/dev/shm/pipemon_{target.pid}").unlink(missing_ok=True)
+
+    def test_unknown_option_is_refused(self):
+        result = subprocess.run([BINARY, "--enable-pipelin", "x"], capture_output=True)
+        self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":

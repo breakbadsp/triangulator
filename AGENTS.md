@@ -26,7 +26,10 @@ exception first (see [Multi-target design](docs/multi-target-design.md)):
 - Run unprivileged (`/dev/kmsg` is best-effort and may need `CAP_SYSLOG` when
   `dmesg_restrict=1`; other users' targets get limited fidelity).
 - Keep interpretation on the collector: the sampler sends raw counters with no
-  rates, rules, or alerts, except the approved CPU-budget overhead throttle.
+  rates, rules, or alerts, except the approved CPU-budget overhead throttle and
+  the opt-in `--enable-pipeline` path (which compacts high-rate SHM trace events
+  into raw fixed-bucket latency histograms and bounded top-K tail spans before
+  non-blocking UDP send, with no percentiles, rules, alerts, or disk writes).
 - Bound each tick: share one `/proc` scan across targets and run at most one
   heavy scan (resources or memory maps) per tick.
 - Measure sampler overhead for any change that can affect it and report the

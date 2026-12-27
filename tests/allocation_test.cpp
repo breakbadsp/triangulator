@@ -23,6 +23,7 @@
 #include "../sampler/proc.hpp"
 #include "../sampler/process_info.hpp"
 #include "../sampler/resources.hpp"
+#include "../sdk/pipemon.hpp"
 
 #define TRIANGULATOR_SAMPLER_TEST
 #include "../sampler/main.cpp"
@@ -250,8 +251,14 @@ int main()
   DescriptorBudget budget{1024};
   const std::array<char, 64> host{'t', 'e', 's', 't'};
   auto scratch = std::make_unique<SamplerScratch>();
-  auto sampler =
-      std::make_unique<TargetSampler>(runtime, budget, logger, host, *scratch);
+  const std::array stages{
+      pipemon_shm::StageDescriptor{.stage_id_ = 1, .name_ = "stage"}};
+  Require(PIPE_INIT((pipemon::InitConfig{.stages_ = stages})), "pipeline init");
+  // The first hook of a thread allocates once, in the process under test.
+  Require(PIPE_REGISTER_THREAD("main"), "pipeline ring");
+  auto pipeline_scratch = std::make_unique<PipelineScratch>();
+  auto sampler = std::make_unique<TargetSampler>(
+      runtime, budget, logger, host, *scratch, pipeline_scratch.get());
   Require(sampler->Initialize().has_value(), "real sampler startup");
   Require(watch.Watching(), "config watch");
 
@@ -268,6 +275,15 @@ int main()
     Require(
         sampler->SampleTick(*identity, ClockNow(CLOCK_MONOTONIC)).has_value(),
         "sample");
+    // The tick above attached to the pipeline segment. This one drains it.
+    for (std::uint64_t id = 1; id <= 1000; ++id)
+    {
+      PIPE_ENQUEUE(1, id, 0, 0);
+      PIPE_STAGE_GUARD(guard, 1, id, 0, 0);
+    }
+    Require(
+        sampler->SampleTick(*identity, ClockNow(CLOCK_MONOTONIC)).has_value(),
+        "sample with pipeline events");
     const auto old_session = ReadSession(receiver);
     auto reused = **identity;
     ++reused.starttime_;
@@ -369,5 +385,8 @@ int main()
   }
   const auto during = allocation_count - before;
   std::printf("heap allocations after startup: %zu\n", during);
+  PIPE_SHUTDOWN();
+  Require(pipemon_shm::ShmRing(pipemon::detail::g_header, 0)->read_idx_ > 0,
+          "the sampler read the pipeline events");
   Require(during == 0, "sampling allocated heap memory after startup");
 }

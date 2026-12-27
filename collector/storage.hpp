@@ -26,6 +26,7 @@
 #include "bounded.hpp"
 #include "exits.hpp"
 #include "json.hpp"
+#include "pipeline.hpp"
 #include "protocol.hpp"
 #include "text.hpp"
 
@@ -62,6 +63,28 @@ CREATE TABLE IF NOT EXISTS process_exit (
  name TEXT NOT NULL, reason TEXT NOT NULL, kernel_log TEXT NOT NULL,
  messages TEXT NOT NULL, wait_status INTEGER, PRIMARY KEY(pid, process_start)
 );
+CREATE TABLE IF NOT EXISTS pipeline_stage_sample (
+ ts REAL NOT NULL, session TEXT NOT NULL, stage_id INTEGER NOT NULL,
+ parent_id INTEGER NOT NULL, is_substage INTEGER NOT NULL, name TEXT NOT NULL,
+ pipeline_name TEXT NOT NULL, sla_ns INTEGER NOT NULL,
+ queue_capacity INTEGER NOT NULL, enqueued_delta INTEGER NOT NULL,
+ dequeued_delta INTEGER NOT NULL, exited_delta INTEGER NOT NULL,
+ dropped_delta INTEGER NOT NULL, queue_depth INTEGER NOT NULL,
+ max_queue_depth INTEGER NOT NULL, in_service INTEGER NOT NULL,
+ ring_drops_delta INTEGER NOT NULL, sla_breaches INTEGER NOT NULL,
+ wait_max_ns INTEGER NOT NULL, svc_max_ns INTEGER NOT NULL,
+ wait_sum_ns INTEGER NOT NULL, svc_sum_ns INTEGER NOT NULL,
+ wait_buckets BLOB NOT NULL, svc_buckets BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pipeline_stage_ts ON pipeline_stage_sample(ts, session, stage_id);
+CREATE TABLE IF NOT EXISTS pipeline_tail_span (
+ ts REAL NOT NULL, session TEXT NOT NULL, stage_id INTEGER NOT NULL,
+ stage_name TEXT NOT NULL, msg_id INTEGER NOT NULL, enqueue_ns INTEGER NOT NULL,
+ dequeue_ns INTEGER NOT NULL, exit_ns INTEGER NOT NULL, wait_ns INTEGER NOT NULL,
+ svc_ns INTEGER NOT NULL, drop_reason INTEGER NOT NULL, tid INTEGER NOT NULL,
+ flags INTEGER NOT NULL, msg_type INTEGER NOT NULL, meta INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pipeline_span_ts ON pipeline_tail_span(ts, session);
 )";
 // The schema matches the day files the retired Python collector wrote, so
 // those stay readable. This collector never writes alert_event; alerting is
@@ -477,6 +500,12 @@ class Binder
                         static_cast<int>(p_value.size()), SQLITE_STATIC);
     return *this;
   }
+  Binder& AddBlob(std::span<const std::byte> p_value)
+  {
+    ::sqlite3_bind_blob(statement_, ++index_, p_value.data(),
+                        static_cast<int>(p_value.size()), SQLITE_STATIC);
+    return *this;
+  }
   Binder& Add(const SqlValue& p_value)
   {
     if (const auto* integer = std::get_if<std::int64_t>(&p_value))
@@ -707,6 +736,79 @@ class Storage
     return Run(file.database_.get(), file.raw_.get());
   }
 
+  [[nodiscard]] SqliteResult PipelineStage(const PipelineStageRow& p_row)
+  {
+    auto connection = Connection(p_row.ts_);
+    if (!connection)
+    {
+      return std::unexpected(std::move(connection.error()));
+    }
+    DayFile& file = connection->get();
+    if (auto begun = Begin(file); !begun)
+    {
+      return begun;
+    }
+    PipelineBlob wait_blob;
+    PipelineBlob svc_blob;
+    Binder{file.pipeline_stage_.get()}
+        .Add(p_row.ts_)
+        .Add(p_row.session_.View())
+        .Add(static_cast<std::int64_t>(p_row.stage_id_))
+        .Add(static_cast<std::int64_t>(p_row.parent_id_))
+        .Add(std::int64_t{p_row.is_substage_ ? 1 : 0})
+        .Add(p_row.name_.View())
+        .Add(p_row.pipeline_name_.View())
+        .Add(static_cast<std::int64_t>(p_row.sla_ns_))
+        .Add(static_cast<std::int64_t>(p_row.queue_capacity_))
+        .Add(static_cast<std::int64_t>(p_row.enqueued_delta_))
+        .Add(static_cast<std::int64_t>(p_row.dequeued_delta_))
+        .Add(static_cast<std::int64_t>(p_row.exited_delta_))
+        .Add(static_cast<std::int64_t>(p_row.dropped_delta_))
+        .Add(static_cast<std::int64_t>(p_row.queue_depth_))
+        .Add(static_cast<std::int64_t>(p_row.max_queue_depth_))
+        .Add(static_cast<std::int64_t>(p_row.in_service_))
+        .Add(static_cast<std::int64_t>(p_row.ring_drops_delta_))
+        .Add(static_cast<std::int64_t>(p_row.sla_breaches_))
+        .Add(static_cast<std::int64_t>(p_row.wait_max_ns_))
+        .Add(static_cast<std::int64_t>(p_row.svc_max_ns_))
+        .Add(static_cast<std::int64_t>(p_row.wait_sum_ns_))
+        .Add(static_cast<std::int64_t>(p_row.svc_sum_ns_))
+        .AddBlob(EncodeBuckets(p_row.wait_buckets_, wait_blob))
+        .AddBlob(EncodeBuckets(p_row.svc_buckets_, svc_blob));
+    return Run(file.database_.get(), file.pipeline_stage_.get());
+  }
+
+  [[nodiscard]] SqliteResult PipelineSpan(const PipelineSpanRow& p_row)
+  {
+    auto connection = Connection(p_row.ts_);
+    if (!connection)
+    {
+      return std::unexpected(std::move(connection.error()));
+    }
+    DayFile& file = connection->get();
+    if (auto begun = Begin(file); !begun)
+    {
+      return begun;
+    }
+    Binder{file.pipeline_span_.get()}
+        .Add(p_row.ts_)
+        .Add(p_row.session_.View())
+        .Add(static_cast<std::int64_t>(p_row.stage_id_))
+        .Add(p_row.stage_name_.View())
+        .Add(static_cast<std::int64_t>(p_row.msg_id_))
+        .Add(static_cast<std::int64_t>(p_row.enqueue_ns_))
+        .Add(static_cast<std::int64_t>(p_row.dequeue_ns_))
+        .Add(static_cast<std::int64_t>(p_row.exit_ns_))
+        .Add(static_cast<std::int64_t>(p_row.wait_ns_))
+        .Add(static_cast<std::int64_t>(p_row.svc_ns_))
+        .Add(static_cast<std::int64_t>(p_row.drop_reason_))
+        .Add(static_cast<std::int64_t>(p_row.tid_))
+        .Add(static_cast<std::int64_t>(p_row.flags_))
+        .Add(static_cast<std::int64_t>(p_row.msg_type_))
+        .Add(static_cast<std::int64_t>(p_row.meta_));
+    return Run(file.database_.get(), file.pipeline_span_.get());
+  }
+
   // One row per ended process. ts is when the sampler noticed the exit;
   // messages are the kernel log lines, one per line; wait_status is NULL
   // when the sampler could not read it.
@@ -896,6 +998,8 @@ class Storage
     Statement resource_;
     Statement exit_;
     Statement target_;
+    Statement pipeline_stage_;
+    Statement pipeline_span_;
     std::uint64_t mapping_version_ = 0;
     bool in_transaction_ = false;
   };
@@ -1101,6 +1205,23 @@ class Storage
       return std::unexpected(std::move(target.error()));
     }
     file.target_ = std::move(*target);
+    auto pipeline_stage =
+        Prepare(database,
+                "INSERT INTO pipeline_stage_sample VALUES "
+                "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    if (!pipeline_stage)
+    {
+      return std::unexpected(std::move(pipeline_stage.error()));
+    }
+    file.pipeline_stage_ = std::move(*pipeline_stage);
+    auto pipeline_span = Prepare(database,
+                                 "INSERT INTO pipeline_tail_span VALUES "
+                                 "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    if (!pipeline_span)
+    {
+      return std::unexpected(std::move(pipeline_span.error()));
+    }
+    file.pipeline_span_ = std::move(*pipeline_span);
     ::sqlite3_busy_timeout(database, 0);
     return file;
   }
@@ -1478,6 +1599,351 @@ struct ResourceHistoryResult
   finish();
   result.rows_ += ']';
   return result;
+}
+
+// Queries historical pipeline stage samples across day files, merging 96-bucket
+// logarithmic histograms across the entire requested window AND producing
+// downsampled per-bucket time-series points + stored tail spans.
+[[nodiscard]] inline Json PipelineHistory(
+    const std::filesystem::path& p_directory, double p_start, double p_end,
+    double p_bucket_s,
+    const std::optional<TargetFilter>& p_target = std::nullopt)
+{
+  struct MergedStage
+  {
+    bool seen_ = false;
+    std::uint16_t stage_id_ = 0;
+    std::uint16_t parent_id_ = 0;
+    bool is_substage_ = false;
+    std::string name_;
+    std::uint64_t sla_ns_ = 0;
+    std::uint32_t queue_capacity_ = 0;
+    std::uint64_t enqueued_ = 0;
+    std::uint64_t dequeued_ = 0;
+    std::uint64_t exited_ = 0;
+    std::uint64_t dropped_ = 0;
+    std::uint64_t max_queue_depth_ = 0;
+    std::uint64_t ring_drops_ = 0;
+    std::uint64_t sla_breaches_ = 0;
+    std::uint64_t wait_max_ns_ = 0;
+    std::uint64_t svc_max_ns_ = 0;
+    std::uint64_t wait_sum_ns_ = 0;
+    std::uint64_t svc_sum_ns_ = 0;
+    PipelineTotals wait_buckets_{};
+    PipelineTotals svc_buckets_{};
+  };
+
+  struct TimeBucketStage
+  {
+    std::uint64_t exited_ = 0;
+    std::uint64_t dropped_ = 0;
+    std::uint64_t max_qdepth_ = 0;
+    std::uint64_t wait_max_ns_ = 0;
+    std::uint64_t svc_max_ns_ = 0;
+    PipelineTotals wait_buckets_{};
+    PipelineTotals svc_buckets_{};
+  };
+
+  const double bucket_s = std::max(p_bucket_s, 1.0);
+  std::array<MergedStage, pipeline_wire::kMaxStages> merged{};
+  std::map<std::pair<std::int64_t, std::uint16_t>, TimeBucketStage> series;
+  std::string pipeline_name;
+  std::size_t rows_read = 0;
+  // One day of 11 stages that are always active.
+  constexpr std::size_t kRowLimit = 1'000'000;
+  bool truncated = false;
+  double first_ts = 0;
+  double last_ts = 0;
+
+  const auto merge_blob =
+      [](sqlite3_stmt* p_stmt, int p_col, PipelineTotals& p_totals)
+  {
+    MergeBuckets(
+        std::span{
+            static_cast<const std::byte*>(::sqlite3_column_blob(p_stmt, p_col)),
+            static_cast<std::size_t>(::sqlite3_column_bytes(p_stmt, p_col))},
+        p_totals);
+  };
+
+  const auto first_day = UtcDay(p_start);
+  const auto last_day = UtcDay(p_end);
+  for (const auto& path : DayFiles(p_directory))
+  {
+    const auto day = ParseDay(path.stem().string());
+    if (!day || *day < first_day || *day > last_day)
+    {
+      continue;
+    }
+    auto database = OpenDatabase(path, true);
+    if (!database)
+    {
+      continue;
+    }
+    ::sqlite3_busy_timeout(database->get(), 2000);
+    const bool mapped = HasTargetMappings(database->get());
+    const auto sql =
+        std::string{
+            "SELECT ts, stage_id, parent_id, is_substage, name, pipeline_name, "
+            "sla_ns, queue_capacity, enqueued_delta, dequeued_delta, "
+            "exited_delta, "
+            "dropped_delta, max_queue_depth, ring_drops_delta, "
+            "sla_breaches, "
+            "wait_max_ns, svc_max_ns, wait_sum_ns, svc_sum_ns, wait_buckets, "
+            "svc_buckets FROM pipeline_stage_sample WHERE ts>=? AND ts<=?"} +
+        (p_target ? TargetPredicate(mapped) : "") + " ORDER BY ts LIMIT ?";
+    auto statement = Prepare(database->get(), sql);
+    if (!statement)
+    {
+      continue;
+    }
+    auto* query = statement->get();
+    Binder binder{query};
+    binder.Add(p_start).Add(p_end);
+    if (p_target)
+    {
+      BindTarget(binder, *p_target, mapped);
+    }
+    binder.Add(static_cast<std::int64_t>(kRowLimit - rows_read + 1));
+    while (::sqlite3_step(query) == SQLITE_ROW)
+    {
+      if (++rows_read > kRowLimit)
+      {
+        truncated = true;
+        break;
+      }
+      const double ts = ::sqlite3_column_double(query, 0);
+      const auto sid =
+          static_cast<std::uint16_t>(::sqlite3_column_int64(query, 1));
+      if (sid >= pipeline_wire::kMaxStages)
+      {
+        continue;
+      }
+      if (first_ts == 0 || ts < first_ts)
+      {
+        first_ts = ts;
+      }
+      if (ts > last_ts)
+      {
+        last_ts = ts;
+      }
+      auto& st = merged[sid];
+      st.seen_ = true;
+      st.stage_id_ = sid;
+      st.parent_id_ =
+          static_cast<std::uint16_t>(::sqlite3_column_int64(query, 2));
+      st.is_substage_ = ::sqlite3_column_int64(query, 3) != 0;
+      const auto name = ColumnText(query, 4);
+      if (!name.empty())
+      {
+        st.name_ = name;
+      }
+      if (pipeline_name.empty())
+      {
+        pipeline_name = ColumnText(query, 5);
+      }
+      st.sla_ns_ = static_cast<std::uint64_t>(::sqlite3_column_int64(query, 6));
+      st.queue_capacity_ =
+          static_cast<std::uint32_t>(::sqlite3_column_int64(query, 7));
+      st.enqueued_ +=
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 8));
+      st.dequeued_ +=
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 9));
+      const auto ex =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 10));
+      const auto drp =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 11));
+      const auto max_qd =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 12));
+      const auto rdrops =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 13));
+      const auto breaches =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 14));
+      const auto wmax =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 15));
+      const auto smax =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 16));
+      st.exited_ += ex;
+      st.dropped_ += drp;
+      st.max_queue_depth_ = std::max(st.max_queue_depth_, max_qd);
+      st.ring_drops_ += rdrops;
+      st.sla_breaches_ += breaches;
+      st.wait_max_ns_ = std::max(st.wait_max_ns_, wmax);
+      st.svc_max_ns_ = std::max(st.svc_max_ns_, smax);
+      st.wait_sum_ns_ +=
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 17));
+      st.svc_sum_ns_ +=
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 18));
+      merge_blob(query, 19, st.wait_buckets_);
+      merge_blob(query, 20, st.svc_buckets_);
+
+      const auto bucket_key =
+          static_cast<std::int64_t>(std::floor(ts / bucket_s));
+      auto& tb = series[{bucket_key, sid}];
+      tb.exited_ += ex;
+      tb.dropped_ += drp;
+      tb.max_qdepth_ = std::max(tb.max_qdepth_, max_qd);
+      tb.wait_max_ns_ = std::max(tb.wait_max_ns_, wmax);
+      tb.svc_max_ns_ = std::max(tb.svc_max_ns_, smax);
+      merge_blob(query, 19, tb.wait_buckets_);
+      merge_blob(query, 20, tb.svc_buckets_);
+    }
+    if (truncated)
+    {
+      break;
+    }
+  }
+
+  const double span_s = std::max(last_ts - first_ts, 1.0);
+  std::uint64_t ring_drops = 0;
+  JsonArray stages_json;
+  for (const auto& st : merged)
+  {
+    if (!st.seen_)
+    {
+      continue;
+    }
+    // Each stage row repeats the drops of the whole process.
+    ring_drops = std::max(ring_drops, st.ring_drops_);
+    stages_json.emplace_back(JsonObject{
+        {"id", static_cast<std::int64_t>(st.stage_id_)},
+        {"parent_id", static_cast<std::int64_t>(st.parent_id_)},
+        {"is_substage", st.is_substage_},
+        {"name", st.name_},
+        {"sla_ns", static_cast<std::int64_t>(st.sla_ns_)},
+        {"queue_capacity", static_cast<std::int64_t>(st.queue_capacity_)},
+        {"enqueued", static_cast<std::int64_t>(st.enqueued_)},
+        {"dequeued", static_cast<std::int64_t>(st.dequeued_)},
+        {"exited", static_cast<std::int64_t>(st.exited_)},
+        {"dropped", static_cast<std::int64_t>(st.dropped_)},
+        {"max_queue_depth", static_cast<std::int64_t>(st.max_queue_depth_)},
+        {"rate_hz", static_cast<double>(st.exited_ + st.dropped_) / span_s},
+        {"sla_breaches", static_cast<std::int64_t>(st.sla_breaches_)},
+        {"wait",
+         HistogramJson(st.wait_buckets_, st.wait_max_ns_, st.wait_sum_ns_)},
+        {"svc",
+         HistogramJson(st.svc_buckets_, st.svc_max_ns_, st.svc_sum_ns_)}});
+  }
+
+  JsonArray series_json;
+  series_json.reserve(series.size());
+  for (const auto& [key, tb] : series)
+  {
+    series_json.emplace_back(JsonObject{
+        {"ts", static_cast<double>(key.first) * bucket_s},
+        {"stage_id", static_cast<std::int64_t>(key.second)},
+        {"rate_hz", static_cast<double>(tb.exited_ + tb.dropped_) / bucket_s},
+        {"max_queue_depth", static_cast<std::int64_t>(tb.max_qdepth_)},
+        {"wait_p50_ns",
+         static_cast<std::int64_t>(pipeline_wire::PercentileFromBuckets(
+             tb.wait_buckets_, tb.wait_max_ns_, 50.0))},
+        {"wait_p99_ns",
+         static_cast<std::int64_t>(pipeline_wire::PercentileFromBuckets(
+             tb.wait_buckets_, tb.wait_max_ns_, 99.0))},
+        {"wait_max_ns", static_cast<std::int64_t>(tb.wait_max_ns_)},
+        {"svc_p50_ns",
+         static_cast<std::int64_t>(pipeline_wire::PercentileFromBuckets(
+             tb.svc_buckets_, tb.svc_max_ns_, 50.0))},
+        {"svc_p99_ns",
+         static_cast<std::int64_t>(pipeline_wire::PercentileFromBuckets(
+             tb.svc_buckets_, tb.svc_max_ns_, 99.0))},
+        {"svc_max_ns", static_cast<std::int64_t>(tb.svc_max_ns_)}});
+  }
+
+  return JsonObject{{"available", !stages_json.empty()},
+                    {"pipeline_name", pipeline_name},
+                    {"start", p_start},
+                    {"end", p_end},
+                    {"bucket_s", bucket_s},
+                    {"truncated", truncated},
+                    {"ring_drops", static_cast<std::int64_t>(ring_drops)},
+                    {"bucket_edges", BucketEdgesJson()},
+                    {"stages", std::move(stages_json)},
+                    {"series", std::move(series_json)}};
+}
+
+// Loads the p_limit longest stored spans of the range, in time order, for the
+// Perfetto export. The oldest p_limit would leave out the end of the range.
+[[nodiscard]] inline std::vector<PipelineSpanRow> PipelineSpans(
+    const std::filesystem::path& p_directory, double p_start, double p_end,
+    std::size_t p_limit,
+    const std::optional<TargetFilter>& p_target = std::nullopt)
+{
+  std::vector<PipelineSpanRow> spans;
+  const auto total = [](const PipelineSpanRow& p_span)
+  {
+    return p_span.wait_ns_ + p_span.svc_ns_;
+  };
+  const auto first_day = UtcDay(p_start);
+  const auto last_day = UtcDay(p_end);
+  for (const auto& path : DayFiles(p_directory))
+  {
+    const auto day = ParseDay(path.stem().string());
+    if (!day || *day < first_day || *day > last_day)
+    {
+      continue;
+    }
+    auto database = OpenDatabase(path, true);
+    if (!database)
+    {
+      continue;
+    }
+    ::sqlite3_busy_timeout(database->get(), 2000);
+    const bool mapped = HasTargetMappings(database->get());
+    const auto sql =
+        std::string{
+            "SELECT ts, session, stage_id, stage_name, msg_id, enqueue_ns, "
+            "dequeue_ns, exit_ns, wait_ns, svc_ns, drop_reason, tid, flags, "
+            "msg_type, meta FROM pipeline_tail_span WHERE ts>=? AND ts<=?"} +
+        (p_target ? TargetPredicate(mapped) : "") +
+        " ORDER BY wait_ns+svc_ns DESC LIMIT ?";
+    auto statement = Prepare(database->get(), sql);
+    if (!statement)
+    {
+      continue;
+    }
+    auto* query = statement->get();
+    Binder binder{query};
+    binder.Add(p_start).Add(p_end);
+    if (p_target)
+    {
+      BindTarget(binder, *p_target, mapped);
+    }
+    binder.Add(static_cast<std::int64_t>(p_limit));
+    while (::sqlite3_step(query) == SQLITE_ROW)
+    {
+      PipelineSpanRow row{};
+      row.ts_ = ::sqlite3_column_double(query, 0);
+      row.session_ = FixedText<24>{ColumnText(query, 1)};
+      row.stage_id_ =
+          static_cast<std::uint16_t>(::sqlite3_column_int64(query, 2));
+      row.stage_name_ =
+          FixedText<pipeline_wire::kNameBytes>{ColumnText(query, 3)};
+      row.msg_id_ =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 4));
+      row.enqueue_ns_ =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 5));
+      row.dequeue_ns_ =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 6));
+      row.exit_ns_ =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 7));
+      row.wait_ns_ =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 8));
+      row.svc_ns_ =
+          static_cast<std::uint64_t>(::sqlite3_column_int64(query, 9));
+      row.drop_reason_ =
+          static_cast<std::uint32_t>(::sqlite3_column_int64(query, 10));
+      row.tid_ = static_cast<std::uint32_t>(::sqlite3_column_int64(query, 11));
+      row.flags_ = static_cast<std::uint8_t>(::sqlite3_column_int64(query, 12));
+      row.msg_type_ =
+          static_cast<std::uint8_t>(::sqlite3_column_int64(query, 13));
+      row.meta_ = static_cast<std::uint32_t>(::sqlite3_column_int64(query, 14));
+      spans.push_back(row);
+    }
+    std::ranges::sort(spans, std::ranges::greater{}, total);
+    spans.resize(std::min(spans.size(), p_limit));
+  }
+  std::ranges::sort(spans, {}, &PipelineSpanRow::ts_);
+  return spans;
 }
 
 }  // namespace triangulator::collector

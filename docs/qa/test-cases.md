@@ -10,6 +10,8 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-166 | NOT_RUN | - | - | - |
+| QA-165 | NOT_RUN | - | - | - |
 | QA-164 | NOT_RUN | - | - | - |
 | QA-163 | NOT_RUN | - | - | - |
 | QA-162 | NOT_RUN | - | - | - |
@@ -1044,3 +1046,17 @@
 - Driver: judged
 - Test: Monitor a process with one user-CPU-heavy thread, one kernel-CPU-heavy thread, and threads blocked in known kernel wait symbols (such as `__futex_wait`, `futex_wait_queue`, or `ep_poll`) and unfamiliar `wchan` symbols; also grow the heap and allocate a new anonymous mapping across two memory-map intervals. Inspect the Thread table, Thread details drawer (including stored 5 s history), and Memory map -> Mapping changes (what grew?). Switch between Since baseline and Since previous, click Zoom on a grown mapping, and click Reset baseline.
 - Expected: Thread table, drawer CPU tile, and stored history chart/table show user% and sys% alongside total CPU%. Known `wchan` symbols display concise plain-English explanations beside the raw symbol; unknown symbols show only the raw symbol with no guess. Mapping changes lists grown and added regions sorted largest growth first, zooms to the clicked mapping, and resets cleanly when Reset baseline is clicked.
+
+## QA-165: Opt-in pipeline sampler mode (`--enable-pipeline`) and live histograms
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Start `triangulator-sampler` without `--enable-pipeline` against an instrumented target and verify `/api/pipeline/live` reports `available: false` and no Pipeline section appears on the target page. Restart `triangulator-sampler --enable-pipeline` and send traffic through the target.
+- Expected: With `--enable-pipeline`, the Pipeline section appears with live stage queue gauges, 3-second sticky peak-hold, Little's Law (`L` vs `λW`), split Queue Wait vs. Service Time logarithmic histograms, and the recent slowest spans.
+
+## QA-166: Historical pipeline histogram merging and Perfetto trace download
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: After running load against an instrumented target, switch the Pipeline section to History (5m / 15m / 1h), select different stages, and click **Download Perfetto JSON**.
+- Expected: Historical views merge stored SQLite histogram buckets across the selected range, plot the stage latency trend, and downloading Perfetto JSON returns a valid Chrome Trace JSON document that opens in Perfetto with `queue_wait` and `service` slices. Messages that overlap in a stage all show.

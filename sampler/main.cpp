@@ -18,6 +18,7 @@
 #include "exit_status.hpp"
 #include "kernel_log.hpp"
 #include "memory.hpp"
+#include "pipeline.hpp"
 #include "proc.hpp"
 #include "process_info.hpp"
 #include "resources.hpp"
@@ -119,12 +120,14 @@ class TargetSampler final
  public:
   TargetSampler(RuntimeConfig& p_config, DescriptorBudget& p_budget,
                 RateLimitedLogger& p_logger, const std::array<char, 64>& p_host,
-                SamplerScratch& p_scratch)
+                SamplerScratch& p_scratch,
+                PipelineScratch* p_pipeline_scratch = nullptr)
       : config_(p_config),
         threads_(p_budget),
         logger_(p_logger),
         host_(p_host),
-        scratch_(p_scratch)
+        scratch_(p_scratch),
+        pipeline_scratch_(p_pipeline_scratch)
   {
     // Assign() then never allocates for an ID.
     id_.reserve(target_wire::kMaxIdBytes);
@@ -275,6 +278,8 @@ class TargetSampler final
           reported = true;
         }
       }
+      // Before the session changes: these events belong to the old process.
+      StepPipeline(0);
       release_previous_session_ = session_;
       if (auto reset = ResetSession(); !reset)
       {
@@ -344,10 +349,28 @@ class TargetSampler final
     {
       StepProcessInfo(*p_target, monotonic);
     }
+    StepPipeline(pid);
     return {};
   }
 
  private:
+  // With PID 0, sends what an ended process left in its rings.
+  void StepPipeline(pid_t p_pid)
+  {
+    if (pipeline_scratch_ == nullptr)
+    {
+      return;
+    }
+    pipeline_.Step(
+        static_cast<std::uint32_t>(p_pid), session_, ClockNow(CLOCK_MONOTONIC),
+        ClockNow(CLOCK_REALTIME), TickIntervalMs(config_.Interval(), stride_),
+        *pipeline_scratch_,
+        [this](std::span<const std::byte> p_bytes, std::string_view p_kind)
+        {
+          SendPart(p_bytes, p_kind);
+        });
+  }
+
   void StepAnnouncement(const std::optional<TargetIdentity>& p_target,
                         Nanoseconds p_monotonic)
   {
@@ -624,6 +647,7 @@ class TargetSampler final
     next_process_info_ = Nanoseconds{0};
     next_announcement_ = Nanoseconds{0};
     monitoring_logged_ = false;
+    pipeline_.Reset();
     return {};
   }
 
@@ -729,19 +753,24 @@ class TargetSampler final
   Nanoseconds next_memory_{0};
   Nanoseconds next_layout_{0};
   Nanoseconds next_process_info_{0};
+  PipelineScratch* pipeline_scratch_ = nullptr;
+  PipelineTarget pipeline_;
 };
 
 // One process and one monotonic loop handle every configured target.
 class Sampler final
 {
  public:
-  Sampler(RuntimeConfig p_config, std::size_t p_descriptor_limit)
+  Sampler(RuntimeConfig p_config, std::size_t p_descriptor_limit,
+          bool p_enable_pipeline = false)
       : config_(std::move(p_config)),
         budget_{p_descriptor_limit > 3 * target_wire::kMaxTargets
                     ? p_descriptor_limit - 3 * target_wire::kMaxTargets
                     : 0,
                 0},
-        cpu_budget_(MakeCpuBudget(config_.settings_))
+        cpu_budget_(MakeCpuBudget(config_.settings_)),
+        pipeline_scratch_(
+            p_enable_pipeline ? std::make_unique<PipelineScratch>() : nullptr)
   {
     if (::gethostname(host_.data(), host_.size() - 1) != 0 ||
         !target_wire::ValidName(target_wire::Text(host_), 63))
@@ -829,6 +858,8 @@ class Sampler final
   Discovery discovery_;
   // Shared scratch buffers for all slots (single-threaded, one active scan).
   std::unique_ptr<SamplerScratch> scratch_ = std::make_unique<SamplerScratch>();
+  // Allocated only when --enable-pipeline is passed on the command line.
+  std::unique_ptr<PipelineScratch> pipeline_scratch_;
   // One sampler for each discovery slot, made at startup or reload.
   std::vector<std::unique_ptr<TargetSampler>> pool_;
   HeavySchedule heavy_schedule_;
@@ -1150,8 +1181,8 @@ class Sampler final
     for (std::size_t index = pool_.size();
          index < config_.settings_.max_targets_; ++index)
     {
-      auto sampler = std::make_unique<TargetSampler>(config_, budget_, logger_,
-                                                     host_, *scratch_);
+      auto sampler = std::make_unique<TargetSampler>(
+          config_, budget_, logger_, host_, *scratch_, pipeline_scratch_.get());
       if (auto initialized = sampler->Initialize(); !initialized)
       {
         return initialized;
@@ -1219,22 +1250,48 @@ int SamplerMain(int p_argc, char** p_argv)
                       std::string_view{p_argv[1]} == "--help"))
   {
     std::puts(
-        "usage: triangulator-sampler [--check-config] CONFIG\n"
+        "usage: triangulator-sampler [--enable-pipeline] [--check-config] "
+        "CONFIG\n"
         "       triangulator-sampler -h|--help\n\n"
         "Read-only Linux process and thread sampler.\n"
-        "--check-config validates CONFIG without sampling.");
+        "--enable-pipeline attaches to /dev/shm/pipemon_<pid> and publishes\n"
+        "                  pipeline histograms over UDP (off by default).\n"
+        "--check-config    validates CONFIG without sampling.");
     return 0;
   }
-  // --check-config validates CONFIG with the same parser a SIGHUP reload
-  // uses, then exits without sampling or sending anything.
-  const bool check_config =
-      p_argc == 3 && std::string_view{p_argv[1]} == "--check-config";
-  if (p_argc != 2 && !check_config)
+  bool check_config = false;
+  bool enable_pipeline = false;
+  const char* config_path = nullptr;
+  for (int index = 1; index < p_argc; ++index)
   {
-    std::fprintf(stderr, "usage: %s [--check-config] CONFIG\n", p_argv[0]);
+    const std::string_view arg{p_argv[index]};
+    if (arg == "--check-config")
+    {
+      check_config = true;
+    }
+    else if (arg == "--enable-pipeline")
+    {
+      enable_pipeline = true;
+    }
+    else if (arg.starts_with('-') || config_path != nullptr)
+    {
+      std::fprintf(stderr,
+                   "usage: %s [--enable-pipeline] [--check-config] CONFIG\n",
+                   p_argv[0]);
+      return 2;
+    }
+    else
+    {
+      config_path = p_argv[index];
+    }
+  }
+  if (config_path == nullptr)
+  {
+    std::fprintf(stderr,
+                 "usage: %s [--enable-pipeline] [--check-config] CONFIG\n",
+                 p_argv[0]);
     return 2;
   }
-  const char* config_path = p_argv[p_argc - 1];
   try
   {
     auto config = triangulator::LoadConfig(config_path);
@@ -1258,7 +1315,8 @@ int SamplerMain(int p_argc, char** p_argv)
     // Chooses how warnings are written before the first tick.
     static_cast<void>(triangulator::StderrSink());
     triangulator::Sampler sampler{std::move(*config),
-                                  triangulator::RaiseDescriptorLimit()};
+                                  triangulator::RaiseDescriptorLimit(),
+                                  enable_pipeline};
     const auto ran = sampler.Run(config_path);
     if (!ran)
     {

@@ -37,6 +37,8 @@ struct PublishedTarget
   std::uint8_t flags_ = 0;  // target_wire flags of the last announcement
   bool local_ = false;      // its packets come from a loopback address
   bool restored_ = false;   // read from disk; not registered since startup
+  std::shared_ptr<const std::string> pipeline_ =
+      std::make_shared<const std::string>(R"({"available":false})");
 };
 
 // The latest /api/live, /api/last-target and /api/memory-map payloads,
@@ -79,6 +81,16 @@ class SharedState
     std::lock_guard lock{mutex_};
     return memory_map_;
   }
+  void SetPipeline(std::shared_ptr<const std::string> p_pipeline)
+  {
+    std::lock_guard lock{mutex_};
+    pipeline_ = std::move(p_pipeline);
+  }
+  [[nodiscard]] std::shared_ptr<const std::string> Pipeline()
+  {
+    std::lock_guard lock{mutex_};
+    return pipeline_;
+  }
 
   // True when a published target other than p_key has the PID p_pid. Stored
   // socket observations carry no sender, so they belong to one target only
@@ -114,6 +126,7 @@ class SharedState
       live_ = target.live_;
       last_target_ = target.last_target_;
       memory_map_ = target.memory_map_;
+      pipeline_ = target.pipeline_;
     }
   }
 
@@ -305,6 +318,8 @@ class SharedState
   std::shared_ptr<const std::string> last_target_ =
       std::make_shared<const std::string>(R"({"available":false})");
   std::shared_ptr<const std::string> memory_map_ =
+      std::make_shared<const std::string>(R"({"available":false})");
+  std::shared_ptr<const std::string> pipeline_ =
       std::make_shared<const std::string>(R"({"available":false})");
 };
 

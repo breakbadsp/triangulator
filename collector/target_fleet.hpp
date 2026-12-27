@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -89,6 +90,17 @@ class TargetFleet final
       }
       session = decoded->header_.session_;
       pid = decoded->header_.pid_;
+    }
+    else if (magic == "TPIP")
+    {
+      const auto decoded = pipeline_wire::DecodeHeader(p_data);
+      if (!decoded)
+      {
+        ++bad_packets_;
+        return {};
+      }
+      session = decoded->session_;
+      pid = decoded->pid_;
     }
     else if (magic == "TPIN")
     {
@@ -249,6 +261,15 @@ class TargetFleet final
         slot->previous_body_.reset();
         slot->previous_metadata_.reset();
       }
+      // The new process can send no pipeline data, so its first datagram cannot
+      // be what ends the data of the old one.
+      if (auto stored = slot->ingest_.StorePipeline(
+              std::numeric_limits<double>::infinity());
+          !stored)
+      {
+        return stored;
+      }
+      slot->pipeline_.Clear();
       slot->pid_ = 0;
       static_cast<void>(slot->monitor_.PrepareSession(session, p_now));
       slot->resources_.PrepareSession(session, p_now);

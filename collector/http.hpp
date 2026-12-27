@@ -541,7 +541,8 @@ class DashboardServer
   {
     const auto& path = p_request.path_;
     if (path == "/api/replay" || path == "/api/history" ||
-        path == "/api/resources")
+        path == "/api/resources" || path == "/api/pipeline/history" ||
+        path == "/api/pipeline/trace")
     {
       const auto stored = StoredTargetFor(p_request);
       if (!stored)
@@ -555,6 +556,14 @@ class DashboardServer
       else if (path == "/api/history")
       {
         History(p_response, p_request, *stored);
+      }
+      else if (path == "/api/pipeline/history")
+      {
+        PipelineHistoryRoute(p_response, p_request, *stored);
+      }
+      else if (path == "/api/pipeline/trace")
+      {
+        PipelineTraceRoute(p_response, p_request, *stored);
       }
       else
       {
@@ -607,6 +616,12 @@ class DashboardServer
     {
       Respond(p_response, 200,
               *(target ? target->memory_map_ : state_.MemoryMap()),
+              "application/json");
+    }
+    else if (p_request.path_ == "/api/pipeline/live")
+    {
+      Respond(p_response, 200,
+              *(target ? target->pipeline_ : state_.Pipeline()),
               "application/json");
     }
     else if (p_request.path_ == "/api/targets")
@@ -852,6 +867,53 @@ class DashboardServer
     body += std::format(R"(,"truncated":{},"read_error":{}}})",
                         history.truncated_, history.read_error_);
     RespondJsonText(p_response, 200, std::move(body));
+  }
+
+  void PipelineHistoryRoute(httplib::Response& p_response,
+                            const Request& p_request,
+                            const StoredTarget& p_target)
+  {
+    const double end = QueryNumber(p_request.query_, "end", WallNow());
+    const double start = QueryNumber(p_request.query_, "start", end - 900);
+    const double least_bucket = QueryNumber(p_request.query_, "bucket", 1);
+    if (!std::isfinite(start) || !std::isfinite(end) ||
+        !std::isfinite(least_bucket) ||
+        !(0 <= start && start <= end && end <= 253402214400.0) ||
+        end - start > static_cast<double>(config_.retention_days_) * 86400)
+    {
+      Respond(p_response, 400, R"({"error":"a valid time range is required"})",
+              "application/json");
+      return;
+    }
+    const double bucket =
+        std::max({1.0, least_bucket, std::ceil((end - start) / 240.0)});
+    const auto history = collector::PipelineHistory(
+        config_.data_dir_, start, end, bucket, p_target.filter_);
+    RespondJson(p_response, 200, history);
+  }
+
+  void PipelineTraceRoute(httplib::Response& p_response,
+                          const Request& p_request,
+                          const StoredTarget& p_target)
+  {
+    const double end = QueryNumber(p_request.query_, "end", WallNow());
+    const double start = QueryNumber(p_request.query_, "start", end - 300);
+    if (!std::isfinite(start) || !std::isfinite(end) ||
+        !(0 <= start && start <= end && end <= 253402214400.0) ||
+        end - start > static_cast<double>(config_.retention_days_) * 86400)
+    {
+      Respond(p_response, 400, R"({"error":"a valid time range is required"})",
+              "application/json");
+      return;
+    }
+    const auto spans = collector::PipelineSpans(config_.data_dir_, start, end,
+                                                4096, p_target.filter_);
+    const std::string name =
+        p_target.filter_ ? p_target.filter_->id_ : std::string{"pipeline"};
+    const auto trace_json = RenderPerfettoTraceJson(name, 1, spans);
+    p_response.set_header("Content-Disposition",
+                          "attachment; filename=\"pipeline-trace.json\"");
+    RespondJsonText(p_response, 200, trace_json);
   }
 
   void Replay(httplib::Response& p_response, const Request& p_request,
