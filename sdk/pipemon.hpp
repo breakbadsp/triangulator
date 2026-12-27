@@ -364,7 +364,7 @@ inline void RemoveDeadSegments() noexcept
         errno == ESRCH)
     {
       // Fails for the file of another user, which is correct.
-      ::shm_unlink(entry->d_name);
+      ::unlinkat(::dirfd(directory), entry->d_name, 0);
     }
   }
   ::closedir(directory);
@@ -387,15 +387,16 @@ inline void RemoveDeadSegments() noexcept
   }
   const std::uint32_t pid = static_cast<std::uint32_t>(::getpid());
   char shm_name[64]{};
-  std::snprintf(shm_name, sizeof(shm_name), "/pipemon_%u", pid);
+  std::snprintf(shm_name, sizeof(shm_name), "/dev/shm/pipemon_%u", pid);
 
   const auto layout = pipemon_shm::ComputeLayout(
       pipemon_shm::kMaxStages, p_cfg.max_threads_, p_cfg.ring_capacity_);
   detail::RemoveDeadSegments();
   // A file with this name is from an earlier process that had the same PID.
   // O_EXCL makes a new one, which the kernel fills with zeros on demand.
-  ::shm_unlink(shm_name);
-  const int fd = ::shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
+  ::unlink(shm_name);
+  // Not shm_open: older glibc has it in librt, which nothing else needs.
+  const int fd = ::open(shm_name, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
   if (fd < 0)
   {
     return false;
@@ -403,7 +404,7 @@ inline void RemoveDeadSegments() noexcept
   if (::ftruncate(fd, static_cast<off_t>(layout.total_bytes_)) != 0)
   {
     ::close(fd);
-    ::shm_unlink(shm_name);
+    ::unlink(shm_name);
     return false;
   }
   void* mem = ::mmap(nullptr, layout.total_bytes_, PROT_READ | PROT_WRITE,
@@ -411,7 +412,7 @@ inline void RemoveDeadSegments() noexcept
   ::close(fd);
   if (mem == MAP_FAILED)
   {
-    ::shm_unlink(shm_name);
+    ::unlink(shm_name);
     return false;
   }
   auto* hdr = new (mem) ShmHeader{};
@@ -473,7 +474,7 @@ inline void Shutdown() noexcept
   }
   detail::g_header->mode_.store(static_cast<std::uint8_t>(Mode::Off),
                                 std::memory_order_release);
-  ::shm_unlink(detail::g_shm_name);
+  ::unlink(detail::g_shm_name);
 }
 
 inline void SetMode(Mode p_mode) noexcept

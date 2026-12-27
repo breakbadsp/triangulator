@@ -364,7 +364,8 @@ int main(int p_argc, char** p_argv)
   try
   {
     // A segment that a killed process left. PIDs end at 2^22.
-    const int stale = ::shm_open("/pipemon_4194999", O_CREAT | O_RDWR, 0600);
+    const int stale =
+        ::open("/dev/shm/pipemon_4194999", O_CREAT | O_RDWR, 0600);
     Require(stale >= 0, "stale segment");
     ::close(stale);
 
@@ -376,7 +377,7 @@ int main(int p_argc, char** p_argv)
                                            .max_threads_ = kRings,
                                            .ring_capacity_ = kCapacity})),
             "init");
-    Require(::shm_open("/pipemon_4194999", O_RDWR, 0) < 0,
+    Require(::open("/dev/shm/pipemon_4194999", O_RDWR) < 0,
             "init removes the segment of a dead process");
     Reader reader;
     TestSdkRoundTrip(reader);

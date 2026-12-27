@@ -764,8 +764,10 @@ class PipelineTarget final
   [[nodiscard]] bool TryAttach(std::uint32_t p_pid) noexcept
   {
     std::array<char, 48> name{};
-    std::snprintf(name.data(), name.size(), "/pipemon_%u", p_pid);
-    const FileDescriptor file{::shm_open(name.data(), O_RDWR, 0)};
+    std::snprintf(name.data(), name.size(), "/dev/shm/pipemon_%u", p_pid);
+    // Not shm_open: older glibc has it in librt, which nothing else needs.
+    const FileDescriptor file{
+        ::open(name.data(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
     struct stat status{};
     if (!file || ::fstat(file.Get(), &status) != 0 ||
         status.st_uid != ::geteuid() ||
