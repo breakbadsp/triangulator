@@ -258,3 +258,53 @@ test("memory, CPU quota, process count and interface rules", () => {
   });
   assert.strictEqual(findingsOf(quiet).length, 0);
 });
+
+test("socket findings name monitored counterparties and configured endpoint labels", () => {
+  const sample = resources();
+  sample.sockets.top = [
+    {
+      kind: "tcp4",
+      state: "ESTAB",
+      listener: false,
+      local: "10.0.0.1:8080",
+      remote: "10.0.0.9:5000",
+      counterparty: {
+        kind: "target",
+        key: "host-a/gateway",
+        host: "host-a",
+        id: "gateway",
+        pid: 42,
+        match: "connection",
+      },
+      rx_queue: 120000,
+      tx_queue: 0,
+      rx_fill_pct: 95,
+      tx_fill_pct: 0,
+      tcp: {},
+    },
+    {
+      kind: "tcp4",
+      state: "ESTAB",
+      listener: false,
+      local: "10.0.0.1:41000",
+      remote: "10.0.0.7:5432",
+      counterparty: { kind: "label", label: "orders-db" },
+      rx_queue: 0,
+      tx_queue: 500000,
+      rx_fill_pct: 0,
+      tx_fill_pct: 40,
+      tcp: { peer_window: 0 },
+    },
+  ];
+  const titles = findingsOf(sample).map((item) => item.title);
+  assert.ok(
+    titles.includes(
+      "The app is not keeping up reading 10.0.0.1:8080 → gateway (10.0.0.9:5000)",
+    ),
+    titles.join("\n"),
+  );
+  assert.ok(
+    titles.includes("orders-db (10.0.0.7:5432) is not taking data"),
+    titles.join("\n"),
+  );
+});

@@ -17,6 +17,7 @@ import { useReadout } from "../hooks/useReadout";
 import type { ResourcePoint } from "../lib/assess/memory";
 import { assessResources, hasCgroup, stall } from "../lib/assess/resources";
 import { wantsFold } from "../lib/findings";
+import { targetHref } from "../lib/fleet";
 import { ago, bytes, isNum, num, pct } from "../lib/format";
 import {
   GRAPH_THRESHOLDS,
@@ -33,6 +34,7 @@ import {
   fillLevel,
   fullestSockets,
   networkRows,
+  processIoFacts,
   resourceCoverage,
   resourceTiles,
   scopeOf,
@@ -75,6 +77,7 @@ export function Resources({
   scope,
   onScope,
   onInspectGraph,
+  targetKey,
 }: {
   view: LiveResponse | undefined;
   now: number;
@@ -85,6 +88,7 @@ export function Resources({
   scope: PressureScope;
   onScope: (scope: PressureScope) => void;
   onInspectGraph?: (descriptor: GraphDescriptor) => void;
+  targetKey?: string;
 }) {
   const time = useContext(GraphTime);
   const [busyOnly, setBusyOnly] = useState(true);
@@ -109,7 +113,14 @@ export function Resources({
           <Help
             topic="pressure"
             as="div"
-            sources={["limits", "queues", "netdrops", "coverage"]}
+            sources={[
+              "limits",
+              "procio",
+              "queues",
+              "netdrops",
+              "endpoint",
+              "coverage",
+            ]}
           >
             <h2>Pressure, limits &amp; sockets</h2>
           </Help>
@@ -271,10 +282,12 @@ export function Resources({
               </Fold>
             </div>
           </div>
+          <ProcessIoCard observation={observation} />
           <FullestSockets
             observation={observation}
             busyOnly={busyOnly}
             onBusyOnly={setBusyOnly}
+            selfHost={targetKey?.split("/")[0]}
           />
         </div>
       )}
@@ -792,14 +805,49 @@ function FillCell({ fill }: { fill: { value: number; text: string } | null }) {
     </div>
   );
 }
+function ProcessIoCard({ observation }: { observation: ResourceReading }) {
+  const { holding, handlers } = useHolding();
+  const { r } = useHeld(observation, holding);
+  const facts = processIoFacts(r);
+  if (!facts.length) return null;
+  return (
+    <div
+      id="process-io-card"
+      className="card"
+      style={{ marginTop: 14 }}
+      {...handlers}
+    >
+      <div className="card-head">
+        <div>
+          <h3>Process I/O &amp; syscalls</h3>
+          <p>
+            Syscall read/write rates and bytes from <code>/proc/PID/io</code>{" "}
+            (includes cached files, pipes, and sockets) alongside block-layer
+            storage I/O and cancelled writes.
+          </p>
+        </div>
+      </div>
+      <dl id="process-io-facts" className="facts">
+        {facts.map((fact) => (
+          <div key={fact.label}>
+            <dt>{fact.label}</dt>
+            <dd className={fact.highlight ? "bad" : undefined}>{fact.value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
 function FullestSockets({
   observation,
   busyOnly,
   onBusyOnly,
+  selfHost,
 }: {
   observation: ResourceReading;
   busyOnly: boolean;
   onBusyOnly: (busyOnly: boolean) => void;
+  selfHost?: string;
 }) {
   const { holding, handlers } = useHolding();
   const { r, now } = useHeld(observation, holding);
@@ -864,6 +912,58 @@ function FullestSockets({
               const c = socketCells(item);
               // A socket is one inode and descriptor of one process session.
               const id = `${String(r.session)}|${String(r.pid)}|${String(item.inode)}|${String(item.fd)}|${item.kind}`;
+              const endpointBase =
+                item.path !== undefined
+                  ? item.path || "unnamed"
+                  : item.remote
+                    ? `${String(item.local)} → ${item.remote}`
+                    : (item.local ?? "");
+              const peerNode = (() => {
+                const cp = c.counterparty;
+                if (!cp) return endpointBase;
+                if (cp.kind === "target") {
+                  const display =
+                    selfHost && cp.host !== selfHost
+                      ? `${cp.host}/${cp.id}`
+                      : cp.id;
+                  const matchText =
+                    cp.match === "listener" ? "listener" : undefined;
+                  const title =
+                    `Open ${cp.key} (PID ${String(cp.pid)}) · ` +
+                    (cp.match === "listener"
+                      ? "matched by listening port"
+                      : "exact connection match") +
+                    (cp.label ? ` · label ${cp.label}` : "");
+                  return (
+                    <div className="peer-cell">
+                      <div className="peer-identity">
+                        <a
+                          className="peer-link"
+                          href={targetHref(cp.key, "")}
+                          title={title}
+                        >
+                          {display}
+                        </a>
+                        {matchText && (
+                          <span className="peer-tag">{matchText}</span>
+                        )}
+                        {cp.label && cp.label !== cp.id && (
+                          <span className="peer-label">{cp.label}</span>
+                        )}
+                      </div>
+                      <small className="peer-addr">{endpointBase}</small>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="peer-cell">
+                    <div className="peer-identity">
+                      <span className="peer-label">{cp.label}</span>
+                    </div>
+                    <small className="peer-addr">{endpointBase}</small>
+                  </div>
+                );
+              })();
               const cells: [string, ReactNode, string?, string?][] = [
                 [
                   c.label,
@@ -872,7 +972,7 @@ function FullestSockets({
                     {item.listener && <small>listener</small>}
                   </>,
                 ],
-                [c.peer, c.peer, "mono"],
+                [c.peer, peerNode, "mono"],
                 [c.recvQ, c.recvQ, "num"],
                 [
                   c.receiveBuffer?.text ?? "—",
@@ -888,7 +988,7 @@ function FullestSockets({
                   c.sendBuffer?.hint,
                 ],
                 [c.drops, c.drops, "num" + (c.dropsBad ? " bad" : "")],
-                [c.rtt, c.rtt, "num"],
+                [c.rtt, c.rtt, "num", c.tcpHint],
                 [c.retrans, c.retrans, "num"],
                 [
                   c.notes.map((note) => note[0]).join(" · "),

@@ -1,5 +1,6 @@
 import { useState, type CSSProperties } from "react";
 import type { LiveResponse } from "../api/types";
+import { Help } from "../help/Help";
 import { exitCard, processFacts, viewProcess } from "../lib/summary";
 import { Fold } from "./Fold";
 
@@ -23,7 +24,27 @@ export function ProcessInfo({
     >
       <Fold
         name="process"
-        summary={<h3 id="process-title">Process details</h3>}
+        summary={
+          <Help
+            topic="procinfo"
+            as="div"
+            sources={[
+              "cmdline",
+              "exe",
+              "cwd",
+              "started",
+              "parentpid",
+              "owner",
+              "allowedcpus",
+              "oomscore",
+              "seccomp",
+              "nonewprivs",
+              "capabilities",
+            ]}
+          >
+            <h3 id="process-title">Process details</h3>
+          </Help>
+        }
       >
         <p id="process-sub" className="fold-note">
           What the target is. The sampler reads these once when it starts
@@ -36,9 +57,22 @@ export function ProcessInfo({
               <dt className="help-fact">{fact.label}</dt>
               <dd
                 className={fact.wide ? "wrap mono" : undefined}
-                title={fact.value}
+                title={fact.title ?? fact.value}
               >
-                {fact.value}
+                {fact.link ? (
+                  <>
+                    <a
+                      className="peer-link"
+                      href={fact.link.href}
+                      title={fact.link.title}
+                    >
+                      {fact.link.label}
+                    </a>{" "}
+                    <span>(PID {String(info.parent_pid)})</span>
+                  </>
+                ) : (
+                  fact.value
+                )}
               </dd>
             </div>
           ))}

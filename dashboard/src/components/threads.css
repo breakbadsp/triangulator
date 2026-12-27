@@ -325,6 +325,18 @@ td small {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+.mini-tiles .sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.cpu-split {
+  font-variant-numeric: tabular-nums;
+}
+.wchan-hint {
+  font-size: 12px;
+}
 .range {
   display: flex;
   gap: 8px;

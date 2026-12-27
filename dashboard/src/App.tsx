@@ -287,6 +287,7 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
               scope={pressureScope}
               onScope={setPressureScope}
               onInspectGraph={setInspectedGraph}
+              targetKey={page.key}
             />
             <MemoryMap
               mode={mode}

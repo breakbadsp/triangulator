@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { Resources, ResourceSocket } from "../api/types";
 import {
-  resourceTiles,
-  socketNotes,
+  fullestSockets,
   networkRows,
-  scopeOf,
+  processIoFacts,
+  resourceTiles,
   sampleInterval,
+  scopeOf,
+  socketCells,
+  socketNotes,
 } from "./resourceView";
 import { asResourcePoints } from "./assess/memory";
 const socket = (extra: Partial<ResourceSocket>): ResourceSocket => ({
@@ -132,5 +135,79 @@ describe("resource views", () => {
         "cgroup",
       ),
     ).toBe("cgroup");
+  });
+
+  it("surfaces TCP congestion state, stall timers, busy share, and counterparty names", () => {
+    const stalled = socket({
+      local: "10.0.0.1:41000",
+      remote: "10.0.0.5:5432",
+      counterparty: { kind: "label", label: "orders-db" },
+      rx_queue: 2048,
+      tx_queue: 8192,
+      tcp_ca_state: "Recovery",
+      tcp: {
+        rtt_ms: 4.5,
+        retrans: 3,
+        busy_pct: 75,
+        last_send_ms: 12000,
+        last_recv_ms: 8000,
+        peer_window: 0,
+      },
+    });
+    const notes = socketNotes(stalled);
+    expect(notes).toContainEqual([
+      "orders-db window is zero: the peer is not reading",
+      "bad",
+    ]);
+    expect(notes).toContainEqual([
+      "TCP congestion: Recovery (packet loss)",
+      "bad",
+    ]);
+    expect(notes).toContainEqual([
+      "Send stalled: no data sent for 12 s",
+      "bad",
+    ]);
+    expect(notes).toContainEqual(["Unread data idle: last received 8 s ago"]);
+    expect(notes).toContainEqual(["TCP busy sending 75.0% of the time"]);
+
+    const cells = socketCells(stalled);
+    expect(cells.tcpHint).toContain("CA state Recovery");
+    expect(cells.tcpHint).toContain("busy 75.0%");
+    expect(cells.tcpHint).toContain("last send 12 s ago");
+
+    const lossOnly = socket({ tcp_ca_state: "Loss" });
+    expect(
+      fullestSockets({ available: true, sockets: { top: [lossOnly] } }, true)
+        .rows,
+    ).toHaveLength(1);
+  });
+
+  it("builds process syscall and block I/O facts when extended rates exist", () => {
+    expect(processIoFacts({ available: true, io: { read_bps: 100 } })).toEqual(
+      [],
+    );
+    const facts = processIoFacts({
+      available: true,
+      io: {
+        syscr_per_s: 1250,
+        syscw_per_s: 4.5,
+        rchar_bps: 10240,
+        wchar_bps: 20480,
+        read_bps: 0,
+        write_bps: 4096,
+        cancelled_write_bps: 2048,
+      },
+    });
+    expect(facts.find((f) => f.label === "Read syscalls (syscr)")?.value).toBe(
+      "1250/s",
+    );
+    expect(facts.find((f) => f.label === "Write syscalls (syscw)")?.value).toBe(
+      "4.5/s",
+    );
+    expect(facts.find((f) => f.label === "Cancelled writes")).toEqual({
+      label: "Cancelled writes",
+      value: "2.0 KB/s",
+      highlight: true,
+    });
   });
 });

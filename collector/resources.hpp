@@ -20,6 +20,7 @@
 
 #include "../common/resource_wire.hpp"
 #include "bounded.hpp"
+#include "counterparty.hpp"
 #include "json.hpp"
 #include "storage.hpp"
 #include "text.hpp"
@@ -48,6 +49,14 @@ using resource_wire::Field;
       "udp6", "unix_stream", "unix_dgram", "unix_seqpacket"};
   const auto index = std::to_underlying(p_kind);
   return index < kNames.size() ? kNames[index] : "?";
+}
+
+// Human-readable Linux TCP_CA_* congestion control state names.
+[[nodiscard]] inline Json TcpCaStateName(std::uint8_t p_state)
+{
+  constexpr std::array<std::string_view, 5> kNames{"Open", "Disorder", "CWR",
+                                                   "Recovery", "Loss"};
+  return p_state < kNames.size() ? Json(kNames[p_state]) : Json{};
 }
 
 // Appends "10.0.0.1:443" or "[::1]:443"; an IPv4-mapped IPv6 address shows
@@ -279,8 +288,29 @@ class ResourceMonitor
     }
   }
 
-  // The latest sample for /api/live, with rates over its interval.
-  [[nodiscard]] Json Snapshot(double p_now) const
+  // Latest live sockets for cross-target counterparty indexing. Returns an
+  // empty span when no sample exists or the latest sample is stale.
+  [[nodiscard]] std::span<const resource_wire::Socket> LiveSockets(
+      double p_now) const noexcept
+  {
+    if (!latest_)
+    {
+      return {};
+    }
+    const auto* previous = Previous();
+    if (p_now - latest_->received_ > std::max(15.0, 3 * ExpectedGap(previous)))
+    {
+      return {};
+    }
+    return latest_->Sockets();
+  }
+
+  // The latest sample for /api/live, with rates over its interval and
+  // optional fleet counterparty / endpoint-label resolution.
+  [[nodiscard]] Json Snapshot(double p_now,
+                              const CounterpartyResolver* p_resolver = nullptr,
+                              std::string_view p_self_key = {},
+                              std::string_view p_self_host = {}) const
   {
     if (!latest_)
     {
@@ -294,7 +324,8 @@ class ResourceMonitor
     }
     const auto& sample = *latest_;
     const auto* previous = Previous();
-    Json result = SampleJson(sample, previous);
+    Json result =
+        SampleJson(sample, previous, p_resolver, p_self_key, p_self_host);
     result.Set("available", true);
     result.Set("stale", p_now - sample.received_ >
                             std::max(15.0, 3 * ExpectedGap(previous)));
@@ -653,7 +684,10 @@ class ResourceMonitor
   // One socket for the live view; p_previous gives per-socket growth.
   [[nodiscard]] static Json SocketJson(const resource_wire::Socket& p_socket,
                                        const ResourceSample* p_previous,
-                                       double p_elapsed, bool p_limited_known)
+                                       double p_elapsed, bool p_limited_known,
+                                       const CounterpartyResolver* p_resolver,
+                                       std::string_view p_self_key,
+                                       std::string_view p_self_host)
   {
     using resource_wire::SocketFlags;
     const auto fill = Fill(p_socket);
@@ -687,11 +721,21 @@ class ResourceMonitor
       result.Set("local",
                  FormatEndpoint(p_socket.kind_, p_socket.local_address_,
                                 p_socket.local_port_));
-      result.Set("remote", p_socket.remote_port_ == 0
-                               ? Json{}
-                               : Json(FormatEndpoint(p_socket.kind_,
-                                                     p_socket.remote_address_,
-                                                     p_socket.remote_port_)));
+      std::string remote_text;
+      if (p_socket.remote_port_ != 0)
+      {
+        remote_text = FormatEndpoint(p_socket.kind_, p_socket.remote_address_,
+                                     p_socket.remote_port_);
+      }
+      result.Set("remote", remote_text.empty() ? Json{} : Json(remote_text));
+      if (p_resolver != nullptr && !remote_text.empty())
+      {
+        if (const auto peer = p_resolver->ResolveSocket(p_self_key, p_self_host,
+                                                        p_socket, remote_text))
+        {
+          result.Set("counterparty", CounterpartyJson(*peer));
+        }
+      }
     }
     if (resource_wire::HasFlag(p_socket.flags_, SocketFlags::Memory))
     {
@@ -737,18 +781,25 @@ class ResourceMonitor
          resource_wire::HasFlag(p_socket.flags_, SocketFlags::PeerWindow)
              ? Json(p_socket.peer_window_)
              : Json{}},
+        {"busy_pct", limited(p_socket.busy_us_, before ? before->busy_us_ : 0)},
         {"rwnd_limited_pct", limited(p_socket.rwnd_limited_us_,
                                      before ? before->rwnd_limited_us_ : 0)},
         {"sndbuf_limited_pct",
          limited(p_socket.sndbuf_limited_us_,
                  before ? before->sndbuf_limited_us_ : 0)}};
     result.Set("tcp", std::move(tcp));
+    // Beside "tcp", not in it: dashboards before this field accept only
+    // numbers in "tcp". They must still read these recordings after a rollback.
+    result.Set("tcp_ca_state", TcpCaStateName(p_socket.ca_state_));
     return result;
   }
 
   // The sample as JSON for the live view.
   [[nodiscard]] static Json SampleJson(const ResourceSample& p_sample,
-                                       const ResourceSample* p_previous)
+                                       const ResourceSample* p_previous,
+                                       const CounterpartyResolver* p_resolver,
+                                       std::string_view p_self_key,
+                                       std::string_view p_self_host)
   {
     using resource_wire::Flags;
     using resource_wire::HasFlag;
@@ -837,7 +888,8 @@ class ResourceMonitor
     for (const auto& socket : p_sample.Sockets())
     {
       top.push_back(SocketJson(socket, p_previous, elapsed,
-                               LimitedShareKnown(p_sample, p_previous)));
+                               LimitedShareKnown(p_sample, p_previous),
+                               p_resolver, p_self_key, p_self_host));
     }
     sockets.Set("top", std::move(top));
     result.Set("sockets", std::move(sockets));

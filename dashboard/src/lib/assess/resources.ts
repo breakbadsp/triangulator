@@ -21,12 +21,30 @@ export const hasCgroup = (r: Resources | null | undefined) =>
   );
 export const stall = (entry?: PressureEntry) =>
   isNum(entry?.pct) ? entry.pct : entry?.avg10;
-export const socketName = (item: ResourceSocket) =>
-  item.path !== undefined
-    ? item.path || "unnamed"
-    : item.remote
-      ? `${String(item.local)} → ${item.remote}`
-      : item.local;
+export const counterpartyName = (item: ResourceSocket): string | null => {
+  const peer = item.counterparty;
+  if (!peer) return null;
+  if (peer.kind === "target")
+    return peer.label && peer.label !== peer.id
+      ? `${peer.id} (${peer.label})`
+      : peer.id;
+  return peer.label;
+};
+export const socketRemoteName = (item: ResourceSocket) => {
+  const label = counterpartyName(item);
+  if (item.remote) return label ? `${label} (${item.remote})` : item.remote;
+  return socketName(item);
+};
+export const socketName = (item: ResourceSocket) => {
+  if (item.path !== undefined) return item.path || "unnamed";
+  if (item.remote) {
+    const label = counterpartyName(item);
+    return label
+      ? `${String(item.local)} → ${label} (${item.remote})`
+      : `${String(item.local)} → ${item.remote}`;
+  }
+  return item.local;
+};
 const MOVES_DATA = new Set(["ESTAB", "CLOSE-WAIT", "FIN-WAIT-1", "LAST-ACK"]);
 export const movesData = (item: ResourceSocket) =>
   !item.listener &&
@@ -168,7 +186,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
     const item = stuck[0];
     add(
       "warning",
-      `${String(item.remote || socketName(item))} is not taking data`,
+      `${String(socketRemoteName(item))} is not taking data`,
       `${bytes(item.tx_queue)} waiting to be sent` +
         (peerWindowZero(item)
           ? "; the peer advertises a zero window, so it is not reading."

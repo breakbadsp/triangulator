@@ -4,8 +4,10 @@ import type {
   ProcessInfo,
   Thread,
 } from "../api/types";
+import { describeCapabilities } from "./capabilities";
 import { endedTarget, exitReason, exitStatusText } from "./exit";
 import type { Level } from "./findings";
+import { targetHref } from "./fleet";
 import { ago, date, duration, isNum, num, pct, perSec } from "./format";
 import type { Point, Series } from "./series";
 import { isIdle, stateLabels } from "./threads";
@@ -155,11 +157,28 @@ export function loadFacts(
 }
 
 export type FactTopic =
-  "cmdline" | "exe" | "cwd" | "started" | "parentpid" | "owner" | "allowedcpus";
+  | "cmdline"
+  | "exe"
+  | "cwd"
+  | "started"
+  | "parentpid"
+  | "owner"
+  | "allowedcpus"
+  | "oomscore"
+  | "seccomp"
+  | "nonewprivs"
+  | "capabilities";
+export interface FactLink {
+  href: string;
+  label: string;
+  title: string;
+}
 export interface Fact {
   label: string;
   topic: FactTopic;
   value: string;
+  title?: string;
+  link?: FactLink;
   wide: boolean;
 }
 /**
@@ -188,7 +207,28 @@ export function processFacts(info: ProcessInfo, reference: number): Fact[] {
         ? ` (effective ${String(info.egid)})`
         : "")
     : "GID " + missing;
-  return [
+  const parent = info.parent_target;
+  const parentFact: Fact = {
+    label: "Parent process",
+    topic: "parentpid",
+    value: !isNum(info.parent_pid)
+      ? missing
+      : info.parent_pid === 0
+        ? "None visible (outside its PID namespace)"
+        : parent
+          ? `${parent.id} (PID ${String(info.parent_pid)})`
+          : "PID " + String(info.parent_pid),
+    link:
+      parent && isNum(info.parent_pid) && info.parent_pid > 0
+        ? {
+            href: targetHref(parent.key, ""),
+            label: parent.id,
+            title: `Open ${parent.key} (PID ${String(parent.pid)})`,
+          }
+        : undefined,
+    wide: false,
+  };
+  const facts: Fact[] = [
     {
       label: "Command line",
       topic: "cmdline",
@@ -224,16 +264,7 @@ export function processFacts(info: ProcessInfo, reference: number): Fact[] {
         : missing,
       wide: false,
     },
-    {
-      label: "Parent process",
-      topic: "parentpid",
-      value: !isNum(info.parent_pid)
-        ? missing
-        : info.parent_pid === 0
-          ? "None visible (outside its PID namespace)"
-          : "PID " + String(info.parent_pid),
-      wide: false,
-    },
+    parentFact,
     {
       label: "User & group",
       topic: "owner",
@@ -249,6 +280,44 @@ export function processFacts(info: ProcessInfo, reference: number): Fact[] {
       wide: false,
     },
   ];
+  if (isNum(info.oom_score_adj)) {
+    facts.push({
+      label: "OOM score adj",
+      topic: "oomscore",
+      value:
+        info.oom_score_adj === -1000
+          ? "-1000 (OOM-immune)"
+          : String(info.oom_score_adj),
+      wide: false,
+    });
+  }
+  if (info.seccomp != null) {
+    facts.push({
+      label: "Seccomp",
+      topic: "seccomp",
+      value: info.seccomp,
+      wide: false,
+    });
+  }
+  if (typeof info.no_new_privs === "boolean") {
+    facts.push({
+      label: "No new privileges",
+      topic: "nonewprivs",
+      value: info.no_new_privs ? "enabled" : "disabled",
+      wide: false,
+    });
+  }
+  const caps = describeCapabilities(info.cap_effective);
+  if (caps) {
+    facts.push({
+      label: "Capabilities",
+      topic: "capabilities",
+      value: caps.text,
+      title: caps.detail,
+      wide: false,
+    });
+  }
+  return facts;
 }
 
 /** The process info that belongs to this view's session, or null. */

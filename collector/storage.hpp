@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS thread_rollup (
  run_delay_pct REAL, sample_counts TEXT NOT NULL, timeslices_delta INTEGER,
  samples INTEGER NOT NULL, expected_samples REAL NOT NULL, valid INTEGER NOT NULL,
  generation INTEGER NOT NULL, read_bps REAL, write_bps REAL, major_faults_delta INTEGER,
+ user_pct REAL, system_pct REAL,
  PRIMARY KEY(ts, session, tid, generation)
 );
 CREATE INDEX IF NOT EXISTS rollup_thread ON thread_rollup(session, tid, ts);
@@ -66,10 +67,12 @@ CREATE TABLE IF NOT EXISTS process_exit (
 // those stay readable. This collector never writes alert_event; alerting is
 // a separate program.
 // Columns added after the first release; older day files gain them on open.
-inline constexpr std::array<std::pair<std::string_view, std::string_view>, 3>
+inline constexpr std::array<std::pair<std::string_view, std::string_view>, 5>
     kAddedRollupColumns{{{"read_bps", "REAL"},
                          {"write_bps", "REAL"},
-                         {"major_faults_delta", "INTEGER"}}};
+                         {"major_faults_delta", "INTEGER"},
+                         {"user_pct", "REAL"},
+                         {"system_pct", "REAL"}}};
 
 // The sample_counts column: a JSON object of state counts, such as
 // {"running": 3, "futex": 2}. It has at most kMaxStates entries. Each entry
@@ -97,6 +100,8 @@ struct RollupRow
   std::optional<double> read_bps_;
   std::optional<double> write_bps_;
   std::optional<std::int64_t> major_faults_delta_;
+  std::optional<double> user_pct_;
+  std::optional<double> system_pct_;
 };
 
 // One raw sample for the raw_sample table (written only when store_raw is
@@ -674,7 +679,9 @@ class Storage
         .Add(p_row.generation_)
         .Add(p_row.read_bps_)
         .Add(p_row.write_bps_)
-        .Add(p_row.major_faults_delta_);
+        .Add(p_row.major_faults_delta_)
+        .Add(p_row.user_pct_)
+        .Add(p_row.system_pct_);
     return Run(file.database_.get(), file.rollup_.get());
   }
 
@@ -1059,7 +1066,8 @@ class Storage
         "INSERT OR REPLACE INTO thread_rollup(ts,session,tid,name,group_name,"
         "cpu_pct,run_delay_pct,sample_counts,timeslices_delta,samples,"
         "expected_samples,valid,generation,read_bps,write_bps,"
-        "major_faults_delta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        "major_faults_delta,user_pct,system_pct) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     if (!rollup)
     {
       return std::unexpected(std::move(rollup.error()));

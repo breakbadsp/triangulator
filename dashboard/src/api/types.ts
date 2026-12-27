@@ -87,6 +87,7 @@ export interface Thread {
   last_ran?: number;
   wake_ms?: number | null;
   cpu_pct?: number | null;
+  user_pct?: number | null;
   system_pct?: number | null;
   run_delay_pct?: number | null;
   switches_per_s?: number | null;
@@ -94,12 +95,19 @@ export interface Thread {
   read_bps?: number | null;
   write_bps?: number | null;
 }
+export interface ParentTarget {
+  key: string;
+  host: string;
+  id: string;
+  pid: number;
+}
 // Source: ProcessStore::Snapshot (collector/process.hpp).
 export interface ProcessInfo {
   session: string;
   pid?: number;
   started_at: number | null;
   parent_pid?: number | null;
+  parent_target?: ParentTarget | null;
   uid?: number | null;
   euid?: number | null;
   gid?: number | null;
@@ -108,6 +116,10 @@ export interface ProcessInfo {
   executable?: string;
   working_directory?: string;
   cpus_allowed?: string;
+  seccomp?: "off" | "strict" | "filter" | null;
+  no_new_privs?: boolean | null;
+  cap_effective?: string | null;
+  oom_score_adj?: number | null;
   exe_deleted?: boolean;
   exe_hidden?: boolean;
   cwd_hidden?: boolean;
@@ -144,6 +156,21 @@ export type Pressure = Partial<
     { some?: PressureEntry; full?: PressureEntry }
   >
 >;
+export type SocketCounterparty =
+  | {
+      kind: "target";
+      key: string;
+      host: string;
+      id: string;
+      pid: number;
+      match: "connection" | "listener";
+      label?: string;
+    }
+  | {
+      kind: "label";
+      label: string;
+    };
+export type TcpCaState = "Open" | "Disorder" | "CWR" | "Recovery" | "Loss";
 export interface ResourceSocket {
   fd?: number;
   inode?: number;
@@ -158,6 +185,7 @@ export interface ResourceSocket {
   listener: boolean;
   local?: string;
   remote?: string | null;
+  counterparty?: SocketCounterparty;
   path?: string;
   rx_queue?: number;
   tx_queue: number;
@@ -165,10 +193,14 @@ export interface ResourceSocket {
   tx_fill_pct?: number | null;
   accept_fill_pct?: number | null;
   drops_delta?: number | null;
+  tcp_ca_state?: TcpCaState | null;
   tcp?: {
     peer_window?: number | null;
+    busy_pct?: number | null;
     rwnd_limited_pct?: number | null;
     sndbuf_limited_pct?: number | null;
+    last_recv_ms?: number;
+    last_send_ms?: number;
     probes?: number;
     retransmits?: number;
     backoff?: number;
@@ -190,7 +222,15 @@ export interface Resources {
   pid?: number;
   session?: string | null;
   pressure?: { host?: Pressure; cgroup?: Pressure };
-  io?: { read_bps?: number | null; write_bps?: number | null };
+  io?: {
+    read_bps?: number | null;
+    write_bps?: number | null;
+    cancelled_write_bps?: number | null;
+    rchar_bps?: number | null;
+    wchar_bps?: number | null;
+    syscr_per_s?: number | null;
+    syscw_per_s?: number | null;
+  };
   fds?: {
     open?: number | null;
     soft_limit?: number | null;
@@ -428,6 +468,8 @@ export interface ResourceRow {
 export interface HistoryRow {
   ts: number;
   cpu_pct: number | null;
+  user_pct?: number | null;
+  system_pct?: number | null;
   run_delay_pct: number | null;
   read_bps: number | null;
   write_bps: number | null;

@@ -698,8 +698,8 @@ void TestExistingDayFileGainsNewRollupColumns()
 {
   MonitorFixture fixture;
   {
-    // thread_rollup as it was before read_bps, write_bps and
-    // major_faults_delta were added.
+    // thread_rollup as it was before read_bps, write_bps, major_faults_delta,
+    // user_pct and system_pct were added.
     auto old =
         OpenDatabase(fixture.directory_.Path() / "2023-11-14.sqlite3", false);
     Require(old.has_value(), "the old day file opens");
@@ -713,15 +713,38 @@ void TestExistingDayFileGainsNewRollupColumns()
         "generation INTEGER NOT NULL, PRIMARY KEY(ts, session, tid, "
         "generation))");
     Require(created.has_value(), "the old table is created");
+    const auto inserted = Execute(
+        old->get(),
+        "INSERT INTO thread_rollup VALUES (1700000000.0, '99', 50, "
+        "'legacy', 'ungrouped', 12.5, 0.0, '{\"running\":5}', 10, 5, 5.0, "
+        "1, 0)");
+    Require(inserted.has_value(), "legacy rollup row inserted");
   }
+  // A read-only History() query against an unmigrated day file must work
+  // cleanly without user_pct/system_pct columns.
+  const auto pre_migration = History(fixture.directory_.Path(), "99", 50,
+                                     1'699'999'990, 1'700'000'010);
+  Require(pre_migration.size() == 1 &&
+              pre_migration[0].Find("user_pct") == nullptr &&
+              pre_migration[0].Find("system_pct") == nullptr,
+          "read-only History() reads unmigrated pre-change day files safely");
+  RequireNear(Field(pre_migration[0], "cpu_pct").AsNumber(), 12.5,
+              "unmigrated day file preserves cpu_pct");
   for (std::uint32_t sequence = 0; sequence <= 10; ++sequence)
   {
-    fixture.Feed(MakePacket(sequence));
+    auto record = MakeRecord();
+    record.utime_ = std::uint64_t{sequence} * 30;
+    record.stime_ = std::uint64_t{sequence} * 10;
+    fixture.Feed(MakePacket(sequence, {record}));
   }
   const auto rows = fixture.Rollups();
   Require(!rows.empty(), "rows are written to the old day file");
   RequireNear(Field(rows[0], "read_bps").AsNumber(), 0,
               "the old file gained the read_bps column");
+  RequireNear(Field(rows[0], "user_pct").AsNumber(), 30,
+              "the old file gained the user_pct column");
+  RequireNear(Field(rows[0], "system_pct").AsNumber(), 10,
+              "the old file gained the system_pct column");
 }
 
 void TestLowestRateProducesValidWindows()
@@ -1572,8 +1595,9 @@ void TestReplayTargetFilter()
           "no key reads every frame");
 }
 
-// Omitted settings enable raw storage and recording; explicit values disable
-// them. Invalid recording intervals and live sample limits fail validation.
+// Omitted settings leave raw storage off and enable one-second recording;
+// explicit values enable raw storage or disable recording. Invalid recording
+// intervals and live sample limits fail validation.
 void TestReplayConfig()
 {
   // Sender lists accept normalized addresses and reject mixed or invalid forms.
@@ -1598,8 +1622,12 @@ void TestReplayConfig()
           "[[target]]\nhost=\"host-a\"\nid=\"orders\"\nreplay_interval_s=-1\n"),
       "invalid per-target recording interval");
   const auto defaults = ParseConfig("");
-  Require(defaults && defaults->store_raw_ && defaults->replay_interval_s_ == 1,
-          "raw storage and one-second recording default to enabled");
+  Require(
+      defaults && !defaults->store_raw_ && defaults->replay_interval_s_ == 1,
+      "raw storage defaults to off and one-second recording to enabled");
+  const auto enabled = ParseConfig("store_raw=true\n");
+  Require(enabled && enabled->store_raw_,
+          "raw storage can be enabled explicitly");
   const auto disabled = ParseConfig("store_raw=false\nreplay_interval_s=0\n");
   Require(
       disabled && !disabled->store_raw_ && disabled->replay_interval_s_ == 0,
@@ -2592,7 +2620,8 @@ void TestLimitedShareOverLostSample()
   RequireNear(stored().AsNumber(), 50, "stored share");
   accept(3, 7'500'000);  // sequence 2 is lost
   Require(live("tcp.rwnd_limited_pct").IsNull() &&
-              live("tcp.sndbuf_limited_pct").IsNull() && stored().IsNull(),
+              live("tcp.sndbuf_limited_pct").IsNull() &&
+              live("tcp.busy_pct").IsNull() && stored().IsNull(),
           "no limited share over a lost sample");
   Require(live("tcp.retrans_delta").AsInt() == 2,
           "counts over a lost sample stay");
@@ -3589,6 +3618,520 @@ void TestReplayIntervalOverride()
           "other targets use the global interval");
 }
 
+void TestEndpointLabelsConfig()
+{
+  const auto valid = ParseConfig(R"(
+[endpoints]
+"10.0.0.5:5432" = "orders-db"
+"[0:0::1]:6379" = "local-redis"
+"[::ffff:10.0.0.6]:80" = "edge-web"
+)");
+  Require(valid.has_value(), "valid [endpoints] config parses");
+  Require(valid->endpoint_labels_.size() == 3, "three normalized labels");
+  Require(valid->endpoint_labels_[0].endpoint_ == "10.0.0.5:5432" &&
+              valid->endpoint_labels_[0].label_ == "orders-db",
+          "IPv4 endpoint preserved");
+  Require(valid->endpoint_labels_[1].endpoint_ == "[::1]:6379" &&
+              valid->endpoint_labels_[1].label_ == "local-redis",
+          "IPv6 endpoint compressed canonically");
+  Require(valid->endpoint_labels_[2].endpoint_ == "10.0.0.6:80" &&
+              valid->endpoint_labels_[2].label_ == "edge-web",
+          "IPv4-mapped IPv6 normalizes to IPv4");
+
+  for (const std::string_view bad : {
+           std::string_view{"endpoints = 5\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5\" = \"no-port\"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:0\" = \"zero-port\"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:080\" = \"leading\"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:70000\" = \"high\"\n"},
+           std::string_view{"[endpoints]\n\"::1:6379\" = \"unbracketed\"\n"},
+           std::string_view{"[endpoints]\n\"999.0.0.1:80\" = \"bad-ip\"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:5432\" = \"\"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:5432\" = \"   \"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:5432\" = \"bad\\t\"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:5432\" = \"\xc2\x85\"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:5432\" = \"\xe2\x80\xae"
+                            "abc\"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:5432\" = \"\xff\xfe\"\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:5432\" = 123\n"},
+           std::string_view{"[endpoints]\n\"10.0.0.5:5432\" = \"a\"\n"
+                            "\"[::ffff:10.0.0.5]:5432\" = \"b\"\n"},
+       })
+  {
+    Require(!ParseConfig(bad).has_value(),
+            std::format("invalid endpoints rejected: {}", bad));
+  }
+  Require(
+      !NormalizeEndpoint(std::string_view{"10.0.0.5:80\0x", 13}).has_value(),
+      "embedded NUL in endpoint key is rejected");
+  const std::string long_label(kEndpointLabelMaxBytes + 1, 'x');
+  Require(!ParseConfig(std::format("[endpoints]\n\"10.0.0.5:80\" = \"{}\"\n",
+                                   long_label))
+               .has_value(),
+          "overlong endpoint label rejected");
+  std::string too_many = "[endpoints]\n";
+  for (std::size_t index = 1; index <= kMaxEndpointLabels + 1; ++index)
+  {
+    too_many += std::format("\"10.0.0.1:{}\" = \"svc-{}\"\n", index, index);
+  }
+  Require(!ParseConfig(too_many).has_value(),
+          "more than kMaxEndpointLabels rejected");
+}
+
+void TestCounterpartyResolution()
+{
+  const auto ipv4 =
+      [](std::uint8_t p_a, std::uint8_t p_b, std::uint8_t p_c, std::uint8_t p_d)
+  {
+    std::array<std::uint8_t, 16> addr{};
+    addr[0] = p_a;
+    addr[1] = p_b;
+    addr[2] = p_c;
+    addr[3] = p_d;
+    return addr;
+  };
+  const auto mapped_v4 =
+      [](std::uint8_t p_a, std::uint8_t p_b, std::uint8_t p_c, std::uint8_t p_d)
+  {
+    std::array<std::uint8_t, 16> addr{0, 0, 0,    0,    0,   0,   0,   0,
+                                      0, 0, 0xff, 0xff, p_a, p_b, p_c, p_d};
+    return addr;
+  };
+  const std::array<std::uint8_t, 16> v6_loopback{0, 0, 0, 0, 0, 0, 0, 0,
+                                                 0, 0, 0, 0, 0, 0, 0, 1};
+  const std::array<std::uint8_t, 16> v6_any{};
+
+  // Socket A on host-a/api -> 127.0.0.1:8080 (loopback) using IPv4.
+  resource_wire::Socket a_loop{};
+  a_loop.kind_ = resource_wire::SocketKind::Tcp4;
+  a_loop.state_ = 1;  // ESTAB
+  a_loop.local_address_ = ipv4(127, 0, 0, 1);
+  a_loop.local_port_ = 45000;
+  a_loop.remote_address_ = ipv4(127, 0, 0, 1);
+  a_loop.remote_port_ = 8080;
+
+  // Peer B on host-a/backend has the reverse 4-tuple as IPv4-mapped IPv6.
+  resource_wire::Socket b_loop{};
+  b_loop.kind_ = resource_wire::SocketKind::Tcp6;
+  b_loop.state_ = 1;
+  b_loop.local_address_ = mapped_v4(127, 0, 0, 1);
+  b_loop.local_port_ = 8080;
+  b_loop.remote_address_ = mapped_v4(127, 0, 0, 1);
+  b_loop.remote_port_ = 45000;
+
+  // Host-b/other ALSO has the identical loopback 4-tuple: must never match
+  // host-a.
+  resource_wire::Socket other_host_loop = b_loop;
+
+  // Cross-host non-loopback connection: host-a/api -> host-b/db
+  // (10.0.0.20:5432).
+  resource_wire::Socket a_db{};
+  a_db.kind_ = resource_wire::SocketKind::Tcp4;
+  a_db.state_ = 1;
+  a_db.local_address_ = ipv4(10, 0, 0, 10);
+  a_db.local_port_ = 51000;
+  a_db.remote_address_ = ipv4(10, 0, 0, 20);
+  a_db.remote_port_ = 5432;
+
+  resource_wire::Socket db_listen{};
+  db_listen.kind_ = resource_wire::SocketKind::Tcp4;
+  db_listen.state_ = 10;  // LISTEN (no exact 4-tuple in top-24)
+  db_listen.local_address_ = ipv4(10, 0, 0, 20);
+  db_listen.local_port_ = 5432;
+
+  // Dual-stack wildcard listener on host-a/cache ([::]:6379).
+  resource_wire::Socket cache_listen{};
+  cache_listen.kind_ = resource_wire::SocketKind::Tcp6;
+  cache_listen.state_ = 10;
+  cache_listen.local_address_ = v6_any;
+  cache_listen.local_port_ = 6379;
+
+  // Client on host-a/api talking IPv4 to 127.0.0.1:6379 (hits dual-stack ::).
+  resource_wire::Socket a_cache{};
+  a_cache.kind_ = resource_wire::SocketKind::Tcp4;
+  a_cache.state_ = 1;
+  a_cache.local_address_ = ipv4(127, 0, 0, 1);
+  a_cache.local_port_ = 52000;
+  a_cache.remote_address_ = ipv4(127, 0, 0, 1);
+  a_cache.remote_port_ = 6379;
+
+  // Client on host-b talking to 127.0.0.1:6379 must NOT match host-a/cache.
+  resource_wire::Socket b_cache = a_cache;
+
+  // Connected UDP 4-tuple on host-a/api <-> host-a/backend.
+  resource_wire::Socket a_udp{};
+  a_udp.kind_ = resource_wire::SocketKind::Udp4;
+  a_udp.state_ = 1;
+  a_udp.local_address_ = ipv4(10, 0, 0, 10);
+  a_udp.local_port_ = 40001;
+  a_udp.remote_address_ = ipv4(10, 0, 0, 10);
+  a_udp.remote_port_ = 9000;
+
+  resource_wire::Socket b_udp{};
+  b_udp.kind_ = resource_wire::SocketKind::Udp4;
+  b_udp.state_ = 1;
+  b_udp.local_address_ = ipv4(10, 0, 0, 10);
+  b_udp.local_port_ = 9000;
+  b_udp.remote_address_ = ipv4(10, 0, 0, 10);
+  b_udp.remote_port_ = 40001;
+
+  // Unmonitored external peer with configured label.
+  resource_wire::Socket a_ext{};
+  a_ext.kind_ = resource_wire::SocketKind::Tcp6;
+  a_ext.state_ = 1;
+  a_ext.local_address_ = v6_loopback;
+  a_ext.local_port_ = 53000;
+  a_ext.remote_address_ = mapped_v4(10, 0, 0, 99);
+  a_ext.remote_port_ = 443;
+
+  const std::vector<EndpointLabel> labels{{"10.0.0.99:443", "payments-gw"},
+                                          {"10.0.0.20:5432", "orders-db"}};
+  CounterpartyResolver resolver{labels};
+  const std::array<resource_wire::Socket, 4> api_sockets{a_loop, a_db, a_cache,
+                                                         a_udp};
+  const std::array<resource_wire::Socket, 2> backend_sockets{b_loop, b_udp};
+  const std::array<resource_wire::Socket, 1> other_sockets{other_host_loop};
+  const std::array<resource_wire::Socket, 1> db_sockets{db_listen};
+  const std::array<resource_wire::Socket, 1> cache_sockets{cache_listen};
+
+  resolver.AddTarget("host-a/api", "host-a", "api", 100, api_sockets);
+  resolver.AddTarget("host-a/backend", "host-a", "backend", 200,
+                     backend_sockets);
+  resolver.AddTarget("host-a/cache", "host-a", "cache", 300, cache_sockets);
+  resolver.AddTarget("host-b/other", "host-b", "other", 100, other_sockets);
+  resolver.AddTarget("host-b/db", "host-b", "db", 400, db_sockets);
+
+  // 1. Exact reverse 4-tuple across IPv4 and IPv4-mapped IPv6 on same host.
+  const auto loop_match =
+      resolver.ResolveSocket("host-a/api", "host-a", a_loop, "127.0.0.1:8080");
+  Require(loop_match && loop_match->target_ &&
+              loop_match->target_->key_ == "host-a/backend" &&
+              loop_match->target_->match_ == CounterpartyMatch::Connection,
+          "loopback reverse 4-tuple matches same-host target");
+
+  // 2. Different host with loopback must not cross-link to host-a/backend.
+  const auto cross_loop = resolver.ResolveSocket("host-c/client", "host-c",
+                                                 a_loop, "127.0.0.1:8080");
+  Require(!cross_loop.has_value(),
+          "loopback socket never cross-links to another host");
+
+  // 3. Cross-host non-loopback listener match also carries configured label.
+  const auto db_match =
+      resolver.ResolveSocket("host-a/api", "host-a", a_db, "10.0.0.20:5432");
+  Require(db_match && db_match->target_ &&
+              db_match->target_->key_ == "host-b/db" &&
+              db_match->target_->match_ == CounterpartyMatch::Listener &&
+              db_match->target_->label_ == "orders-db",
+          "cross-host listener match preserves configured endpoint label");
+
+  // 4. Same-host dual-stack wildcard listener matches IPv4; cross-host does
+  // not.
+  const auto cache_match =
+      resolver.ResolveSocket("host-a/api", "host-a", a_cache, "127.0.0.1:6379");
+  Require(cache_match && cache_match->target_ &&
+              cache_match->target_->key_ == "host-a/cache" &&
+              cache_match->target_->match_ == CounterpartyMatch::Listener,
+          "same-host dual-stack wildcard listener matches IPv4 client");
+  Require(
+      !resolver
+           .ResolveSocket("host-b/other", "host-b", b_cache, "127.0.0.1:6379")
+           .has_value(),
+      "wildcard listener never matches another host");
+
+  // 5. Connected UDP reverse 4-tuple match.
+  const auto udp_match =
+      resolver.ResolveSocket("host-a/api", "host-a", a_udp, "10.0.0.10:9000");
+  Require(udp_match && udp_match->target_ &&
+              udp_match->target_->key_ == "host-a/backend" &&
+              udp_match->target_->match_ == CounterpartyMatch::Connection,
+          "UDP connected sockets correlate by reverse 4-tuple");
+
+  // 6. Unmonitored remote peer receives configured endpoint label.
+  const auto ext_match =
+      resolver.ResolveSocket("host-a/api", "host-a", a_ext, "10.0.0.99:443");
+  Require(
+      ext_match && !ext_match->target_ && ext_match->label_ == "payments-gw",
+      "unmonitored peer resolves to configured label");
+
+  // 7. Parent target resolution stays strictly same-host and excludes self.
+  const auto parent = resolver.ResolveParent("host-a/backend", "host-a", 100);
+  Require(parent && parent->key_ == "host-a/api",
+          "parent_pid matches same-host target");
+  Require(!resolver.ResolveParent("host-a/api", "host-a", 100).has_value(),
+          "target never resolves itself as parent");
+  Require(!resolver.ResolveParent("host-b/db", "host-b", 200).has_value(),
+          "parent_pid never matches target on another host");
+
+  // 8. Regression: a local wildcard listener (0.0.0.0:5432) must NOT capture
+  // an outbound connection to an external IP (203.0.113.9:5432); it must fall
+  // through to the configured [endpoints] label instead.
+  {
+    resource_wire::Socket local_pg_listen{};
+    local_pg_listen.kind_ = resource_wire::SocketKind::Tcp4;
+    local_pg_listen.state_ = 10;
+    local_pg_listen.local_address_ = ipv4(0, 0, 0, 0);
+    local_pg_listen.local_port_ = 5432;
+
+    resource_wire::Socket outbound_ext{};
+    outbound_ext.kind_ = resource_wire::SocketKind::Tcp4;
+    outbound_ext.state_ = 1;
+    outbound_ext.local_address_ = ipv4(10, 0, 0, 10);
+    outbound_ext.local_port_ = 50000;
+    outbound_ext.remote_address_ = ipv4(203, 0, 113, 9);
+    outbound_ext.remote_port_ = 5432;
+
+    // Cross-host wildcard listener on host-b (known local IP 10.0.0.20).
+    resource_wire::Socket remote_wild_listen{};
+    remote_wild_listen.kind_ = resource_wire::SocketKind::Tcp4;
+    remote_wild_listen.state_ = 10;
+    remote_wild_listen.local_address_ = ipv4(0, 0, 0, 0);
+    remote_wild_listen.local_port_ = 5433;
+    resource_wire::Socket remote_host_ip_socket{};
+    remote_host_ip_socket.kind_ = resource_wire::SocketKind::Tcp4;
+    remote_host_ip_socket.state_ = 1;
+    remote_host_ip_socket.local_address_ = ipv4(10, 0, 0, 20);
+    remote_host_ip_socket.local_port_ = 9999;
+    remote_host_ip_socket.remote_address_ = ipv4(10, 0, 0, 1);
+    remote_host_ip_socket.remote_port_ = 1234;
+
+    resource_wire::Socket outbound_known_remote = outbound_ext;
+    outbound_known_remote.remote_address_ = ipv4(10, 0, 0, 20);
+    outbound_known_remote.remote_port_ = 5433;
+    resource_wire::Socket outbound_unknown_remote = outbound_ext;
+    outbound_unknown_remote.remote_address_ = ipv4(198, 51, 100, 7);
+    outbound_unknown_remote.remote_port_ = 5433;
+
+    const std::vector<EndpointLabel> ext_labels{
+        {"203.0.113.9:5432", "prod-db"}};
+    CounterpartyResolver wild_resolver{ext_labels};
+    const std::array<resource_wire::Socket, 1> api_s{outbound_ext};
+    const std::array<resource_wire::Socket, 1> pg_s{local_pg_listen};
+    const std::array<resource_wire::Socket, 2> remote_pg_s{
+        remote_wild_listen, remote_host_ip_socket};
+    wild_resolver.AddTarget("host-a/api", "host-a", "api", 10, api_s);
+    wild_resolver.AddTarget("host-a/local-pg", "host-a", "local-pg", 11, pg_s);
+    wild_resolver.AddTarget("host-b/wild-pg", "host-b", "wild-pg", 20,
+                            remote_pg_s);
+
+    const auto ext_res = wild_resolver.ResolveSocket(
+        "host-a/api", "host-a", outbound_ext, "203.0.113.9:5432");
+    Require(ext_res && !ext_res->target_ && ext_res->label_ == "prod-db",
+            "local wildcard listener does not capture external IP; label wins");
+
+    const auto known_remote_res = wild_resolver.ResolveSocket(
+        "host-a/api", "host-a", outbound_known_remote, "10.0.0.20:5433");
+    Require(
+        known_remote_res && known_remote_res->target_ &&
+            known_remote_res->target_->key_ == "host-b/wild-pg" &&
+            known_remote_res->target_->match_ == CounterpartyMatch::Listener,
+        "cross-host wildcard listener matches when remote IP belongs to "
+        "listener host");
+    Require(!wild_resolver
+                 .ResolveSocket("host-a/api", "host-a", outbound_unknown_remote,
+                                "198.51.100.7:5433")
+                 .has_value(),
+            "cross-host wildcard listener rejects unrelated external IP");
+  }
+
+  // 9. Regression: a self-connection on w1 must NOT fall through to a sibling
+  // prefork worker w2 sharing the same listener port.
+  {
+    resource_wire::Socket w1_client{};
+    w1_client.kind_ = resource_wire::SocketKind::Tcp4;
+    w1_client.state_ = 1;
+    w1_client.local_address_ = ipv4(10, 0, 0, 10);
+    w1_client.local_port_ = 55000;
+    w1_client.remote_address_ = ipv4(10, 0, 0, 10);
+    w1_client.remote_port_ = 8080;
+
+    resource_wire::Socket w1_server{};
+    w1_server.kind_ = resource_wire::SocketKind::Tcp4;
+    w1_server.state_ = 1;
+    w1_server.local_address_ = ipv4(10, 0, 0, 10);
+    w1_server.local_port_ = 8080;
+    w1_server.remote_address_ = ipv4(10, 0, 0, 10);
+    w1_server.remote_port_ = 55000;
+
+    resource_wire::Socket w2_listen{};
+    w2_listen.kind_ = resource_wire::SocketKind::Tcp4;
+    w2_listen.state_ = 10;
+    w2_listen.local_address_ = ipv4(0, 0, 0, 0);
+    w2_listen.local_port_ = 8080;
+
+    CounterpartyResolver sibling_resolver;
+    const std::array<resource_wire::Socket, 2> w1_s{w1_client, w1_server};
+    const std::array<resource_wire::Socket, 1> w2_s{w2_listen};
+    sibling_resolver.AddTarget("host-a/w1", "host-a", "w1", 101, w1_s);
+    sibling_resolver.AddTarget("host-a/w2", "host-a", "w2", 102, w2_s);
+    Require(
+        !sibling_resolver
+             .ResolveSocket("host-a/w1", "host-a", w1_client, "10.0.0.10:8080")
+             .has_value(),
+        "self-connection does not link to sibling worker listener");
+
+    // The same, when the accepted end is not among the sockets sent and w1
+    // has its own listener: either worker can own the connection.
+    resource_wire::Socket w2_exact_listen = w2_listen;
+    w2_exact_listen.local_address_ = ipv4(10, 0, 0, 10);
+    const std::vector<EndpointLabel> own_labels{{"10.0.0.10:8080", "web"}};
+    CounterpartyResolver ambiguous_resolver{own_labels};
+    const std::array<resource_wire::Socket, 2> w1_partial{w1_client, w2_listen};
+    ambiguous_resolver.AddTarget("host-a/w1", "host-a", "w1", 101, w1_partial);
+    ambiguous_resolver.AddTarget("host-a/w2", "host-a", "w2", 102, w2_s);
+    const auto ambiguous = ambiguous_resolver.ResolveSocket(
+        "host-a/w1", "host-a", w1_client, "10.0.0.10:8080");
+    Require(ambiguous && !ambiguous->target_ && ambiguous->label_ == "web",
+            "a shared listener names no worker but keeps the label");
+
+    // An exact listener on the address wins over the own wildcard listener.
+    CounterpartyResolver exact_resolver;
+    const std::array<resource_wire::Socket, 1> w2_exact{w2_exact_listen};
+    exact_resolver.AddTarget("host-a/w1", "host-a", "w1", 101, w1_partial);
+    exact_resolver.AddTarget("host-a/w2", "host-a", "w2", 102, w2_exact);
+    const auto exact = exact_resolver.ResolveSocket(
+        "host-a/w1", "host-a", w1_client, "10.0.0.10:8080");
+    Require(exact && exact->target_ && exact->target_->id_ == "w2",
+            "an exact listener on another target still matches");
+
+    // An IPv4 wildcard listener never accepts an IPv6 connection.
+    resource_wire::Socket v6_client{};
+    v6_client.kind_ = resource_wire::SocketKind::Tcp6;
+    v6_client.state_ = 1;
+    v6_client.local_address_[15] = 1;
+    v6_client.local_port_ = 55001;
+    v6_client.remote_address_[15] = 1;
+    v6_client.remote_port_ = 8080;
+    Require(!sibling_resolver
+                 .ResolveSocket("host-a/w1", "host-a", v6_client, "[::1]:8080")
+                 .has_value(),
+            "an IPv4 wildcard listener does not match an IPv6 connection");
+  }
+
+  // 10. Regression: own-address connections (local_ip == remote_ip, e.g.
+  // reused Docker bridge IP 172.17.0.1) are strictly same-host-only in both
+  // Pass 1 (4-tuple) and Pass 2 (listener).
+  {
+    resource_wire::Socket a_self_ip{};
+    a_self_ip.kind_ = resource_wire::SocketKind::Tcp4;
+    a_self_ip.state_ = 1;
+    a_self_ip.local_address_ = ipv4(172, 17, 0, 1);
+    a_self_ip.local_port_ = 41000;
+    a_self_ip.remote_address_ = ipv4(172, 17, 0, 1);
+    a_self_ip.remote_port_ = 9090;
+
+    resource_wire::Socket b_reverse{};
+    b_reverse.kind_ = resource_wire::SocketKind::Tcp4;
+    b_reverse.state_ = 1;
+    b_reverse.local_address_ = ipv4(172, 17, 0, 1);
+    b_reverse.local_port_ = 9090;
+    b_reverse.remote_address_ = ipv4(172, 17, 0, 1);
+    b_reverse.remote_port_ = 41000;
+
+    resource_wire::Socket b_listen{};
+    b_listen.kind_ = resource_wire::SocketKind::Tcp4;
+    b_listen.state_ = 10;
+    b_listen.local_address_ = ipv4(172, 17, 0, 1);
+    b_listen.local_port_ = 9090;
+
+    CounterpartyResolver docker_resolver;
+    const std::array<resource_wire::Socket, 1> a_s{a_self_ip};
+    const std::array<resource_wire::Socket, 2> b_s{b_reverse, b_listen};
+    docker_resolver.AddTarget("host-a/app", "host-a", "app", 1, a_s);
+    docker_resolver.AddTarget("host-b/svc", "host-b", "svc", 2, b_s);
+    Require(!docker_resolver
+                 .ResolveSocket("host-a/app", "host-a", a_self_ip,
+                                "172.17.0.1:9090")
+                 .has_value(),
+            "own-address connection never cross-links across hosts");
+  }
+}
+
+void TestTcpDiagnosticsAndCpuSplit()
+{
+  RowCollector sink;
+  ResourceMonitor monitor{sink};
+  auto first = TcpSocket(5, 100);
+  first.busy_us_ = 1'000'000;
+  first.ca_state_ = 0;  // Open
+  first.last_data_recv_ms_ = 50;
+  first.last_data_sent_ms_ = 100;
+  monitor.Accept(Summary(ResourceHeader(0, 2), GrowingValues(0)), 1);
+  monitor.Accept(Sockets(ResourceHeader(0, 2), std::span{&first, 1}), 1);
+
+  auto second = TcpSocket(5, 950);
+  second.busy_us_ = 4'000'000;  // busy 3 s of 5 s => 60%
+  second.ca_state_ = 3;         // Recovery
+  second.last_data_recv_ms_ = 6500;
+  second.last_data_sent_ms_ = 7200;
+  monitor.Accept(Summary(ResourceHeader(1, 2), GrowingValues(1)), 6);
+  monitor.Accept(Sockets(ResourceHeader(1, 2), std::span{&second, 1}), 6);
+
+  const std::vector<EndpointLabel> labels{{"10.0.0.5:40000", "orders-db"}};
+  CounterpartyResolver resolver{labels};
+  const auto live = monitor.Snapshot(6, &resolver, "host-a/app", "host-a");
+  const auto& top = ResourceField(live, "sockets.top").AsArray();
+  Require(top.size() == 1, "one socket in TCP diagnostic test");
+  Require(ResourceField(top[0], "tcp_ca_state").AsString() == "Recovery",
+          "ca_state serialized as Recovery");
+  // Dashboards of earlier versions reject a recording when "tcp" holds
+  // anything but numbers, which would lose it after a rollback.
+  for (const auto& [name, value] : ResourceField(top[0], "tcp").AsObject())
+  {
+    Require(value.IsNull() || value.IsNumber(), "tcp holds only numbers");
+  }
+  Require(monitor.LiveSockets(20).size() == 1,
+          "a peer keeps its sockets between samples");
+  Require(monitor.LiveSockets(6 + 60).empty(),
+          "a target that stopped reporting is no longer offered as a peer");
+  RequireNear(ResourceField(top[0], "tcp.busy_pct").AsNumber(), 60,
+              "busy_pct computed over interval");
+  Require(ResourceField(top[0], "tcp.last_recv_ms").AsInt() == 6500 &&
+              ResourceField(top[0], "tcp.last_send_ms").AsInt() == 7200,
+          "last recv/send ms preserved");
+  Require(
+      ResourceField(top[0], "counterparty.kind").AsString() == "label" &&
+          ResourceField(top[0], "counterparty.label").AsString() == "orders-db",
+      "counterparty label serialized on socket");
+
+  // User/sys CPU split in live snapshot and thread_rollup storage/history.
+  TempDirectory directory;
+  auto created = Storage::Create(directory.Path(), 7);
+  Require(created.has_value(), "cpu-split storage");
+  Storage storage = std::move(*created);
+  StorageSink storage_sink{storage};
+  Config config;
+  config.window_s_ = 5;
+  Monitor engine{config, 1'700'000'000, storage_sink};
+  for (std::uint32_t seq = 0; seq < 6; ++seq)
+  {
+    Record record = MakeRecord();
+    record.tid_ = 42;
+    record.state_ = 'R';
+    record.comm_ = FixedText<16>{"worker-1"};
+    record.utime_ = std::uint64_t{seq} * 60;  // 60% user at 100 Hz
+    record.stime_ = std::uint64_t{seq} * 20;  // 20% sys at 100 Hz
+    Packet packet = MakePacket(seq, {record});
+    packet.session_ = 77;
+    packet.pid_ = 42;
+    engine.Accept(packet, 1'700'000'000.0 + seq);
+    engine.Drain(1'700'000'000.0 + seq, true);
+  }
+  const auto snap = engine.Snapshot(1'700'000'005.0, {});
+  const auto& threads = Field(snap, "threads").AsArray();
+  Require(threads.size() == 1, "one thread in live snapshot");
+  RequireNear(Field(threads[0], "cpu_pct").AsNumber(), 80, "total cpu_pct");
+  RequireNear(Field(threads[0], "user_pct").AsNumber(), 60, "user_pct");
+  RequireNear(Field(threads[0], "system_pct").AsNumber(), 20, "system_pct");
+  engine.Close();
+  Require(storage.Flush(1'700'000'006.0).has_value(), "flush cpu-split");
+  const auto rows =
+      History(directory.Path(), "77", 42, 1'699'999'990, 1'700'000'020);
+  Require(!rows.empty(), "stored rollup rows with user/system split");
+  RequireNear(Field(rows[0], "user_pct").AsNumber(), 60, "stored user_pct");
+  RequireNear(Field(rows[0], "system_pct").AsNumber(), 20, "stored system_pct");
+  Require(storage.Close().has_value(), "close cpu-split storage");
+}
+
 int main()
 {
   try
@@ -3636,6 +4179,9 @@ int main()
     TestRecorderTargetChange();
     TestReplayTargetFilter();
     TestReplayIntervalOverride();
+    TestEndpointLabelsConfig();
+    TestCounterpartyResolution();
+    TestTcpDiagnosticsAndCpuSplit();
     TestReplayConfig();
     TestWatchConfig();
     TestWatchLongestPrefix();

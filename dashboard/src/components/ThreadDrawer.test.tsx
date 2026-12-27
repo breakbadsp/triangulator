@@ -407,3 +407,67 @@ test("pinning CPU isolates drawer history, then rejoining restores the shared ra
     await Promise.resolve();
   });
 });
+
+test("drawer shows user/sys CPU split and plain-English wchan hints without guessing unknown symbols", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        Response.json({
+          rows: [
+            {
+              ts: 990,
+              cpu_pct: 50,
+              user_pct: 35,
+              system_pct: 15,
+              run_delay_pct: 0,
+              read_bps: 0,
+              write_bps: 0,
+              samples: 20,
+              expected_samples: 20,
+              valid: 1,
+              sample_counts: { running: 20 },
+            },
+          ],
+          truncated: false,
+        }),
+      ),
+    ),
+  );
+  const known: Thread = {
+    ...one,
+    state: "futex",
+    wchan: "futex_wait_queue",
+    cpu_pct: 50,
+    user_pct: 35,
+    system_pct: 15,
+  };
+  const { rerender } = render(
+    <Drawer thread={selected(known)} view={liveView({ threads: [known] })} />,
+  );
+  await screen.findByText(/1 summaries/);
+  expect(document.getElementById("drawer-state")?.textContent).toContain(
+    "futex_wait_queue",
+  );
+  expect(document.getElementById("drawer-state")?.textContent).toContain(
+    "Waiting on a futex",
+  );
+  expect(document.getElementById("drawer-tiles")?.textContent).toContain(
+    "user 35.0% · sys 15.0%",
+  );
+  expect(document.getElementById("history-rows")?.textContent).toContain(
+    "user 35.0% · sys 15.0%",
+  );
+
+  const unknown: Thread = { ...known, wchan: "mystery_vendor_wait" };
+  rerender(
+    <Drawer
+      thread={selected(unknown)}
+      view={liveView({ threads: [unknown] })}
+    />,
+  );
+  expect(document.getElementById("drawer-state")?.textContent).toContain(
+    "mystery_vendor_wait",
+  );
+  expect(document.querySelector("#drawer-state .wchan-hint")).toBeNull();
+});

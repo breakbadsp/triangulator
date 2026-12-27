@@ -6,6 +6,7 @@ import type {
 } from "../api/types";
 import type { ResourcePoint } from "./assess/memory";
 import {
+  counterpartyName,
   hasCgroup,
   socketName,
   stall,
@@ -225,11 +226,23 @@ export const NET_COUNTERS = [
     "`/proc/PID/net/dev` transmit errs, summed over interfaces except lo",
   ],
 ] as const;
+const TCP_STALL_MS = 5000;
+const CA_STATE_NOTES: Readonly<Record<string, [string, string?]>> = {
+  Loss: ["TCP congestion: Loss (retransmission timeout)", "bad"],
+  Recovery: ["TCP congestion: Recovery (packet loss)", "bad"],
+  CWR: ["TCP congestion: CWR (window reduced)"],
+  Disorder: ["TCP congestion: Disorder (out-of-order / SACK)"],
+};
 export function socketNotes(item: ResourceSocket) {
   const notes: [string, string?][] = [],
-    tcp = item.tcp || {};
+    tcp = item.tcp || {},
+    peer = counterpartyName(item);
   if (item.state === "SYN-SENT")
-    notes.push(["Connect unanswered: check accept queue"]);
+    notes.push([
+      peer
+        ? `Connect to ${peer} unanswered: check accept queue`
+        : "Connect unanswered: check accept queue",
+    ]);
   else if (item.state === "SYN-RECV")
     notes.push(["Handshake not finished: waiting for the peer’s final ACK"]);
   if (item.listener) {
@@ -246,15 +259,24 @@ export function socketNotes(item: ResourceSocket) {
   else if ((item.rx_queue ?? 0) > 0 && !item.listener)
     notes.push(["Unread data waiting"]);
   if (item.tx_queue > 0 && peerWindowZero(item))
-    notes.push(["Peer window is zero: the peer is not reading", "bad"]);
+    notes.push([
+      peer
+        ? `${peer} window is zero: the peer is not reading`
+        : "Peer window is zero: the peer is not reading",
+      "bad",
+    ]);
   else if ((item.tx_fill_pct || 0) >= 80)
     notes.push([
-      "Send buffer nearly full: the peer or network is behind",
+      peer
+        ? `Send buffer nearly full: ${peer} or network is behind`
+        : "Send buffer nearly full: the peer or network is behind",
       "bad",
     ]);
   if (movesData(item) && (tcp.rwnd_limited_pct || 0) >= 20)
     notes.push([
-      `Limited by the peer’s window ${pct(tcp.rwnd_limited_pct)} of the time`,
+      peer
+        ? `Limited by ${peer}’s window ${pct(tcp.rwnd_limited_pct)} of the time`
+        : `Limited by the peer’s window ${pct(tcp.rwnd_limited_pct)} of the time`,
     ]);
   if ((tcp.sndbuf_limited_pct || 0) >= 20)
     notes.push([
@@ -264,13 +286,49 @@ export function socketNotes(item: ResourceSocket) {
     notes.push([`Zero-window probing (${String(tcp.probes)})`, "bad"]);
   if ((tcp.retransmits ?? 0) > 0)
     notes.push([`Retransmitting now (backoff ${String(tcp.backoff)})`, "bad"]);
+  if (item.tcp_ca_state && item.tcp_ca_state !== "Open") {
+    const caNote = CA_STATE_NOTES[item.tcp_ca_state];
+    if (caNote) notes.push(caNote);
+  }
+  if (movesData(item)) {
+    if (
+      item.tx_queue > 0 &&
+      isNum(tcp.last_send_ms) &&
+      tcp.last_send_ms >= TCP_STALL_MS
+    )
+      notes.push([
+        `Send stalled: no data sent for ${duration(tcp.last_send_ms / 1000)}`,
+        "bad",
+      ]);
+    if (
+      (item.rx_queue ?? 0) > 0 &&
+      isNum(tcp.last_recv_ms) &&
+      tcp.last_recv_ms >= TCP_STALL_MS
+    )
+      notes.push([
+        `Unread data idle: last received ${duration(tcp.last_recv_ms / 1000)} ago`,
+      ]);
+    if (
+      item.tx_queue > 0 &&
+      isNum(tcp.busy_pct) &&
+      tcp.busy_pct >= 50 &&
+      (tcp.rwnd_limited_pct || 0) < 20 &&
+      (tcp.sndbuf_limited_pct || 0) < 20
+    )
+      notes.push([`TCP busy sending ${pct(tcp.busy_pct)} of the time`]);
+  }
   if ((item.drops_delta || 0) > 0)
     notes.push([
       `${String(item.drops_delta)} dropped in the last interval`,
       "bad",
     ]);
   if (item.state === "CLOSE-WAIT")
-    notes.push(["Peer closed; the app has not closed its socket", "bad"]);
+    notes.push([
+      peer
+        ? `${peer} closed; the app has not closed its socket`
+        : "Peer closed; the app has not closed its socket",
+      "bad",
+    ]);
   return notes;
 }
 
@@ -405,7 +463,9 @@ const busySocket = (item: ResourceSocket) =>
   (item.drops_delta ?? 0) > 0 ||
   (item.tcp?.retrans_delta ?? 0) > 0 ||
   Math.max(item.rx_fill_pct || 0, item.tx_fill_pct || 0) >= 10 ||
-  item.state === "CLOSE-WAIT";
+  item.state === "CLOSE-WAIT" ||
+  item.tcp_ca_state === "Recovery" ||
+  item.tcp_ca_state === "Loss";
 /** The Fullest sockets rows and their count, as the old table showed them. */
 export function fullestSockets(r: Resources, busyOnly: boolean) {
   const all = r.sockets?.top || [],
@@ -424,9 +484,19 @@ const fill = (value: number | null | undefined, hint: string) =>
 export function socketCells(item: ResourceSocket) {
   const tcp = item.tcp,
     peer = socketName(item) ?? "";
+  const tcpDetails: string[] = [];
+  if (tcp && !item.listener) {
+    if (item.tcp_ca_state) tcpDetails.push(`CA state ${item.tcp_ca_state}`);
+    if (isNum(tcp.busy_pct)) tcpDetails.push(`busy ${pct(tcp.busy_pct)}`);
+    if (isNum(tcp.last_send_ms))
+      tcpDetails.push(`last send ${duration(tcp.last_send_ms / 1000)} ago`);
+    if (isNum(tcp.last_recv_ms))
+      tcpDetails.push(`last recv ${duration(tcp.last_recv_ms / 1000)} ago`);
+  }
   return {
     label: socketLabel(item),
     peer,
+    counterparty: item.counterparty,
     recvQ: item.listener
       ? `${String(item.rx_queue)} pending`
       : bytes(item.rx_queue),
@@ -456,12 +526,46 @@ export function socketCells(item: ResourceSocket) {
       : "—",
     dropsBad: (item.drops_delta || 0) > 0,
     rtt: tcp && !item.listener ? number(tcp.rtt_ms, 2) + " ms" : "—",
+    tcpHint: tcpDetails.length ? tcpDetails.join(" · ") : undefined,
     retrans: tcp
       ? String(tcp.retrans) +
         ((tcp.retrans_delta || 0) > 0 ? ` (+${String(tcp.retrans_delta)})` : "")
       : "—",
     notes: socketNotes(item),
   };
+}
+
+export interface ProcessIoFact {
+  label: string;
+  value: string;
+  highlight?: boolean;
+}
+/** Process-wide syscall & block I/O breakdown from /proc/PID/io (resources.io). */
+export function processIoFacts(r: Resources): ProcessIoFact[] {
+  const io = r.io;
+  if (!io) return [];
+  const hasExtended =
+    isNum(io.syscr_per_s) ||
+    isNum(io.syscw_per_s) ||
+    isNum(io.rchar_bps) ||
+    isNum(io.wchar_bps) ||
+    isNum(io.cancelled_write_bps);
+  if (!hasExtended) return [];
+  const rate = (value: number | null | undefined) =>
+    isNum(value) ? `${number(value, value < 10 ? 1 : 0)}/s` : "—";
+  return [
+    { label: "Read syscalls (syscr)", value: rate(io.syscr_per_s) },
+    { label: "Write syscalls (syscw)", value: rate(io.syscw_per_s) },
+    { label: "Syscall read (rchar)", value: perSec(io.rchar_bps) },
+    { label: "Syscall write (wchar)", value: perSec(io.wchar_bps) },
+    { label: "Block read", value: perSec(io.read_bps) },
+    { label: "Block write", value: perSec(io.write_bps) },
+    {
+      label: "Cancelled writes",
+      value: perSec(io.cancelled_write_bps),
+      highlight: isNum(io.cancelled_write_bps) && io.cancelled_write_bps > 0,
+    },
+  ];
 }
 export function networkRows(r: Resources, points: readonly ResourcePoint[]) {
   const rows = NET_COUNTERS.flatMap(([key, label, meaning, column]) => {
