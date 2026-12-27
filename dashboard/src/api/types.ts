@@ -67,6 +67,7 @@ export interface LiveResponse {
   resources?: Resources;
   memory?: MemorySummary;
   exit?: ProcessExit | null;
+  pipeline_available?: boolean;
 }
 
 // Read fields only. Sources: Engine::Health/Snapshot, ResourceStore::SampleJson,

@@ -3,7 +3,7 @@ import { getJson } from "./api/client";
 import { parseLive } from "./api/replay";
 import type { PressureScope, TargetsResponse, Thread } from "./api/types";
 import { ErrorBanner } from "./components/ErrorBanner";
-import { SectionTabs } from "./components/SectionTabs";
+import { SectionTabs, sections } from "./components/SectionTabs";
 import { TopBar } from "./components/TopBar";
 import { FleetPage } from "./components/FleetPage";
 import { GraphTime, useGraphTime } from "./hooks/graphTime";
@@ -11,6 +11,7 @@ import { GraphToolbar } from "./components/GraphControls";
 import { GraphInspector } from "./components/GraphInspector";
 import { MemoryMap } from "./components/MemoryMap";
 import { Monitor } from "./components/Monitor";
+import { Pipeline } from "./components/Pipeline";
 import { ProcessExit, ProcessInfo } from "./components/ProcessCards";
 import { Resources, type ResourceRange } from "./components/Resources";
 import { Summary, type ChartWindow } from "./components/Summary";
@@ -184,6 +185,15 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
               }}
             />
             <SectionTabs
+              entries={
+                view?.pipeline_available
+                  ? [
+                      ...sections.slice(0, 2),
+                      { id: "pipeline", label: "Pipeline" },
+                      ...sections.slice(2),
+                    ]
+                  : sections
+              }
               onSelect={(id) => {
                 if (id === "collector-settings") openSettings();
               }}
@@ -267,6 +277,10 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
                 setTimelineSeen(true);
               }}
               past={past}
+            />
+            <Pipeline
+              available={Boolean(view?.pipeline_available)}
+              context={context}
             />
             <Threads
               view={view}

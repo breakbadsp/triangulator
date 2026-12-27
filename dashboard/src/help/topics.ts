@@ -961,6 +961,13 @@ const topics = {
     sourceDetail:
       "With each memory sample (every 30 s by default), the sampler reads fields 10 and 12 of `/proc/PID/stat`: the minor and major faults of the whole process since it started, including threads that have ended. Check it yourself: `ps -o min_flt,maj_flt -p PID`.",
   },
+  pipeline: {
+    title: "Pipeline stages and latency histograms",
+    source:
+      "`/dev/shm/pipemon_<pid>` → sampler (`--enable-pipeline`, `TPIP` UDP) → collector (`/api/pipeline/live`, `/api/pipeline/history`, `/api/pipeline/trace`)",
+    sourceDetail:
+      "When triangulator-sampler starts with `--enable-pipeline`, it reads lock-free SHM stage counters and trace rings for each monitored PID, puts the latencies into histograms of 96 logarithmic buckets, and sends `TPIP` datagrams to the collector. The collector stores one row for each active stage and second in the SQLite day files. A percentile is the middle of its bucket, so it can be up to 13% off; a maximum is exact. The SLA applies to the service time. The number of breaches is a lower bound, because it leaves out the bucket that holds the SLA. The Perfetto file holds the 4 longest spans of each sampler tick.",
+  },
 } as const;
 
 export type HelpTopicId = keyof typeof topics;
