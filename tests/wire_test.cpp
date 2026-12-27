@@ -17,6 +17,7 @@
 
 #include "../common/exit_wire.hpp"
 #include "../common/memory_wire.hpp"
+#include "../common/pipeline_wire.hpp"
 #include "../common/process_wire.hpp"
 #include "../common/resource_wire.hpp"
 #include "../common/target_wire.hpp"
@@ -610,6 +611,99 @@ void TestTargetAnnouncement()
           "limited access is valid");
 }
 
+void TestPipelineRoundTrip()
+{
+  // Schema round-trip
+  pipeline_wire::SchemaPacket schema{};
+  schema.header_ =
+      pipeline_wire::Header{.kind_ = pipeline_wire::PartKind::Schema,
+                            .part_ = 0,
+                            .parts_ = 1,
+                            .session_ = 42,
+                            .sequence_ = 1,
+                            .pid_ = 999,
+                            .monotonic_ns_ = 1000,
+                            .wall_ns_ = 2000,
+                            .interval_ms_ = 200,
+                            .count_ = 1};
+  std::memcpy(schema.pipeline_name_.data(), "oms_host", 8);
+  schema.tsc_hz_ = 3'000'000'000ULL;
+  schema.stage_total_ = 1;
+  schema.stages_[0].stage_id_ = 2;
+  schema.stages_[0].sla_ns_ = 200'000;
+  schema.stages_[0].queue_capacity_ = 4096;
+  std::memcpy(schema.stages_[0].name_.data(), "oms_core", 8);
+  const auto schema_bytes =
+      wire::AsBytes(schema).first(pipeline_wire::SchemaDatagramSize(1));
+  const auto dec_schema = pipeline_wire::DecodeSchema(schema_bytes);
+  Require(dec_schema && dec_schema->header_.session_ == 42 &&
+              pipeline_wire::Text(dec_schema->pipeline_name_) == "oms_host" &&
+              pipeline_wire::Text(dec_schema->stages_[0].name_) == "oms_core",
+          "pipeline schema round trip");
+
+  // StageHist round-trip & bucket percentile monotonicity
+  pipeline_wire::StageHistPacket hist{};
+  hist.header_ =
+      pipeline_wire::Header{.kind_ = pipeline_wire::PartKind::StageHist,
+                            .part_ = 0,
+                            .parts_ = 1,
+                            .session_ = 42,
+                            .sequence_ = 2,
+                            .pid_ = 999,
+                            .monotonic_ns_ = 2000,
+                            .wall_ns_ = 3000,
+                            .interval_ms_ = 200,
+                            .count_ = 1};
+  hist.stage_id_ = 2;
+  hist.enqueued_ = 100;
+  hist.dequeued_ = 98;
+  hist.exited_ = 98;
+  hist.queue_depth_ = 2;
+  hist.max_queue_depth_ = 5;
+  hist.svc_buckets_[pipeline_wire::BucketIndex(1'500)] = 90;
+  hist.svc_buckets_[pipeline_wire::BucketIndex(500'000)] = 8;
+  hist.svc_max_ns_ = 500'000;
+  const auto dec_hist = pipeline_wire::DecodeStageHist(wire::AsBytes(hist));
+  Require(dec_hist && dec_hist->stage_id_ == 2 && dec_hist->exited_ == 98,
+          "pipeline stage hist round trip");
+  const auto p50 = pipeline_wire::PercentileFromBuckets(
+      dec_hist->svc_buckets_, dec_hist->svc_max_ns_, 50.0);
+  const auto p99 = pipeline_wire::PercentileFromBuckets(
+      dec_hist->svc_buckets_, dec_hist->svc_max_ns_, 99.0);
+  Require(p50 >= 1'000 && p50 <= 2'000 && p99 >= 400'000 && p99 <= 500'000,
+          "pipeline histogram percentiles");
+
+  // TailSpans round-trip & rejection of bad magic/size
+  pipeline_wire::TailSpansPacket tail{};
+  tail.header_ =
+      pipeline_wire::Header{.kind_ = pipeline_wire::PartKind::TailSpans,
+                            .part_ = 0,
+                            .parts_ = 1,
+                            .session_ = 42,
+                            .sequence_ = 2,
+                            .pid_ = 999,
+                            .monotonic_ns_ = 2000,
+                            .wall_ns_ = 3000,
+                            .interval_ms_ = 200,
+                            .count_ = 1};
+  tail.spans_[0] = pipeline_wire::TailSpan{.msg_id_ = 777,
+                                           .enqueue_ns_ = 1000,
+                                           .dequeue_ns_ = 2000,
+                                           .exit_ns_ = 52000,
+                                           .wait_ns_ = 1000,
+                                           .svc_ns_ = 50000,
+                                           .tid_ = 1234,
+                                           .stage_id_ = 2,
+                                           .flags_ = 2};
+  const auto tail_bytes =
+      wire::AsBytes(tail).first(pipeline_wire::TailSpansDatagramSize(1));
+  const auto dec_tail = pipeline_wire::DecodeTailSpans(tail_bytes);
+  Require(dec_tail && dec_tail->spans_[0].msg_id_ == 777,
+          "pipeline tail spans round trip");
+  Require(!pipeline_wire::DecodeHeader(tail_bytes.first(10)),
+          "short pipeline header rejected");
+}
+
 }  // namespace
 
 int main()
@@ -626,6 +720,7 @@ int main()
     TestMemoryRoundTrip();
     TestProcessRoundTrip();
     TestExitReportRoundTrip();
+    TestPipelineRoundTrip();
     std::puts(
         "wire tests passed (thread, resource, memory-map, process-identity and "
         "exit-report round trips, rejection)");
