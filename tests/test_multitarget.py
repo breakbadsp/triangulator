@@ -334,6 +334,9 @@ class MultiTargetCollectorTests(CollectorCase):
         with urllib.request.urlopen(self.base + "/?target=host-a/missing", timeout=2) as page:
             self.assertEqual(page.status, 200)
             self.assertIn(b"<html", page.read(2000).lower())
+        # That page also shows the version, which make wrote to this file.
+        self.assertEqual(self.fetch("/api/version?target=host-a/missing"),
+                         {"version": (ROOT / "build/version").read_text().strip()})
         self.assertIn("targets", self.fetch("/api/targets?target=host-a/missing"))
         self.send(announce(303, "orders", pid=789))
         self.send(tick(303, pid=789))

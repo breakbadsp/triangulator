@@ -88,7 +88,9 @@ test.each(["/", "/?target=host%2Fworker"])(
       expect(
         fetchMock.mock.calls.every(
           (call) =>
-            call[0] === "/api/fleet" || call[0] === "/api/targets/control",
+            call[0] === "/api/fleet" ||
+            call[0] === "/api/targets/control" ||
+            call[0] === "/api/version",
         ),
       ).toBe(true);
     }
@@ -443,7 +445,7 @@ test.each(["table", "map"])(
       if (url.startsWith("/api/history"))
         return Promise.resolve(Response.json({ rows: [], truncated: false }));
       // Only /api/live answers count as polls.
-      if (url.startsWith("/api/watches"))
+      if (url.startsWith("/api/watches") || url.startsWith("/api/version"))
         return Promise.resolve(Response.json({}, { status: 404 }));
       liveCalls++;
       return Promise.resolve(

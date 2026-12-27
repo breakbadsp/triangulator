@@ -34,6 +34,7 @@
 #include "shared_state.hpp"
 #include "storage.hpp"
 #include "target_control.hpp"
+#include "version.hpp"
 #include "watch.hpp"
 
 namespace triangulator::collector
@@ -573,13 +574,13 @@ class DashboardServer
     }
     const auto target_key = QueryValue(p_request.query_, "target");
     const auto target = state_.Select(target_key.value_or(""));
-    // The dashboard document and the target list must load even when the
-    // selected target is gone, so the page can offer a way out. Only the
-    // endpoints that read one target's data reject an unknown target.
-    const bool reads_target = p_request.path_ != "/" &&
-                              p_request.path_ != "/api/targets" &&
-                              p_request.path_ != "/api/fleet" &&
-                              p_request.path_ != "/api/targets/control";
+    // The dashboard document, its version and the target list must load even
+    // when the selected target is gone, so the page can offer a way out. Only
+    // the endpoints that read one target's data reject an unknown target.
+    const bool reads_target =
+        p_request.path_ != "/" && p_request.path_ != "/api/version" &&
+        p_request.path_ != "/api/targets" && p_request.path_ != "/api/fleet" &&
+        p_request.path_ != "/api/targets/control";
     if (reads_target && target_key && !target)
     {
       RespondJson(p_response, 404, JsonObject{{"error", "unknown target"}});
@@ -600,6 +601,10 @@ class DashboardServer
       {
         p_response.set_header("Content-Encoding", "gzip");
       }
+    }
+    else if (p_request.path_ == "/api/version")
+    {
+      RespondJson(p_response, 200, JsonObject{{"version", BuildVersion()}});
     }
     else if (p_request.path_ == "/api/live")
     {

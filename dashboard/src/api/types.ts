@@ -5,6 +5,10 @@ export interface TargetsResponse {
   capacity_drops?: number;
   max_targets?: number;
 }
+/** The version of the collector, which also contains this page. */
+export interface VersionResponse {
+  version: string;
+}
 /** The target list and each target's live view, from one publication. */
 export interface FleetResponse {
   list: TargetsResponse;
