@@ -2584,6 +2584,53 @@ void TestResourceRatesAndSockets()
   Require(rows[0].cgroup_.View() == "/app.slice", "cgroup path is stored");
 }
 
+// A lost sample can hide that the sampler's TCP data moved in time, so the
+// limited share is unknown over the gap, live and stored. Counts stay.
+void TestLimitedShareOverLostSample()
+{
+  RowCollector sink;
+  ResourceMonitor monitor{sink};
+  const auto accept = [&](std::uint32_t p_sequence, std::uint64_t p_limited_us)
+  {
+    auto socket = TcpSocket(5, 950);
+    socket.rwnd_limited_us_ = p_limited_us;
+    socket.total_retrans_ = p_sequence;
+    monitor.Accept(
+        Summary(ResourceHeader(p_sequence, 2), GrowingValues(p_sequence)), 1);
+    monitor.Accept(
+        Sockets(ResourceHeader(p_sequence, 2), std::span{&socket, 1}), 1);
+    monitor.Drain(1, true);
+  };
+  const auto live = [&](std::string_view p_field)
+  {
+    const auto snapshot = monitor.Snapshot(1);
+    return ResourceField(ResourceField(snapshot, "sockets.top").AsArray()[0],
+                         p_field);
+  };
+  const auto stored = [&]
+  {
+    const auto parsed =
+        ParseJson(std::string{sink.resource_.back().sockets_.View()});
+    Require(parsed && parsed->AsArray().size() == 1, "socket is stored");
+    return Field(parsed->AsArray()[0], "rwnd_limited_pct");
+  };
+  accept(0, 0);
+  accept(1, 2'500'000);
+  RequireNear(live("tcp.rwnd_limited_pct").AsNumber(), 50, "live share");
+  RequireNear(stored().AsNumber(), 50, "stored share");
+  accept(3, 7'500'000);  // sequence 2 is lost
+  Require(live("tcp.rwnd_limited_pct").IsNull() &&
+              live("tcp.sndbuf_limited_pct").IsNull() &&
+              live("tcp.busy_pct").IsNull() && stored().IsNull(),
+          "no limited share over a lost sample");
+  Require(live("tcp.retrans_delta").AsInt() == 2,
+          "counts over a lost sample stay");
+  accept(4, 10'000'000);
+  RequireNear(live("tcp.rwnd_limited_pct").AsNumber(), 50,
+              "the share returns with the next sample");
+  RequireNear(stored().AsNumber(), 50, "the stored share returns too");
+}
+
 void TestResourceResetsLossAndOrder()
 {
   RowCollector sink;
@@ -4118,6 +4165,7 @@ int main()
     TestWatchDirectorySync();
     TestStorageReportsErrors();
     TestResourceRatesAndSockets();
+    TestLimitedShareOverLostSample();
     TestResourceStretchedInterval();
     TestResourceResetsLossAndOrder();
     TestResourceRetiredSessions();
