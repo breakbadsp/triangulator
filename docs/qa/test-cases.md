@@ -10,6 +10,7 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-167 | NOT_RUN | - | - | - |
 | QA-166 | NOT_RUN | - | - | - |
 | QA-165 | NOT_RUN | - | - | - |
 | QA-164 | NOT_RUN | - | - | - |
@@ -1060,3 +1061,10 @@
 - Driver: judged
 - Test: After running load against an instrumented target, switch the Pipeline section to History (5m / 15m / 1h), select different stages, and click **Download Perfetto JSON**.
 - Expected: Historical views merge stored SQLite histogram buckets across the selected range, plot the stage latency trend, and downloading Perfetto JSON returns a valid Chrome Trace JSON document that opens in Perfetto with `queue_wait` and `service` slices. Messages that overlap in a stage all show.
+
+## QA-167: Version and Help in the top bar
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Start an installed collector whose version is known. Open the Targets page and a target dashboard, in both themes, at 390 and 1440 px. Open Help with the pointer and with the keyboard, then close it with Close and with Escape. Try each listed shortcut.
+- Expected: Both pages show the collector's version beside a Help button, and Help shows the same version. The top bar does not overlap or scroll sideways. Closing Help returns focus to its button. Each listed shortcut works.

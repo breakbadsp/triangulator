@@ -81,7 +81,7 @@ SQLITE_HEADER := $(dir $(SQLITE_SOURCE))sqlite3.h
 COLLECTOR_LIBS := $(SQLITE_OBJECT) -lm -pthread
 endif
 CPP_SOURCES := examples/buggy-workload/buggy_workload.cpp tests/benchmark_target.cpp tests/benchmark_victim.cpp tests/benchmark_sampling.cpp tests/benchmark_parse_stat.cpp tests/benchmark_parse_number.cpp tests/benchmark_aux_parsing.cpp tests/skip_differential.cpp tests/runtime_threads.hpp $(COMMON_HEADERS) sampler/main.cpp $(SAMPLER_HEADERS) tests/sampler_test.cpp tests/allocation_test.cpp \
-	collector/main.cpp $(COLLECTOR_HEADERS) tests/collector_test.cpp tests/collector_allocation_test.cpp \
+	collector/main.cpp collector/version.cpp $(COLLECTOR_HEADERS) tests/collector_test.cpp tests/collector_allocation_test.cpp \
 	tests/wire_test.cpp tests/pipeline_test.cpp sdk/pipemon.hpp tests/http_server_test.cpp
 
 .PHONY: all check check-asan check-tsan check-sanitizers clean format format-check release scout sqlite-amalgamation dashboard-check FORCE
@@ -106,15 +106,18 @@ build/compile_options: FORCE | build
 	@$(file >$@,$(COMPILE_OPTIONS)) true
 endif
 
-# The sampler logs this version at startup. Only the sampler object uses it, so
-# a new commit recompiles that one file and changes neither option file above.
+# The sampler logs this version at startup, and the dashboard shows the one of the
+# collector. A new commit recompiles the sampler object and the small
+# build/collector-version.o, relinks both programs, and changes neither option
+# file above. No object may be named build/version.o: make would link build/version
+# from it with a built-in rule.
 # Without git, or outside a repository, it is "unknown".
-ifndef SAMPLER_VERSION
-SAMPLER_VERSION := $(shell git describe --always --dirty 2>/dev/null || echo unknown)
+ifndef BUILD_VERSION
+BUILD_VERSION := $(shell git describe --always --dirty 2>/dev/null || echo unknown)
 endif
-ifneq ($(file <build/sampler_version),$(SAMPLER_VERSION))
-build/sampler_version: FORCE | build
-	@$(file >$@,$(SAMPLER_VERSION)) true
+ifneq ($(file <build/version),$(BUILD_VERSION))
+build/version: FORCE | build
+	@$(file >$@,$(BUILD_VERSION)) true
 endif
 
 # SQLite has its own compiler flags. C++ and link changes do not rebuild it.
@@ -160,9 +163,9 @@ endif
 	done
 	@rm -f build/release_segments.tmp build/release_dynamic.tmp
 
-build/triangulator-sampler.o: sampler/main.cpp $(SAMPLER_HEADERS) $(COMMON_HEADERS) build/compiler_ok build/sampler_version Makefile
+build/triangulator-sampler.o: sampler/main.cpp $(SAMPLER_HEADERS) $(COMMON_HEADERS) build/compiler_ok build/version Makefile
 	mkdir -p build
-	$(COMPILER_CACHE) $(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SAMPLER_LDFLAGS) -DTRIANGULATOR_VERSION='"$(SAMPLER_VERSION)"' -std=c++23 -pthread $(LDFLAGS) -c $< -o $@
+	$(COMPILER_CACHE) $(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SAMPLER_LDFLAGS) -DTRIANGULATOR_VERSION='"$(BUILD_VERSION)"' -std=c++23 -pthread $(LDFLAGS) -c $< -o $@
 
 build/triangulator-sampler: build/triangulator-sampler.o build/compiler_ok Makefile build/build_options
 	mkdir -p build
@@ -202,9 +205,13 @@ build/triangulator-collector.o: collector/main.cpp $(COLLECTOR_HEADERS) $(HTTPLI
 	mkdir -p build
 	$(COMPILER_CACHE) $(CXX) $(CPPFLAGS) $(HTTPLIB_FLAGS) $(CXXFLAGS) -Ibuild $(RUNTIME_LDFLAGS) -std=c++23 -pthread $(LDFLAGS) -c $< -o $@
 
-build/triangulator-collector: build/triangulator-collector.o $(SQLITE_OBJECT) build/compiler_ok Makefile build/build_options
+build/collector-version.o: collector/version.cpp collector/version.hpp build/compiler_ok build/version Makefile
 	mkdir -p build
-	$(CXX) $(CPPFLAGS) -Ibuild $(CXXFLAGS) -std=c++23 $< $(LDFLAGS) $(RUNTIME_LDFLAGS) $(LDLIBS) $(COLLECTOR_LIBS) -o $@
+	$(COMPILER_CACHE) $(CXX) $(CPPFLAGS) $(CXXFLAGS) $(RUNTIME_LDFLAGS) -DTRIANGULATOR_VERSION='"$(BUILD_VERSION)"' -std=c++23 -pthread $(LDFLAGS) -c $< -o $@
+
+build/triangulator-collector: build/triangulator-collector.o build/collector-version.o $(SQLITE_OBJECT) build/compiler_ok Makefile build/build_options
+	mkdir -p build
+	$(CXX) $(CPPFLAGS) -Ibuild $(CXXFLAGS) -std=c++23 $< build/collector-version.o $(LDFLAGS) $(RUNTIME_LDFLAGS) $(LDLIBS) $(COLLECTOR_LIBS) -o $@
 
 build/sampler-test.o: tests/sampler_test.cpp $(SAMPLER_HEADERS) $(COMMON_HEADERS) build/compiler_ok Makefile
 	mkdir -p build
@@ -372,8 +379,8 @@ build/buggy-workload: build/buggy-workload.o build/compiler_ok Makefile build/bu
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++23 $< $(LDFLAGS) $(LDLIBS) -pthread -o $@
 
 # Isolated full-path capacity build. Never shipped by all or release.
-build/triangulator-sampler-capacity: sampler/main.cpp $(SAMPLER_HEADERS) $(COMMON_HEADERS) build/compiler_ok build/sampler_version Makefile build/build_options
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DTRIANGULATOR_CAPACITY_BENCHMARK -DTRIANGULATOR_VERSION='"$(SAMPLER_VERSION)"' -std=c++23 $< $(LDFLAGS) $(SAMPLER_LDFLAGS) $(LDLIBS) -o $@
+build/triangulator-sampler-capacity: sampler/main.cpp $(SAMPLER_HEADERS) $(COMMON_HEADERS) build/compiler_ok build/version Makefile build/build_options
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DTRIANGULATOR_CAPACITY_BENCHMARK -DTRIANGULATOR_VERSION='"$(BUILD_VERSION)"' -std=c++23 $< $(LDFLAGS) $(SAMPLER_LDFLAGS) $(LDLIBS) -o $@
 
 .PHONY: benchmark-capacity
 benchmark-capacity: build/triangulator-sampler-capacity build/benchmark-target

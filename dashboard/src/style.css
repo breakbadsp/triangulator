@@ -334,6 +334,36 @@ button.primary {
   min-height: 36px;
   background: var(--surface-2);
 }
+.app-help {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.app-help > button {
+  min-height: 36px;
+}
+#app-version {
+  color: var(--muted);
+  font-size: 12px;
+}
+.app-help-dialog {
+  font-size: 14px;
+}
+.app-help-dialog h3 {
+  margin-top: 16px;
+  font-size: 14px;
+}
+.app-help-dialog ul {
+  margin: 8px 0 0;
+  padding-left: 20px;
+}
+.app-help-dialog li + li {
+  margin-top: 6px;
+}
+.app-help-dialog .dialog-actions {
+  margin-top: 16px;
+}
 .target strong {
   font-size: 14px;
 }

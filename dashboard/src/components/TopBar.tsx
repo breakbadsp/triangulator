@@ -7,6 +7,7 @@ import type { Page } from "../page";
 
 import { backHref } from "../lib/fleet";
 import { viewTargetName } from "../lib/target";
+import { AppHelp } from "./AppHelp";
 import { SiliconDieLogo } from "./SiliconDieLogo";
 
 type Theme = "auto" | "light" | "dark";
@@ -212,6 +213,7 @@ export function TopBar({
           <option value="dark">Dark</option>
         </select>
       </span>
+      <AppHelp />
     </div>
   );
 }

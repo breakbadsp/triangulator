@@ -24,5 +24,6 @@ cd /work
 source .github/scripts/compiler-cache.sh
 trap '[[ -z ${COMPILER_CACHE:-} ]] || "$COMPILER_CACHE" --show-log-stats' EXIT
 make sqlite-amalgamation
-make -j2 release SQLITE_SOURCE=build/sqlite/sqlite3.c
+# This image has no git, so the programs would report an unknown version.
+make -j2 release SQLITE_SOURCE=build/sqlite/sqlite3.c BUILD_VERSION="$version"
 scripts/package.sh "$version" "el$el-$(uname -m)" /dist
