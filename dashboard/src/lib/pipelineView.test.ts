@@ -219,6 +219,16 @@ describe("a moment", () => {
     expect(half.moments[0]?.overlaps[0]?.share).toBeCloseTo(0.5);
     expect(half.common).toBeNull();
   });
+  it("tells brief background work from none, and a cut list from a full one", () => {
+    const beside = (at: number, work: number, truncated = false) =>
+      view([point(3, 20, 100 * MS)], {
+        ...spans(span(3, "1", 300, 0, 100), span(9, "s", at, 0, work)),
+        truncated,
+      }).moments[0];
+    expect(beside(350, 5)).toMatchObject({ overlaps: [], brief: true });
+    expect(beside(600, 5)).toMatchObject({ brief: false, complete: true });
+    expect(beside(600, 5, true)).toMatchObject({ complete: false });
+  });
   it("has none when no message of that time is stored", () => {
     expect(view([point(3, 20, 100 * MS)]).moments).toEqual([null]);
   });
@@ -278,6 +288,15 @@ describe("the headline", () => {
       title:
         "Stuck now: log has finished nothing for 3 s, with 55 messages in its queue",
     });
+    // The process ended while it was stuck: that is not "now".
+    const ended = [held(97), held(98), held(99)];
+    expect(pipelineHeadline(view(ended))).toMatchObject({
+      level: "warning",
+      title: expect.stringMatching(
+        /^log was stuck when the data ended at .*: it had finished nothing for 3 s/,
+      ) as string,
+      volume: expect.stringMatching(/ No messages since /) as string,
+    });
     // A past range has no "now".
     expect(pipelineHeadline(view(series, spans(), false)).level).toBe(
       "warning",
@@ -289,7 +308,7 @@ describe("the headline", () => {
     expect(pipelineHeadline(view(old, spans(), false)).volume).not.toMatch(
       /since/,
     );
-    const fresh = [point(3, 292, 1 * MS)];
+    const fresh = [point(3, 294, 1 * MS)];
     expect(pipelineHeadline(view(fresh)).volume).not.toMatch(/since/);
   });
   it("does not call a stage stuck that others have passed", () => {

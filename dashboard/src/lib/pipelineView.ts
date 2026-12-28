@@ -262,6 +262,10 @@ export interface Moment {
     /** The share of the slow part in which the background work ran. */
     readonly share: number;
   }[];
+  /** Background work that ran for a smaller share of the slow part. */
+  readonly brief: boolean;
+  /** False when the reply left out shorter messages. */
+  readonly complete: boolean;
 }
 
 const BARS_PER_STAGE = 5;
@@ -318,13 +322,16 @@ export function buildMoment(
     const share =
       (Math.min(slow.end, bar.end_ns) - Math.max(slow.start, bar.start_ns)) /
       length;
-    return share >= NOTABLE_SHARE ? [{ stage: row.stage, bar, share }] : [];
+    return share > 0 ? [{ stage: row.stage, bar, share }] : [];
   });
+  const notable = overlaps.filter(({ share }) => share >= NOTABLE_SHARE);
   return {
     anchor,
     slow,
     ...window,
-    overlaps: overlaps.sort((a, b) => b.share - a.share),
+    overlaps: notable.sort((a, b) => b.share - a.share),
+    brief: overlaps.length > notable.length,
+    complete: !spans.truncated,
     rows: rows.flatMap((row) => {
       const own = bars
         .filter(

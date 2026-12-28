@@ -41,7 +41,7 @@ function commonOf(view: PipelineView): string | null {
   const known = moments.filter((moment) => moment !== null).length;
   const share =
     common.count < known
-      ? `${String(common.count)} of ${String(known)}`
+      ? `${view.allSpans ? "" : "at least "}${String(common.count)} of ${String(known)}`
       : known === 2
         ? "both"
         : `all ${String(known)}`;
@@ -64,13 +64,23 @@ export function pipelineHeadline(view: PipelineView): Headline {
       : "");
   const pattern =
     [placesOf(stalls), commonOf(view)].filter(Boolean).join(" ") || null;
-  if (stuck)
-    return {
-      level: "critical",
-      title: `Stuck now: ${stuck.stage.name} has finished nothing for ${String(stuck.seconds)} s${stuck.queue > 0 ? `, with ${count(stuck.queue, "message")} in its queue` : ""}`,
-      pattern,
-      volume,
-    };
+  if (stuck) {
+    const held = `finished nothing for ${String(stuck.seconds)} s${stuck.queue > 0 ? `, with ${count(stuck.queue, "message")} in its queue` : ""}`;
+    // The process or the sampler has ended since: nothing is known about now.
+    return quietSince === null
+      ? {
+          level: "critical",
+          title: `Stuck now: ${stuck.stage.name} has ${held}`,
+          pattern,
+          volume,
+        }
+      : {
+          level: "warning",
+          title: `${stuck.stage.name} was stuck when the data ended at ${clock(quietSince)}: it had ${held}`,
+          pattern,
+          volume: volume + notes,
+        };
+  }
   const worst = worstStall(stalls);
   if (worst && last && allowanceNs !== null) {
     const delayed = Math.max(

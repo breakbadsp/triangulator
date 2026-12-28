@@ -132,7 +132,13 @@ function Story({
       ))}
       {overlaps.length === 0 &&
         view.rows.some((row) => row.kind === "background") && (
-          <li>No background work is stored for that time.</li>
+          <li>
+            {moment.brief
+              ? "Background work ran for under 10% of it."
+              : moment.complete
+                ? "No background work is stored for that time."
+                : "That time has too many messages to list, so background work can be missing here."}
+          </li>
         )}
     </ul>
   );
@@ -256,13 +262,15 @@ export function PipelineMoment({
   readonly at: Interval;
   /** The second to name: that of the longest delay. */
   readonly time: number;
-  readonly moment: Moment | "loading" | null;
+  readonly moment: Moment | "loading" | "error" | null;
 }) {
   return (
     <section className="pl-moment" aria-label={`Moment at ${clock(time)}`}>
       <h3>What happened at {clock(time)}</h3>
       {moment === "loading" ? (
         <p className="pl-note">Loading the messages of this moment…</p>
+      ) : moment === "error" ? (
+        <p className="pl-note">Cannot read the messages of this moment.</p>
       ) : moment === null ? (
         <p className="pl-note">
           No single messages are stored for this moment. Only the longest of

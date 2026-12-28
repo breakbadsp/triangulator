@@ -59,7 +59,8 @@ const SPANS = {
   ],
 };
 
-let replies: { history: unknown; spans: unknown };
+/** `around` is the reply for one moment. Null makes that read fail. */
+let replies: { history: unknown; spans: unknown; around?: unknown };
 const asked: URL[] = [];
 
 function Page({ available = true }: { readonly available?: boolean }) {
@@ -91,9 +92,15 @@ describe("Pipeline", () => {
     vi.stubGlobal("fetch", (path: string) => {
       const url = new URL(path, "http://test");
       asked.push(url);
+      const ask = url.searchParams;
+      const one = Number(ask.get("end")) - Number(ask.get("start")) < 60;
+      if (one && replies.around === null)
+        return Promise.reject(new Error("offline"));
       const body = url.pathname.endsWith("/history")
         ? replies.history
-        : replies.spans;
+        : one && replies.around
+          ? replies.around
+          : replies.spans;
       return Promise.resolve(new Response(JSON.stringify(body)));
     });
   });
@@ -201,13 +208,39 @@ describe("Pipeline", () => {
   });
 
   it("reads the stall again when the range has too many messages", async () => {
+    // The reply for the range leaves out the short work beside the stall.
+    const [stalled] = SPANS.spans;
+    replies.spans = { ...SPANS, truncated: true, spans: [stalled] };
+    replies.around = SPANS;
+    render(<Page />);
+    expect(
+      await screen.findByText(/ran during all of it/, { selector: "li" }),
+    ).toBeDefined();
+    const { searchParams } = asked.at(-1) ?? new URL("http://test");
+    // From 2 s and the length of the stall before it, to 2 s after it.
+    expect(Number(searchParams.get("start"))).toBeCloseTo(NOW - 102.126);
+    expect(Number(searchParams.get("end"))).toBe(NOW - 97);
+  });
+
+  it("claims nothing about background work when the second list is cut too", async () => {
+    replies.spans = { ...SPANS, truncated: true, spans: [SPANS.spans[0]] };
+    replies.around = replies.spans;
+    render(<Page />);
+    expect(await screen.findByText(/can be missing here/)).toBeDefined();
+    expect(screen.queryByText(/No background work/)).toBeNull();
+  });
+
+  it("keeps the messages it has when the second read fails", async () => {
     replies.spans = { ...SPANS, truncated: true };
+    replies.around = null;
     render(<Page />);
     await screen.findByRole("slider");
     await vi.waitFor(() => {
-      const last = asked.at(-1)?.searchParams;
-      expect(Number(last?.get("end")) - Number(last?.get("start"))).toBe(5);
+      expect(asked).toHaveLength(3);
     });
+    await Promise.resolve();
+    expect(screen.getByTitle(/^Message 31178/)).toBeDefined();
+    expect(screen.queryByText(/No single messages/)).toBeNull();
   });
 
   it("lists the longest stalls first and the others on request", async () => {

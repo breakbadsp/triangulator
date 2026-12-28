@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import { getJson } from "../api/client";
 import {
   parsePipelineHistory,
@@ -43,6 +43,8 @@ export type PipelineState =
   | { readonly kind: "ready"; readonly view: PipelineView };
 
 const LEAST_SECS = 300;
+/** Newer data than this is still on its way to the dashboard. */
+const USUAL_LAG_SECS = 8;
 
 /** The stored pipeline data of the time range that all graphs share. */
 export function usePipeline(
@@ -61,6 +63,12 @@ export function usePipeline(
   const step = Math.max(2, Math.ceil((range.end - range.start) / 120));
   const end = live ? Math.ceil(range.end / step) * step : range.end;
   const start = live ? Math.floor(range.start / step) * step : range.start;
+  // The end above can be a step in the future. What the page says about "now"
+  // goes by the time of the read.
+  const newest = useRef(range.end);
+  useLayoutEffect(() => {
+    newest.current = range.end;
+  }, [range.end]);
   const load = useCallback(
     async (signal: AbortSignal) => {
       if (!enabled) return null;
@@ -70,7 +78,7 @@ export function usePipeline(
         getJson<unknown>(`/api/pipeline/spans?${query}`, signal),
       ]);
       return {
-        range: { start, end },
+        range: { start, end: Math.min(end, newest.current) },
         history: parsePipelineHistory(history),
         spans: parsePipelineSpans(spans),
       };
@@ -102,8 +110,6 @@ export function pipelineView(
   const stalls = findStalls(rows, allowanceNs, history.bucket_s);
   const last = Math.max(...history.series.map(({ ts }) => ts));
   const quiet = range.end - last - history.bucket_s;
-  // The end of a live range can be a step in the future. See usePipeline.
-  const usual = 8 + (range.end - range.start) / 60;
   const moments = stalls.map((stall) => buildMoment(rows, spans, stall));
   return {
     range,
@@ -116,19 +122,24 @@ export function pipelineView(
     common: commonOverlap(moments),
     stuck: live ? findStuck(rows, history.bucket_s) : null,
     quietSince:
-      live && Number.isFinite(quiet) && quiet > usual
+      live && Number.isFinite(quiet) && quiet > USUAL_LAG_SECS
         ? last + history.bucket_s
         : null,
   };
 }
 
-/** The stored messages of one moment that is not in the reply for the range. */
+/**
+ * All stored messages around one moment, for one that is not in the reply for
+ * the range, or not with all that ran beside it.
+ */
 export function useMoment(
   view: PipelineView,
-  at: Interval | null,
-): Moment | "loading" | null {
+  at: (Interval & { readonly peak?: { readonly ns: number } }) | null,
+): Moment | "loading" | "error" | null {
   const start = at?.start;
   const end = at?.end;
+  // The slow part can begin long before the second in which it ended.
+  const before = (at?.peak?.ns ?? 0) / 1e9;
   const load = useCallback(
     async (signal: AbortSignal) =>
       start === undefined || end === undefined
@@ -137,18 +148,18 @@ export function useMoment(
             start,
             spans: parsePipelineSpans(
               await getJson<unknown>(
-                `/api/pipeline/spans?start=${String(start - 2)}&end=${String(end + 2)}`,
+                `/api/pipeline/spans?start=${String(start - 2 - before)}&end=${String(end + 2)}`,
                 signal,
               ),
             ),
           },
-    [start, end],
+    [start, end, before],
   );
   const { data, error } = usePoll(load, null);
   const { rows } = view;
   return useMemo(() => {
     if (start === undefined || end === undefined) return null;
-    if (data?.start !== start) return error ? null : "loading";
+    if (data?.start !== start) return error ? "error" : "loading";
     return buildMoment(rows, data.spans, { start, end });
   }, [rows, data, error, start, end]);
 }

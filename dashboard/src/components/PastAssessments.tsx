@@ -4,13 +4,14 @@ import { date } from "../lib/format";
 import type { Episode, Scan } from "../lib/pastAssessments";
 import { Fold } from "./Fold";
 
-export const HISTORY_TYPES: Record<FindingType, string> = {
+/** The stored samples have no pipeline data, so its findings are never here. */
+type PastType = Exclude<FindingType, "pipeline">;
+export const HISTORY_TYPES: Record<PastType, string> = {
   monitor: "Monitoring",
   threads: "Threads & CPU",
   watched: "Watched threads",
   resources: "Resources & network",
   memory: "Memory",
-  pipeline: "Pipeline",
 };
 export const HISTORY_LEVELS = [
   ["critical", "Critical"],
@@ -20,7 +21,7 @@ export const HISTORY_LEVELS = [
 ] as const satisfies readonly (readonly [Level, string])[];
 export interface HistoryFilter {
   levels: ReadonlySet<Level>;
-  type: FindingType | "";
+  type: PastType | "";
 }
 export const initialFilter: HistoryFilter = {
   levels: new Set<Level>(["critical", "serious", "warning"]),
@@ -48,7 +49,7 @@ function when(episode: Episode) {
     episode.count > 1
       ? ` · in ${String(episode.count)} checked recordings`
       : "";
-  return `${date(episode.first)}${end} · ${HISTORY_TYPES[episode.type]}${count}`;
+  return `${date(episode.first)}${end} · ${episode.type === "pipeline" ? "Pipeline" : HISTORY_TYPES[episode.type]}${count}`;
 }
 
 function status(
@@ -143,7 +144,7 @@ export function PastAssessments({
               const value = event.currentTarget.value;
               onFilter({
                 ...filter,
-                type: value in HISTORY_TYPES ? (value as FindingType) : "",
+                type: value in HISTORY_TYPES ? (value as PastType) : "",
               });
             }}
           >

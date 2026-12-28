@@ -47,7 +47,8 @@ function Ready({
   // the stall, but short work that ran beside it can be missing.
   const complete = known && view.allSpans;
   const loaded = useMoment(view, picked && !complete ? picked : null);
-  const moment = complete || (loaded === "loading" && known) ? known : loaded;
+  // Until the full list is here, or when it cannot be read, show the short one.
+  const moment = complete || typeof loaded === "string" ? known : loaded;
   const listed = [...stalls].sort((a, b) => b.peak.ns - a.peak.ns);
   const page = readPage();
   const trace = new URLSearchParams({
@@ -127,7 +128,7 @@ function Ready({
           view={view}
           at={picked}
           time={"peak" in picked ? picked.peak.ts : picked.start}
-          moment={moment ?? null}
+          moment={moment ?? loaded}
         />
       )}
       <PipelineNumbers
