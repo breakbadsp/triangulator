@@ -306,7 +306,7 @@ export function PipelineLanes({
                     <text
                       className="pl-tick"
                       x={x(start) + wide / 2}
-                      y={HEAD + (height - HEAD) / 2 + 4}
+                      y={HEAD + LANE - 10}
                       textAnchor="middle"
                     >
                       no messages
