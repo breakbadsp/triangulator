@@ -222,7 +222,7 @@ class PipelineOptionTests(unittest.TestCase):
 
     def test_reads_the_pipeline_only_with_the_option(self):
         name = f"pipe-{os.getpid()}"
-        target = subprocess.Popen([ROOT / "build/pipeline-test", "--produce", name])
+        target = subprocess.Popen([ROOT / "build/pipemon-producer", name])
         try:
             self.assertIsNone(self.run_sampler(name, target))
             self.assertGreater(self.run_sampler(name, target, "--enable-pipeline"), 100)

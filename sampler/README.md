@@ -102,7 +102,7 @@ collector first. Older collectors count TTGT as an invalid packet.
 ## Pipeline stages of an instrumented process
 
 A process can report the queue wait and the service time of each of its stages.
-C++ code includes [the SDK](../sdk/pipemon.hpp). Start the sampler with
+C++17 and later code includes [the SDK](../sdk/README.md). Start the sampler with
 `--enable-pipeline` to read this data. Without the option, the sampler does no
 work for it. A configuration reload cannot turn it on.
 

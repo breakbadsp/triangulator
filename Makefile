@@ -82,7 +82,7 @@ COLLECTOR_LIBS := $(SQLITE_OBJECT) -lm -pthread
 endif
 CPP_SOURCES := examples/buggy-workload/buggy_workload.cpp tests/benchmark_target.cpp tests/benchmark_victim.cpp tests/benchmark_sampling.cpp tests/benchmark_parse_stat.cpp tests/benchmark_parse_number.cpp tests/benchmark_aux_parsing.cpp tests/skip_differential.cpp tests/runtime_threads.hpp $(COMMON_HEADERS) sampler/main.cpp $(SAMPLER_HEADERS) tests/sampler_test.cpp tests/allocation_test.cpp \
 	collector/main.cpp collector/version.cpp $(COLLECTOR_HEADERS) tests/collector_test.cpp tests/collector_allocation_test.cpp \
-	tests/wire_test.cpp tests/pipeline_test.cpp sdk/pipemon.hpp tests/http_server_test.cpp
+	tests/wire_test.cpp tests/pipeline_test.cpp tests/pipemon_producer.cpp sdk/pipemon.hpp tests/http_server_test.cpp
 
 .PHONY: all check check-asan check-tsan check-sanitizers clean format format-check release scout sqlite-amalgamation dashboard-check FORCE
 all: build/triangulator-sampler build/triangulator-collector
@@ -240,6 +240,13 @@ build/pipeline-test: build/pipeline-test.o build/compiler_ok Makefile build/buil
 	mkdir -p build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++23 $< $(LDFLAGS) $(LDLIBS) -o $@
 
+# C++17, the oldest version that the SDK supports. The first command checks the
+# macros of a build without hooks.
+build/pipemon-producer: tests/pipemon_producer.cpp sdk/pipemon.hpp $(COMMON_HEADERS) build/compiler_ok Makefile build/build_options
+	mkdir -p build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -pthread -DPIPEMON_DISABLED -fsyntax-only $<
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -pthread $< $(LDFLAGS) $(LDLIBS) -o $@
+
 build/wire-test.o: tests/wire_test.cpp $(COMMON_HEADERS) build/compiler_ok Makefile
 	mkdir -p build
 	$(COMPILER_CACHE) $(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++23 -pthread $(LDFLAGS) -c $< -o $@
@@ -283,7 +290,7 @@ dashboard-check: dashboard/node_modules/.package-lock.json
 scout: dashboard/node_modules/.package-lock.json
 	cd dashboard && npm run build:scout
 
-check: dashboard-check all build/triangulator-sampler-capacity build/buggy-workload build/benchmark-target build/benchmark-victim build/benchmark-sampling build/skip-differential $(CPP_TESTS)
+check: dashboard-check all build/triangulator-sampler-capacity build/buggy-workload build/benchmark-target build/benchmark-victim build/benchmark-sampling build/skip-differential build/pipemon-producer $(CPP_TESTS)
 	python3 tests/run_checks.py $(CPP_TESTS)
 
 check-asan:

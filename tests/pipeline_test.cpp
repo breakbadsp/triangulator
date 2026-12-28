@@ -4,7 +4,6 @@
 #include "../sampler/pipeline.hpp"
 
 #include <sys/mman.h>
-#include <sys/prctl.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -366,35 +365,10 @@ void TestEndAndShutdown(Reader& p_reader)
   Require(p_reader.Tick(Pid()).stages_.empty(), "the segment is gone");
 }
 
-// The target process of PipelineOptionTests in test_sampler_process.py.
-int Produce(const char* p_name)
-{
-  const std::array stages{
-      pipemon_shm::StageDescriptor{.stage_id_ = kFirst, .name_ = "first"}};
-  if (::prctl(PR_SET_NAME, p_name) != 0 ||
-      !PIPE_INIT((pipemon::InitConfig{.stages_ = stages})))
-  {
-    return EXIT_FAILURE;
-  }
-  // Ends by itself if the test cannot stop it.
-  for (std::uint64_t id = 1; id <= 30'000; ++id)
-  {
-    PIPE_ENQUEUE(kFirst, id, 0, 0);
-    PIPE_STAGE_GUARD(guard, kFirst, id, 0, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-  }
-  PIPE_SHUTDOWN();
-  return EXIT_SUCCESS;
-}
-
 }  // namespace
 
-int main(int p_argc, char** p_argv)
+int main()
 {
-  if (p_argc == 3 && std::string_view{p_argv[1]} == "--produce")
-  {
-    return Produce(p_argv[2]);
-  }
   try
   {
     // A segment that a killed process left. PIDs end at 2^22.

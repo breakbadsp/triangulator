@@ -1,11 +1,14 @@
 #pragma once
 
-// Auditable header-only C++20/23 producer SDK for Triangulator pipeline
+// Auditable header-only C++17/20/23 producer SDK for Triangulator pipeline
 // monitoring. Writes cache-line-aligned 32-byte TraceEvents and 64-byte
 // StageCounters into /dev/shm/pipemon_<pid> with zero syscalls, zero locks,
 // and zero heap allocations on the hot path.
 //
 // Compile with -DPIPEMON_DISABLED to strip all instrumentation to ((void)0).
+//
+// The types and functions are the same for each language version, so one
+// program can include this file in C++17 and in C++20 sources.
 //
 // Limits: one Init() for each process. Do not call the hooks in a child of
 // fork(): it shares the rings of its parent.
@@ -18,13 +21,18 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <span>
+#include <iterator>
+#include <type_traits>
+#include <utility>
 
 #include "../common/pipemon_shm.hpp"
 
@@ -40,10 +48,89 @@ using pipemon_shm::StageDescriptor;
 using pipemon_shm::ThreadRing;
 using pipemon_shm::TraceEvent;
 
+// Stages for code without designated initializers. A name longer than 23 bytes
+// is cut.
+//
+// A step of the message. Pass the capacity of the queue in front of it, or 0
+// when it has no queue. The limit is for the work, not for the wait.
+[[nodiscard]] constexpr StageDescriptor MakeStage(
+    std::uint16_t p_stage_id, const char* p_name,
+    std::chrono::nanoseconds p_limit, std::uint32_t p_queue_capacity) noexcept
+{
+  StageDescriptor stage{};
+  stage.stage_id_ = p_stage_id;
+  stage.queue_capacity_ = p_queue_capacity;
+  stage.sla_ns_ = static_cast<std::uint64_t>(p_limit.count());
+  for (std::size_t i = 0;
+       i + 1 < pipemon_shm::kMaxStageNameBytes && p_name[i] != '\0'; ++i)
+  {
+    stage.name_[i] = p_name[i];
+  }
+  return stage;
+}
+
+// A step inside the step p_parent. Its time is also in the time of the parent.
+[[nodiscard]] constexpr StageDescriptor MakePart(
+    std::uint16_t p_stage_id, const StageDescriptor& p_parent,
+    const char* p_name, std::chrono::nanoseconds p_limit) noexcept
+{
+  StageDescriptor part = MakeStage(p_stage_id, p_name, p_limit, 0);
+  part.parent_id_ = p_parent.stage_id_;
+  part.is_substage_ = 1;
+  return part;
+}
+
+// Work that no message waits for in a queue, such as a disk sync. The dashboard
+// shows whether it ran during a slow message.
+[[nodiscard]] constexpr StageDescriptor MakeBackground(
+    std::uint16_t p_stage_id, const char* p_name) noexcept
+{
+  return MakeStage(p_stage_id, p_name, std::chrono::nanoseconds{0}, 0);
+}
+
+// A view of an array, std::array, std::vector or std::span of stages: C++17 has
+// no std::span, and one type for all versions keeps InitConfig the same.
+class StageList final
+{
+ public:
+  constexpr StageList() noexcept = default;
+
+  template <typename Stages,
+            typename = std::enable_if_t<
+                !std::is_same_v<Stages, StageList> &&
+                std::is_convertible_v<
+                    decltype(std::data(std::declval<const Stages&>())),
+                    const StageDescriptor*>>>
+  // NOLINTNEXTLINE(google-explicit-constructor): a view, like std::span.
+  constexpr StageList(const Stages& p_stages) noexcept
+      : data_(std::data(p_stages)), size_(std::size(p_stages))
+  {
+  }
+
+  [[nodiscard]] constexpr const StageDescriptor* begin() const noexcept
+  {
+    return data_;
+  }
+
+  [[nodiscard]] constexpr const StageDescriptor* end() const noexcept
+  {
+    return data_ + size_;
+  }
+
+  [[nodiscard]] constexpr std::size_t size() const noexcept
+  {
+    return size_;
+  }
+
+ private:
+  const StageDescriptor* data_ = nullptr;
+  std::size_t size_ = 0;
+};
+
 struct InitConfig
 {
   const char* pipeline_name_ = "app";
-  std::span<const StageDescriptor> stages_{};
+  StageList stages_{};
   std::uint32_t max_threads_ = 16;
   std::uint32_t ring_capacity_ = 65536;
   Mode initial_mode_ = Mode::FullTrace;
@@ -89,8 +176,9 @@ inline void CalibrateTsc(std::uint32_t p_calib_ms, std::uint64_t& p_tsc_hz,
   std::int64_t m0 = 0;
   std::int64_t m1 = 0;
   sample_pair(c0, m0);
-  timespec req{.tv_sec = static_cast<time_t>(wait_ms / 1000u),
-               .tv_nsec = static_cast<long>((wait_ms % 1000u) * 1'000'000u)};
+  timespec req{};
+  req.tv_sec = static_cast<time_t>(wait_ms / 1000u);
+  req.tv_nsec = static_cast<long>((wait_ms % 1000u) * 1'000'000u);
   ::nanosleep(&req, nullptr);
   sample_pair(c1, m1);
 
@@ -430,10 +518,7 @@ inline void RemoveDeadSegments() noexcept
   hdr->total_shm_bytes_ = static_cast<std::uint32_t>(layout.total_bytes_);
   detail::CopyText(hdr->pipeline_name_, sizeof(hdr->pipeline_name_),
                    p_cfg.pipeline_name_);
-  for (std::size_t i = 0; i < p_cfg.stages_.size(); ++i)
-  {
-    hdr->stages_[i] = p_cfg.stages_[i];
-  }
+  std::copy(p_cfg.stages_.begin(), p_cfg.stages_.end(), hdr->stages_);
   CalibrateTsc(p_cfg.calib_ms_, hdr->tsc_hz_, hdr->epoch_offset_ns_);
   hdr->mode_.store(static_cast<std::uint8_t>(p_cfg.initial_mode_),
                    std::memory_order_relaxed);
@@ -452,8 +537,8 @@ inline void RemoveDeadSegments() noexcept
     ring->state_.store(static_cast<std::uint32_t>(RingState::Free),
                        std::memory_order_relaxed);
   }
-  std::atomic_ref<std::uint64_t>(hdr->magic_)
-      .store(pipemon_shm::kShmMagic, std::memory_order_release);
+  // std::atomic_ref needs C++20. This is the same store.
+  __atomic_store_n(&hdr->magic_, pipemon_shm::kShmMagic, __ATOMIC_RELEASE);
 
   detail::g_max_stages = pipemon_shm::kMaxStages;
   detail::g_max_threads = p_cfg.max_threads_;
@@ -631,6 +716,12 @@ class StageGuard final
   bool active_ = false;
 };
 
+// Without the hooks there is nothing that can fail.
+[[nodiscard]] constexpr bool DisabledInit() noexcept
+{
+  return true;
+}
+
 struct DisabledGuard
 {
   constexpr void Drop(std::uint64_t) const noexcept
@@ -641,7 +732,7 @@ struct DisabledGuard
 }  // namespace triangulator::pipemon
 
 #if defined(PIPEMON_DISABLED)
-#define PIPE_INIT(cfg) ((void)0)
+#define PIPE_INIT(cfg) (::triangulator::pipemon::DisabledInit())
 #define PIPE_SHUTDOWN() ((void)0)
 #define PIPE_SET_MODE(mode) ((void)0)
 #define PIPE_REGISTER_THREAD(name) ((void)0)
