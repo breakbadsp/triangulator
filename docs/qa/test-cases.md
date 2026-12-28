@@ -10,6 +10,7 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-168 | NOT_RUN | - | - | - |
 | QA-167 | NOT_RUN | - | - | - |
 | QA-166 | NOT_RUN | - | - | - |
 | QA-165 | NOT_RUN | - | - | - |
@@ -1048,19 +1049,19 @@
 - Test: Monitor a process with one user-CPU-heavy thread, one kernel-CPU-heavy thread, and threads blocked in known kernel wait symbols (such as `__futex_wait`, `futex_wait_queue`, or `ep_poll`) and unfamiliar `wchan` symbols; also grow the heap and allocate a new anonymous mapping across two memory-map intervals. Inspect the Thread table, Thread details drawer (including stored 5 s history), and Memory map -> Mapping changes (what grew?). Switch between Since baseline and Since previous, click Zoom on a grown mapping, and click Reset baseline.
 - Expected: Thread table, drawer CPU tile, and stored history chart/table show user% and sys% alongside total CPU%. Known `wchan` symbols display concise plain-English explanations beside the raw symbol; unknown symbols show only the raw symbol with no guess. Mapping changes lists grown and added regions sorted largest growth first, zooms to the clicked mapping, and resets cleanly when Reset baseline is clicked.
 
-## QA-165: Opt-in pipeline sampler mode (`--enable-pipeline`) and live histograms
+## QA-165: Pipeline section only with `--enable-pipeline`
 
 - Status: NOT_RUN
 - Driver: judged
-- Test: Start `triangulator-sampler` without `--enable-pipeline` against an instrumented target and verify `/api/pipeline/live` reports `available: false` and no Pipeline section appears on the target page. Restart `triangulator-sampler --enable-pipeline` and send traffic through the target.
-- Expected: With `--enable-pipeline`, the Pipeline section appears with live stage queue gauges, 3-second sticky peak-hold, Little's Law (`L` vs `λW`), split Queue Wait vs. Service Time logarithmic histograms, and the recent slowest spans.
+- Test: Start `triangulator-sampler` without `--enable-pipeline` against an instrumented target and open its page. Restart the sampler with `--enable-pipeline`, open the page before any message, then send traffic through the target.
+- Expected: Without the option the page has no Pipeline section and reads no `/api/pipeline/` path. With it, the section says that the range has no messages and offers 1 hour and 24 hours. With traffic it shows one lane for each stage and the headline "No stalls" with the longest delay.
 
-## QA-166: Historical pipeline histogram merging and Perfetto trace download
+## QA-166: Pipeline stall: what, when, where
 
 - Status: NOT_RUN
 - Driver: judged
-- Test: After running load against an instrumented target, switch the Pipeline section to History (5m / 15m / 1h), select different stages, and click **Download Perfetto JSON**.
-- Expected: Historical views merge stored SQLite histogram buckets across the selected range, plot the stage latency trend, and downloading Perfetto JSON returns a valid Chrome Trace JSON document that opens in Perfetto with `queue_wait` and `service` slices. Messages that overlap in a stage all show.
+- Test: Make one stage of an instrumented target slow for longer than the limits of all stages together, several times, while other work runs in a background stage. Read the page in both themes at 390, 820 and 1440 px. Click a stall, a red bar, and a quiet second. Drag over the lanes. Open the numbers and the Perfetto download.
+- Expected: The Summary has a finding that leads to the section. The headline gives the number of stalls, the worst delay, its stage and its time. The Stalls row has one mark for each stall, and only delays over the dotted line are red. Below, the page names the message, its queue, and work that ran at the same time, and never calls it the cause. A drag zooms all graphs. Stretches without data say "no messages". The download opens in Perfetto. Nothing scrolls sideways except the table of numbers.
 
 ## QA-167: Version and Help in the top bar
 
@@ -1068,3 +1069,10 @@
 - Driver: judged
 - Test: Start an installed collector whose version is known. Open the Targets page and a target dashboard, in both themes, at 390 and 1440 px. Open Help with the pointer and with the keyboard, then close it with Close and with Escape. Try each listed shortcut.
 - Expected: Both pages show the collector's version beside a Help button, and Help shows the same version. The top bar does not overlap or scroll sideways. Closing Help returns focus to its button. Each listed shortcut works.
+
+## QA-168: Pipeline by keyboard, and a stage that is stuck
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Move to the pipeline lanes with Tab. Use Left, Right, Home, End, Page Up and Page Down, also with a screen reader. Then stop one stage of the target while messages wait in its queue.
+- Expected: The selection moves by one time step, or to the stall before or after, and the screen reader reads its time and longest delay. After 3 seconds the headline turns critical, names the stage and its queue, and the Summary shows the same.

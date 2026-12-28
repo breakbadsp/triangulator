@@ -394,6 +394,43 @@ test("the target page shows the last process exit that /api/live reports", async
   ).not.toBeNull();
 });
 
+test.each([
+  [false, /^Stuck now: send/],
+  [true, /^send was stuck when the data ended/],
+])("a stuck stage with a silent sampler (%s)", async (silent, title) => {
+  history.replaceState(null, "", "/?target=host%2Fworker");
+  const reply = (path: string) => {
+    if (path.startsWith("/api/targets")) return targets;
+    if (path.startsWith("/api/pipeline/spans")) return { spans: [] };
+    if (path.startsWith("/api/pipeline/history")) {
+      const end = Number(new URL(path, "http://test").searchParams.get("end"));
+      return {
+        available: true,
+        bucket_s: 1,
+        stages: [{ id: 1, name: "send", sla_ns: 1e6, queue_capacity: 64 }],
+        series: [5, 4, 3].map((ago) => ({
+          ts: end - ago,
+          stage_id: 1,
+          rate_hz: 0,
+          max_queue_depth: 9,
+        })),
+      };
+    }
+    return {
+      ...live,
+      pipeline_available: true,
+      health: { ...live.health, sampler_silent: silent },
+    };
+  };
+  vi.stubGlobal("fetch", (path: string) =>
+    Promise.resolve(Response.json(reply(path))),
+  );
+  render(<App />);
+  expect(
+    await screen.findByRole("heading", { name: title }, { timeout: 2000 }),
+  ).toBeDefined();
+});
+
 // Old test 2950: the thread fragment must not discard the selected target.
 test("a thread URL opens the drawer and closing it keeps the target query", async () => {
   history.replaceState(null, "", "/?target=host%2Fworker#thread=42");

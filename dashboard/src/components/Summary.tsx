@@ -85,6 +85,7 @@ export function Summary({
   memoryHistory = [],
   watchRules = null,
   onInspectGraph,
+  pipeline = null,
   children,
 }: {
   view: LiveResponse | undefined;
@@ -110,6 +111,8 @@ export function Summary({
   onFindingAction?: (action: NonNullable<Finding["action"]>) => void;
   /** Opens a graph in the deep-dive historical analyzer. */
   onInspectGraph?: (descriptor: GraphDescriptor) => void;
+  /** What the pipeline section found, if it needs attention. */
+  pipeline?: Finding | null;
   children?: ReactNode;
 }) {
   const threads = view?.threads ?? [];
@@ -134,6 +137,7 @@ export function Summary({
           pressureScope,
         })
     : null;
+  if (findings && pipeline) findings.push(pipeline);
   const load = processLoadDescriptor();
   const graph = useProcessGraph(load.id, load.title, all);
   const loadPoints = graph.clock ? graph.points : points;

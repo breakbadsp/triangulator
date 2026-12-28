@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <format>
@@ -162,7 +163,8 @@ class Ingest
         else if (auto stored = StorePipeline(
                      pipeline_->IsNewSession(header->session_)
                          ? std::numeric_limits<double>::infinity()
-                         : static_cast<double>(header->wall_ns_) / 1e9 - 1);
+                         : std::floor(static_cast<double>(header->wall_ns_) /
+                                      1e9));
                  !stored)
         {
           return stored;
@@ -198,10 +200,8 @@ class Ingest
             Pin(p_peer);
             const std::size_t count =
                 pipeline_->AcceptTailSpans(*pkt, p_now, span_rows_);
-            // The sampler sends the longest first. All 16 of each tick would
-            // need more space than the histograms.
             for (const auto& span :
-                 std::span{span_rows_}.first(std::min<std::size_t>(count, 4)))
+                 SelectStoredSpans(std::span{span_rows_}.first(count)))
             {
               if (auto saved = storage_.PipelineSpan(span); !saved)
               {
@@ -247,8 +247,10 @@ class Ingest
     return sink_.Status();
   }
 
-  // Stores the pipeline rows that started before p_before. The main loop also
-  // calls this, because a target that ended sends nothing that would.
+  // Stores the pipeline rows that started before p_before. A datagram passes
+  // the start of its second, so a row never covers two: the dashboard would
+  // show the second one as empty. The main loop also calls this, because a
+  // target that ended sends nothing that would.
   [[nodiscard]] SqliteResult StorePipeline(double p_before)
   {
     while (pipeline_ != nullptr)

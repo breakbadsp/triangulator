@@ -12,6 +12,8 @@ import { GraphInspector } from "./components/GraphInspector";
 import { MemoryMap } from "./components/MemoryMap";
 import { Monitor } from "./components/Monitor";
 import { Pipeline } from "./components/Pipeline";
+import { usePipeline } from "./hooks/usePipeline";
+import { pipelineFinding } from "./lib/pipelineText";
 import { ProcessExit, ProcessInfo } from "./components/ProcessCards";
 import { Resources, type ResourceRange } from "./components/Resources";
 import { Summary, type ChartWindow } from "./components/Summary";
@@ -148,7 +150,19 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
       graphs.preset();
     } else graphs.preset(seconds);
   }
+  const pipeline = usePipeline(
+    Boolean(view?.pipeline_available),
+    graphs,
+    mode.kind === "final" ||
+      Boolean(view?.health.sampler_silent || view?.health.target_absent),
+  );
   function findingAction(action: NonNullable<Finding["action"]>) {
+    if (action.section) {
+      document
+        .getElementById(action.section)
+        ?.scrollIntoView({ behavior: "smooth" });
+      return;
+    }
     if (action.tid) {
       const thread = view?.threads.find((item) => item.tid === action.tid);
       if (thread) openThread(thread, session);
@@ -251,6 +265,11 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
               memoryHistory={memory.history}
               watchRules={observation?.watchRules ?? null}
               onInspectGraph={setInspectedGraph}
+              pipeline={
+                pipeline.kind === "ready"
+                  ? pipelineFinding(pipeline.view)
+                  : null
+              }
             >
               {view && (
                 <>
@@ -281,6 +300,7 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
             <Pipeline
               available={Boolean(view?.pipeline_available)}
               context={context}
+              state={pipeline}
             />
             <Threads
               view={view}

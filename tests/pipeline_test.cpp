@@ -152,10 +152,44 @@ void TestSdkRoundTrip(Reader& p_reader)
   Require(Count(stage.wait_buckets_) == 1000 &&
               Count(stage.svc_buckets_) == 1000 && stage.ring_drops_ == 0,
           "one wait and one service time for each message");
-  Require(output.spans_.size() == 16 &&
+  Require(output.spans_.size() == PipelineScratch::kTailPerStage &&
               std::ranges::is_sorted(output.spans_, std::ranges::greater{},
                                      PipelineScratch::SpanTotal),
-          "the 16 longest spans, longest first");
+          "the longest spans of the stage, longest first");
+}
+
+// A stall fills one queue: 40 messages wait 100 ms. The other stage has one
+// span of 1 ms at that moment. The dashboard must know both.
+void TestFullQueueLeavesRoomForOtherStages(Reader& p_reader)
+{
+  const auto base = pipemon_shm::NowTicks() - Micros(300'000);
+  Put(1, base, kFirst, pipemon_shm::EventKind::Dequeue, 80'000);
+  Put(1, base + Micros(1'000), kFirst, pipemon_shm::EventKind::Exit, 80'000);
+  constexpr std::uint64_t kWaiting = 40;
+  for (std::uint64_t i = 0; i < kWaiting; ++i)
+  {
+    Put(0, base + Micros(i), kSecond, pipemon_shm::EventKind::Enqueue,
+        80'001 + i);
+  }
+  for (std::uint64_t i = 0; i < kWaiting; ++i)
+  {
+    const auto at = base + Micros(100'000 + 2 * i);
+    Put(0, at, kSecond, pipemon_shm::EventKind::Dequeue, 80'001 + i);
+    Put(0, at + Micros(1), kSecond, pipemon_shm::EventKind::Exit, 80'001 + i);
+  }
+  const auto spans = p_reader.Tick(Pid()).spans_;
+  const auto of = [&](std::uint16_t p_stage)
+  {
+    return std::ranges::count(spans, p_stage,
+                              &pipeline_wire::TailSpan::stage_id_);
+  };
+  Require(of(kFirst) == 1 && of(kSecond) == PipelineScratch::kTailPerStage,
+          "each stage has its longest spans");
+  // The later messages wait longer: each one starts 1 us after the one before
+  // it and is served 2 us after it.
+  Require(spans.front().msg_id_ == 80'000 + kWaiting &&
+              spans.back().msg_id_ == 80'000,
+          "the longest of the stage, longest first");
 }
 
 // The case that lost 82,659 events of the OMS: more than 512 events in one
@@ -381,6 +415,7 @@ int main(int p_argc, char** p_argv)
             "init removes the segment of a dead process");
     Reader reader;
     TestSdkRoundTrip(reader);
+    TestFullQueueLeavesRoomForOtherStages(reader);
     TestBusyRingAndBacklogOrder(reader);
     TestFreshEventsWait(reader);
     TestPeakDepth(reader);
