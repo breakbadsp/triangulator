@@ -10,6 +10,7 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-169 | NOT_RUN | - | - | - |
 | QA-168 | NOT_RUN | - | - | - |
 | QA-167 | NOT_RUN | - | - | - |
 | QA-166 | NOT_RUN | - | - | - |
@@ -27,9 +28,14 @@
 | QA-154 | FAILED | v0.3.1 el9 x86_64 | [Run](runs/20261225T060003Z-v031-bugbench/index.md) | [Evidence](runs/20261225T060003Z-v031-bugbench/index.md) |
 | QA-153 | NOT_RUN | - | - | - |
 | QA-152 | NOT_RUN | - | - | - |
+| QA-151 | NOT_RUN | - | - | - |
+| QA-150 | NOT_RUN | - | - | - |
+| QA-149 | NOT_RUN | - | - | - |
+| QA-148 | NOT_RUN | - | - | - |
 | QA-147 | NOT_RUN | - | - | - |
 | QA-146 | NOT_RUN | - | - | - |
 | QA-145 | NOT_RUN | - | - | - |
+| QA-144 | NOT_RUN | - | - | - |
 | QA-143 | NOT_RUN | - | - | - |
 | QA-142 | NOT_RUN | - | - | - |
 | QA-141 | NOT_RUN | - | - | - |
@@ -37,6 +43,7 @@
 | QA-124 | NOT_RUN | - | - | - |
 | QA-125 | NOT_RUN | - | - | - |
 | QA-134 | NOT_RUN | - | - | - |
+| QA-135 | NOT_RUN | - | - | - |
 | QA-136 | NOT_RUN | - | - | - |
 | QA-137 | NOT_RUN | - | - | - |
 | QA-138 | NOT_RUN | - | - | - |
@@ -181,7 +188,7 @@
 
 - Driver: scripted
 - Test: From QA-002, try an empty process field, a name with a space, a name of 16 bytes, and a name that is already configured in the Add target dialog. Reload.
-- Expected: Validation rejects both before confirmation. No target or saved configuration changes.
+- Expected: Validation rejects each before confirmation. No target or saved configuration changes.
 
 ## QA-004: Wait for a named process
 
@@ -193,7 +200,7 @@
 
 - Driver: judged
 - Test: With two recorded times available, select a live map window and custom thread-history range. Open a thread, select Previous from Live, step both recordings, open a recorded thread, and return to Live. Preview a Timeline time without release, then select it.
-- Expected: Previous from Live opens the newest recording. Only release or change selects a time. All panels use its session, PID, values, and clock. History presets end at the recording time. Live averages, charts, and Settings actions are unavailable in recorded mode. Return closes the drawer and restores live trends, filters, map window, and valid history inputs.
+- Expected: Previous from Live opens the newest recording. Only release or change selects a time. All panels use its session, PID, values, and clock. History presets end at the recording time. Live averages, live-only charts (unless historical graph loading is requested), and Settings actions are unavailable in recorded mode. Return closes the drawer and restores live trends, filters, map window, and valid history inputs.
 
 ## QA-006: Package upgrade preserves configuration and history
 
@@ -332,9 +339,10 @@
 
 ## QA-029: Summary CPU and memory trends
 
+- Revision: 2
 - Driver: judged
-- Test: Observe RSS growth for two minutes. Select 1/5/15-minute windows, chart help, replay, and Live. Disable memory-map sampling and restart.
-- Expected: Memory trends share the load window and correct binary units. Values agree across sections. Replay hides live trends. Disabled VmSize shows a reason instead of empty axes.
+- Test: Observe RSS growth for two minutes. Select Process load windows (1/5/15 min) and Memory use ranges (15 min/1 h/6 h/24 h), hover chart readouts, open replay, and return to Live. Disable memory-map sampling (`memory_interval_s = 0`) and restart.
+- Expected: Process load uses its 1/5/15-minute window while Memory use shares the 15 min/1 h/6 h/24 h range control with Resources, with correct binary units and values agreeing across sections. Replay hides live trends. Because VmSize comes from resource sampling (`resource_interval_s`), disabling memory-map sampling keeps the VmSize chart updating (see also QA-145).
 
 ## QA-030: Default thread sampling rate and saved settings
 
@@ -346,7 +354,7 @@
 
 - Driver: scripted
 - Test: Install supported sanitizer tools. Run `make -j2 check-sanitizers` from a clean checkout; inspect both logs. Then run `make check` and `make check SANITIZER=thread STATIC=1`.
-- Expected: Address/undefined and thread modes each run five C++ tests plus Python and dashboard tests. Allocation counts are zero. Findings fail the command. Normal checks pass; static sanitizer mode fails before compilation.
+- Expected: Address/undefined and thread modes each run seven C++ tests (`wire-test`, `pipeline-test`, `http-server-test`, `sampler-test`, `allocation-test`, `collector-allocation-test`, `collector-test`) plus Python and dashboard tests. Allocation counts are zero. Findings fail the command. Normal checks pass; static sanitizer mode fails before compilation.
 
 ## QA-032: Named periodic workers match configured wake intervals
 
@@ -369,7 +377,7 @@
 ## QA-035: Watched thread busy loop and rule with no match
 
 - Driver: judged
-- Test: Run cpu-spin. Watch `worker-spin` at 500 ms and absent `gone-` at 200 ms. After ten seconds inspect findings and help. Replace with `misc-` at 1000 ms, then select a process without that thread. Stop it and inspect the final view.
+- Test: Run `examples/buggy-workload` (`build/buggy-workload`) `cpu-spin`. Watch `worker-spin` at 500 ms and absent `gone-` at 200 ms. After ten seconds inspect findings and help. Replace with `misc-` at 1000 ms, then select a process without that thread. Stop it and inspect the final view.
 - Expected: The watched spin gets a serious running-instead-of-sleeping finding without duplicate generic saturation. Unwatched `worker-poll` keeps saturation. Missing rules warn only after threads arrive; on-schedule misc clears the warning. Final views have no unmatched-rule warning.
 
 ## QA-036: Edit, save and reset watched-thread rules in Settings
@@ -380,22 +388,17 @@
 
 ## QA-037: Settings tab read-only states and help coverage
 
+- Revision: 2
 - Driver: judged
-- Test: Inspect every Settings label and control with hover and keyboard help. Keep an unsaved edit while opening replay, returning Live, blocking `/api/watches`, stopping the collector, and exiting/restarting the target.
-- Expected: Replay is read-only and preserves the draft for Live. Missing watches names the endpoint and suggests collector.toml. Failed Save preserves edits and reports connection failure. Recorded mode hides the editor and stops new reads, retries, and writes. A pending read cannot replace its draft. An already-sent write settles only current configuration state. In final mode the editor remains available; match counts use the current collector threads, not the final threads. Final and recorded assessments use sampled wake thresholds. Alert controls stay hidden until the separate alert module and API exist.
+- Test: Open the Settings section info button by pointer and keyboard. Keep an unsaved edit while opening replay, returning Live, blocking `/api/watches`, stopping the collector, and exiting/restarting the target.
+- Expected: Settings has one consolidated section info button (`collsettings` + `watches`); individual labels and controls have no per-control help. Replay is read-only and preserves the draft for Live. Missing watches names the endpoint and suggests collector.toml. Failed Save preserves edits and reports connection failure. Recorded mode hides the editor and stops new reads, retries, and writes. A pending read cannot replace its draft. An already-sent write settles only current configuration state. In final mode the editor remains available; match counts use the current collector threads, not the final threads. Final and recorded assessments use sampled wake thresholds. Dashboard alert controls stay hidden (alerting runs as a separate daemon; see QA-121).
 
 ## QA-038: Timeline and past assessments show a recorded finding
 
+- Revision: 2
 - Driver: judged
-- Test: Record a CPU-spin finding, then recover. Check direct Previous, Next, Timeline preview, keyboard selection, and Live. Select its past-assessment row, inspect its mark, and filter by severity and type. With a live target still sampling, select Analyse, wait at least 30 seconds, then return to Live. Repeat, but return through the Targets overview to the same target.
-- Expected: Recorded assessment, thread, timestamp, and row agree. Stepping selects real recordings. Filters affect rows and marks consistently. The recorded view stays fixed during Analyse. Live resumes current data, and its Summary and thread CPU graphs retain samples from the analysis interval without a navigation gap.
-
-## QA-141: Compact Timeline below Summary
-
-- Tier: Full. Driver: judged. Status: NOT_RUN.
-- Setup: Open a target dashboard with recordings. Remove the `triangulator:fold:timeline` local storage key.
-- Test: Confirm Timeline follows Summary and starts closed. Open it with the pointer, then close and open it with the keyboard. Reload after each choice. Check Previous, Next, recorded-time selection, Live, past-assessment filters, and header help. Repeat at a narrow viewport and with no recordings.
-- Expected: The closed panel shows one compact header. While it stays closed, the page sends no `/api/replay?at=` requests; the first open loads past assessments. The open panel has less spacing and no empty status rows. The saved choice survives reload. All recording controls, history, and help remain usable. No horizontal overflow appears.
+- Test: Record a CPU-spin finding, then recover. Check direct Previous, Next, Timeline preview, keyboard selection, and Live. Select its past-assessment row, inspect its mark, and filter by severity and type. With a live target still sampling, select a recorded moment on Timeline, wait at least 30 seconds, then return to Live. Repeat, but return through the Targets overview to the same target.
+- Expected: Recorded assessment, thread, timestamp, and row agree. Stepping selects real recordings. Filters affect rows and marks consistently. The recorded view stays fixed while inspecting the recording. Live resumes current data, and its Summary and thread CPU graphs retain samples from the analysis interval without a navigation gap.
 
 ## QA-039: Earlier Timeline periods, empty states, and help
 
@@ -427,10 +430,10 @@
 - Test: From QA-047 with recording and two targets, filter and replay in A while B stays live. Change B's selected target.
 - Expected: Search, replay, and target selection remain local to each view.
 
-## QA-049: Shared target set and another viewer's Manage targets
+## QA-049: Shared target set and another viewer's target controls
 
 - Driver: judged
-- Test: With two views, keep A in replay while B adds another target. Return A to Live, then open Manage targets in A.
+- Test: With two views, keep A in replay while B adds another target via Add target on Targets. Return A to Live, then open Targets and Add target in A.
 - Expected: A keeps its selection and recording. Both see the shared target set; loaded controls operate on current configuration.
 
 ## QA-050: New viewer and stored history
@@ -459,9 +462,10 @@
 
 ## QA-054: Assessment first and folded panels
 
+- Revision: 2
 - Driver: judged
 - Test: Clear site storage. Inspect healthy and warning layouts above and below 1050 pixels. Toggle all folded panels by pointer and keyboard, reload, and dismiss an automatically opened warning panel.
-- Expected: Assessment is first and visible. Panels preserve user choices. Unchosen panels open for relevant warnings; manually closed panels stay closed. All headings have help.
+- Expected: Assessment is first and visible. Panels preserve user choices. Unchosen panels open for relevant warnings; manually closed panels stay closed. Major section headings have consolidated source help (folded sub-panels do not have separate help buttons).
 
 ## QA-055: Dashboard appearance and summary layout
 
@@ -510,17 +514,17 @@
 
 ## QA-062: Manage local targets
 
-- Revision: 3
+- Revision: 4
 - Driver: judged
-- Test: On the Targets overview, use Add target and Remove on tiles to add and remove owned PIDs and names. Cancel confirmations; try invalid IDs, duplicate IDs, and removing the last target. Open a metric guide from the dialog below 1200 px, use related topics and Escape, then complete Add target. Check a remote dashboard and a stopped sampler.
-- Expected: Confirmed valid changes affect the shared set, and other open overviews update their Remove buttons on the next poll. Cancellation and invalid input preserve configuration and active targets. Remove on the last target, or on a target that a pattern selects, changes nothing and only then shows the reason. The pattern warning disappears after five seconds and appears again on another click. Remove is absent on remote hosts. The guide remains inside the native dialog; its dialog ancestor stays usable. Escape closes the guide before the dialog. A remote dashboard or stopped sampler shows no error until the user acts.
+- Test: On the Targets overview, use Add target and Remove on tiles to add and remove exact process names. Cancel confirmations; try invalid names, duplicate names, and removing the last target. Open the Source panel from the Add target dialog below 1200 px and press Escape, then complete Add target. Check a remote dashboard and a stopped sampler.
+- Expected: Add target accepts an exact Linux process name (no PID or ID field). Confirmed valid changes affect the shared set, and other open overviews update their Remove buttons on the next poll. Cancellation and invalid input preserve configuration and active targets. Remove on the last target, or on a target that a pattern selects, changes nothing and only then shows the reason. The pattern warning disappears after five seconds and appears again on another click. Remove is absent on remote hosts. The Source panel stays usable inside the native dialog, and Escape closes it before closing the dialog. A remote dashboard or stopped sampler shows no error until the user acts.
 
 ## QA-063: Target access and sampler budget badges
 
-- Revision: 2
+- Revision: 3
 - Driver: judged
-- Test: Observe limited-access and throttled targets. Compare badge CPU, effective rate, and budget with the API. Make an unselected target absent or silent; switch selection. Reduce the list to one selected target, then request an unavailable target. Repeat polls with selector focus. Check help by keyboard in both themes.
-- Expected: Badges distinguish access limits and the shared sampler budget. Attention counts exclude the selected target. A single selected target shows its host and ID. An unavailable selection keeps its selector across polls. Scope remains clear and help does not change selection.
+- Test: Observe limited-access and throttled targets. Compare badge CPU, effective rate, and budget with the API. Make an unselected target absent or silent; switch selection. Reduce the list to one selected target, then request an unavailable target. Repeat polls with selector focus. Check keyboard navigation in both themes.
+- Expected: Badges distinguish access limits and the shared sampler budget (neither badge has a standalone help button under consolidated help). Attention counts exclude the selected target. A single selected target shows its host and ID. An unavailable selection keeps its selector across polls. Scope remains clear and opening section help does not change selection.
 
 ## QA-064: Per-target watch settings and recordings
 
@@ -561,7 +565,7 @@
 ## QA-071: Two or three targets: add, remove, and re-add
 
 - Driver: judged
-- Test: Use local Manage targets with two or three owned processes. Add, remove, and re-add one target while another tab observes a different target.
+- Test: Use Add target and tile Remove on Targets with two or three owned processes. Add, remove, and re-add one target while another tab observes a different target.
 - Expected: Other targets and sessions remain stable. Removed data does not become another target's data. Re-added targets recover correctly.
 
 ## QA-072: Freed target slots and a paused sampler
@@ -603,7 +607,7 @@
 ## QA-078: Collector target capacity with five active processes
 
 - Driver: judged
-- Test: Start five targets with collector `max_targets = 5`. Try a sixth through Manage targets; remove one, then retry.
+- Test: Start five targets with collector `max_targets = 5`. Try adding a sixth through Add target on Targets; remove one, then retry.
 - Expected: Capacity rejection is clear and preserves active targets and configuration. The new target becomes live after a slot is free, without mixed process data.
 
 ## QA-079: Kernel crash message on WSL2
@@ -669,10 +673,10 @@
 
 ## QA-088: Keyboard focus and help on the overview
 
-- Case revision: 2.
+- Case revision: 3.
 - Driver: judged
-- Test: Tab through tiles and their Remove and help buttons. Wait for two polls with focus on each. Press Enter on a tile link. Open the `fleet` and `fleet-tile` help.
-- Expected: Focus is visible and survives polls. Enter opens the target. The dot and target link expose the assessment to assistive technology. Both help topics open and say that tiles do not run the thread churn rule or memory-map layout rules. Tile help describes the minimal face and says that the dot shows assessment, not sampler activity. It directs users to the card or dashboard for process details.
+- Test: Tab through tiles and their Remove buttons, plus the single Targets page info button (`fleet`). Wait for two polls with focus on each. Press Enter on a tile link. Open the `fleet` source help.
+- Expected: Focus is visible and survives polls. Enter opens the target. The dot and target link expose the assessment to assistive technology. Tiles have no help buttons; the page-level `fleet` info button opens and explains the fleet source and overview limits.
 
 ## QA-089: Add a name that several processes have
 
@@ -741,9 +745,10 @@
 
 ## QA-100: Monitor health stays still under the pointer and resets for a new session
 
+- Revision: 2
 - Driver: judged
-- Test: Open Monitor health on a live target. Hold the pointer on the list for 10 s, open the help of Session, then restart the sampler. Stop the sampler for 15 s.
-- Expected: Under the pointer the values do not change; after the pointer leaves they show the latest health. After the sampler restart the list shows the new session and no help card of the old session stays open. With the sampler silent, Sampler reads Silent and the fold opens by itself unless the user closed it before.
+- Test: Open Monitor health on a live target. Hold the pointer on the list for 10 s, open the Monitor section info button (`health`), then restart the sampler. Stop the sampler for 15 s.
+- Expected: Under the pointer the values do not change; after the pointer leaves they show the latest health. After the sampler restart the list shows the new session and no help panel of the old session stays open. With the sampler silent, Sampler reads Silent and the fold opens by itself unless the user closed it before.
 
 ## QA-121: Dashboard hides unavailable alerts
 
@@ -790,41 +795,37 @@
 
 ## QA-128: tri-scout scan incident history
 
-- Status: NOT_RUN
+- Driver: judged
 - Test: Enable scout and run `node build/tri-scout.mjs scan` on the collector host. Record a 30 s CPU saturation incident between two older Timeline sample slots. Restart the scanner during another incident. Inspect `data/scout/incidents.sqlite3`. Set `retention_days = 1` and include an incident older than one day.
 - Expected: The store contains the short incident. Restart keeps one incident with the correct first and last times and sample count. Retention deletes the old incident. The collector day files stay unchanged by scout.
 
 ## QA-129: tri-scout scan switch and optional startup
 
-- Status: NOT_RUN
+- Driver: judged
 - Test: Start a collector package without the scout artifact. Repeat with the artifact and the switch off, then on. Run scan directly with the switch off in a fresh runtime directory. While scan runs, set the switch off. Run `python3 tests/prove_scout.py` after `make all scout`.
 - Expected: An absent artifact causes no scout message. The off switch creates no scout file and direct scan exits 2. The on switch starts one scanner. An edit to off stops it on the next pass. Concurrent scan reads cause no collector write error, and both the recording cursor and resource rows advance.
 
 
 ## QA-130: tri-scout incident questions
 
-- Status: NOT_RUN
 - Driver: judged
 - Test: Enable scout. Run scan on a day with a short recorded CPU incident. Ask Claude Code or Codex, "Was there an issue on that day, and what was it?". Inspect the MCP calls. Request details for a returned incident ID. Repeat with an exact target key, an empty window, and an incident still active at the last scan.
 - Expected: One list_incidents call answers the day question with overlapping incidents, newest first, and start, end or open state, target, kind, severity, summary, and ID. get_incident gives stored rule evidence, first/worst/last observations, and the thread identified by the rule. The answer states unknown coverage, unavailable contributor rankings, and omissions. It does not claim that an empty window proves no issue occurred.
 
 ## QA-131: tri-scout incident query limits and switch
 
-- Status: NOT_RUN
 - Driver: judged
 - Test: Call both incident tools before scan creates a store. Repeat while scan writes, with more than 20 incidents, with large rule evidence, and with invalid window bounds and IDs. Set enabled=false before the next incident call.
 - Expected: A missing store says tri-scout scan has not run and creates no file. Concurrent reads leave scan usable. Each result stays within 16 KiB, lists at most 20 incidents, states completeness, and reports omissions. Invalid inputs give tool errors. The off switch blocks the next call and exits 2. No incident call sends an HTTP request or changes the store.
 
 ## QA-132: tri-scout historical metrics
 
-- Status: NOT_RUN
 - Driver: judged
 - Test: Download the separate release asset. Register it with Claude Code and Codex. Ask for CPU and I/O history, top threads, and a comparison of two windows. Include a restart, a reused TID, missing recordings, invalid rollups, and sampler throttling. Request a thread series using a returned lifetime token. Request n=100 and a small step over a long window. Restart the collector with no sampler running, then ask for the history of a recorded target, including a `default` target whose recordings span a legacy ownership change, and of an unknown key.
 - Expected: The tools use GET requests with target, session, tid, start, and end for history. After the restart, history of a recorded target works before its sampler registers again and includes both sides of the ownership change; an unknown key gives an Unknown target error. Each result is at most 16 KiB, with at most 100 points or 20 ranked threads. Lifetime tokens separate sessions and TID reuse. Invalid rollups do not enter means. The answer states discovery limits, missing samples, truncation, and unknown coverage and throttle history. Compare gives the same four metrics and B minus A.
 
 ## QA-133: tri-scout optional release and history switch
 
-- Status: NOT_RUN
 - Driver: judged
 - Test: Inspect the sampler and collector release archives and the separate tri-scout asset. Run each history tool with invalid bounds, metric, step, n, target, and thread token. Set enabled=false during an MCP session and request history again.
 - Expected: Neither archive contains tri-scout. The separate file runs with Node 24 or later and no node_modules. Invalid inputs give tool errors. The off switch blocks the next call, sends no request, and exits 2.
@@ -843,12 +844,13 @@
 - Test: Clone Triangulator in a disposable user account with no `~/ai`. Run `bash scripts/setup-ai.sh`, then start `/kaizenflow` in Claude Code. Repeat after a new ai-assets `main` commit. Block access to GitHub and re-run setup. Restore access, change a tracked file in `~/ai`, and retry.
 - Expected: Setup clones or fast-forwards `~/ai`, runs `install.sh`, verifies the KaizenFlow command, reviewer, and merge script, and reports the current ai-assets commit. Re-running after an upstream commit updates `~/ai`. Network failure or tracked local edits stop setup with an error while keeping local edits intact.
 
-## QA-136: Assessment verdict help
+## QA-136: Assessment source help
 
+- Revision: 2
 - Status: NOT_RUN
 - Driver: judged
-- Test: Open a target dashboard. Open help on the Assessment verdict badge by pointer, keyboard, and touch. Open its guide.
-- Expected: The help names red as Critical and orange as Serious, and lists the rules for each. It says that warnings alone do not make the badge orange. Related links open Assessment and the other named topics.
+- Test: Open a target dashboard. Open the Summary section info button by pointer, keyboard, and touch.
+- Expected: Under consolidated source help, the verdict badge has no standalone info button and the Source panel has no related-topic links. The Summary source panel documents the assessment rules and data sources cleanly.
 
 ## QA-137: Pressure chart with multiple targets
 
@@ -859,26 +861,38 @@
 
 ## QA-138: Compact process header
 
+- Revision: 2
 - Status: NOT_RUN
 - Driver: scripted
 - Setup: Use two targets and a recording. Include a long host and process name, limited access, sampler throttling, and another absent target.
-- Test: At 1440x900, measure the complete process header, including section tabs, against the previous version. Repeat at widths 768px and 375px with one target, multiple targets, a recorded view, and all warnings. Use Tab and arrow keys to select a target and theme. Use Enter on All targets, Back to live, and each header help button. Scroll the section tabs at 375px. Open the fleet page and compare its controls with the previous version.
-- Expected: The process header is shorter at 1440x900. Controls and warnings remain readable. The page has no horizontal overflow or overlapping controls. Section tabs scroll within their own row. Target selection and All targets navigate correctly. Theme and Back to live work. Help stays available. Fleet behavior stays the same.
+- Test: At 1440x900, measure the complete process header, including section tabs, against the previous version. Repeat at widths 768px and 375px with one target, multiple targets, a recorded view, and all warnings. Use Tab and arrow keys to select a target and theme. Use Enter on All targets, Back to live, and the top-bar Help button. Scroll the section tabs at 375px. Open the fleet page and compare its controls with the previous version.
+- Expected: The process header is shorter at 1440x900. Controls and warnings remain readable. The page has no horizontal overflow or overlapping controls. Section tabs scroll within their own row. Target selection and All targets navigate correctly. Theme, Back to live, and Help work. Fleet behavior stays the same.
 - Local layout check: Run `node scripts/verify-process-header.mjs <baseline-ref>` after `npm ci --prefix dashboard`, with Chromium installed. This uses the real header components with fixture data. It does not replace this package case.
 
 ## QA-139: Stretched resource interval
 
+- Revision: 2
 - Status: NOT_RUN
 - Driver: scripted
-- Test: Run the sampler with `rate_hz = 1`, `resource_interval_s = 1`, and discovery of 4 owned targets. Open the Resources section of one target and wait 20 seconds. Then run 1 target with `rate_hz = 5` and `resource_interval_s = 2`. Open help on the sample line.
-- Expected: With 4 targets the sample line reads "every 4.0 s (configured 1 s)", or "every 5.0 s" after a memory-map turn. With 1 target it reads "every 2 s" and shows no configured value. The Data coverage help explains the measured interval and why it can be longer.
+- Test: Run the sampler with `rate_hz = 1`, `resource_interval_s = 1`, and discovery of 4 owned targets. Open the Resources section of one target and wait 20 seconds. Then run 1 target with `rate_hz = 5` and `resource_interval_s = 2`. Open the Resources section info button (Data coverage).
+- Expected: With 4 targets the sample line reads "every 4.0 s (configured 1 s)", or "every 5.0 s" after a memory-map turn. With 1 target it reads "every 2 s" and shows no configured value. The Data coverage source help in the Resources section explains the measured interval and why it can be longer.
 
 ## QA-140: Critical target keeps its rate under the CPU budget
 
+- Revision: 2
 - Status: NOT_RUN
 - Driver: judged
-- Test: Run the sampler with two busy targets, `rate_hz = 10`, `cpu_budget_pct = 0.5`, `critical_names` set to one of them, and `critical_extra_budget_pct = 20`. Wait 30 seconds and open both targets. Then set `critical_names` to the other target, reload with SIGHUP, and wait 30 seconds. Stop the critical process and wait 30 seconds. Open the help of the "Sampler throttled" badge.
-- Expected: The critical target shows no throttle badge and samples at 10 Hz. The other target shows "Sampler throttled" with a lower rate and the 0.5% budget. After the reload, the two roles change without a restart and without new sessions. After the critical process stops, the remaining target is throttled against the 0.5% budget. Help explains that critical targets keep their full rate up to the budget plus the extra allowance.
+- Test: Run the sampler with two busy targets, `rate_hz = 10`, `cpu_budget_pct = 0.5`, `critical_names` set to one of them, and `critical_extra_budget_pct = 20`. Wait 30 seconds and open both targets. Then set `critical_names` to the other target, reload with SIGHUP, and wait 30 seconds. Stop the critical process and wait 30 seconds. Inspect the "Sampler throttled" badge and Monitor section source help.
+- Expected: The critical target shows no throttle badge and samples at 10 Hz. The other target shows "Sampler throttled" with a lower rate and the 0.5% budget. After the reload, the two roles change without a restart and without new sessions. After the critical process stops, the remaining target is throttled against the 0.5% budget.
+
+## QA-141: Compact Timeline below Summary
+
+- Tier: Full
+- Driver: judged
+- Status: NOT_RUN
+- Setup: Open a target dashboard with recordings. Remove the `triangulator:fold:timeline` local storage key.
+- Test: Confirm Timeline follows Summary and starts closed. Open it with the pointer, then close and open it with the keyboard. Reload after each choice. Check Previous, Next, recorded-time selection, Live, past-assessment filters, and header help. Repeat at a narrow viewport and with no recordings.
+- Expected: The closed panel shows one compact header. While it stays closed, the page sends no `/api/replay?at=` requests; the first open loads past assessments. The open panel has less spacing and no empty status rows. The saved choice survives reload. All recording controls, history, and help remain usable. No horizontal overflow appears.
 
 ## QA-142: Memory maps are read on every second memory sample
 
@@ -889,17 +903,11 @@
 
 ## QA-143: Released process stays on Targets
 
+- Revision: 2
 - Status: NOT_RUN
 - Driver: judged
-- Test: Monitor a process selected by a pattern. End the process. Wait for the sampler to release its target. Reload Targets. Search for the process and open its tile in a new tab. Check the tile help. Start a new matching process. Repeat with a target removed from the sampler configuration.
-- Expected: The released process has a searchable "No longer monitored · Final data" tile. Its dashboard opens with final data, the exit report when available, and recordings. The tile has Remove from Targets. Remove it, reload Targets in a second browser, and confirm the tile is gone. Stored history and recordings remain on disk. A stale Remove action must not remove a live replacement. Help explains the limit of 64 retained views, collector restart, and replacement by the same key. New processes can use all live target slots. Configuration removal does not claim a crash.
-
-## QA-142: Sampler log marks a critical target
-
-- Status: NOT_RUN
-- Driver: judged
-- Test: Run the sampler with `process_names` set to two running processes and `critical_names` set to one of them. Read the sampler stderr.
-- Expected: The "monitoring PID" line of the critical process ends with ` critical=true`. The line of the other process has no `critical` text.
+- Test: Monitor a process selected by a pattern. End the process. Wait for the sampler to release its target. Reload Targets. Search for the process and open its tile in a new tab. Open the Targets page info button (`fleet`). Start a new matching process. Repeat with a target removed from the sampler configuration.
+- Expected: The released process has a searchable "No longer monitored · Final data" tile. Its dashboard opens with final data, the exit report when available, and recordings. The tile has Remove from Targets. Remove it, reload Targets in a second browser, and confirm the tile is gone. Stored history and recordings remain on disk. A stale Remove action must not remove a live replacement. When replay recording is enabled, non-removed retained views survive collector restart. New processes can use all live target slots. Configuration removal does not claim a crash.
 
 ## QA-144: Reorder tiles on the overview
 
@@ -910,10 +918,11 @@
 
 ## QA-145: Virtual size updates at the resource interval
 
+- Revision: 2
 - Status: NOT_RUN
 - Driver: judged
-- Test: Run the sampler with `resource_interval_s = 2` and `memory_interval_s = 30` on a target that maps memory every few seconds. Watch the "Virtual (VmSize)" chart and readout in the Memory use card for 60 s. Compare the readout with `grep VmSize /proc/PID/status`. Open the `vmsize` help.
-- Expected: The readout changes about every 2 s, not every 30 s, and the chart about every 5 s (the stored-history poll). The value matches `VmSize` within one interval. With the memory-map sample off, the chart still updates. Help names the resource sample and its 2 s default.
+- Test: Run the sampler with `resource_interval_s = 2` and `memory_interval_s = 30` on a target that maps memory every few seconds. Watch the "Virtual (VmSize)" chart and readout in the Memory use card for 60 s. Compare the readout with `grep VmSize /proc/PID/status`. Open the Summary section info button (or hover the VmSize chart readout).
+- Expected: The readout changes about every 2 s, not every 30 s, and the chart about every 5 s (the stored-history poll). The value matches `VmSize` within one interval. With the memory-map sample off, the chart still updates. Source help names the resource sample and its 2 s default.
 
 ## QA-146: Host memory available in the Memory use card
 
@@ -1076,3 +1085,10 @@
 - Driver: judged
 - Test: Move to the pipeline lanes with Tab. Use Left, Right, Home, End, Page Up and Page Down, also with a screen reader. Then stop one stage of the target while messages wait in its queue.
 - Expected: The selection moves by one time step, or to the stall before or after, and the screen reader reads its time and longest delay. After 3 seconds the headline turns critical, names the stage and its queue, and the Summary shows the same.
+
+## QA-169: Sampler log marks a critical target
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Run the sampler with `process_names` set to two running processes and `critical_names` set to one of them. Read the sampler stderr.
+- Expected: The "monitoring PID" line of the critical process ends with ` critical=true`. The line of the other process has no `critical` text.

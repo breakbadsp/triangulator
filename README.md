@@ -25,17 +25,23 @@ One sampler monitors several targets on each host. See the
 </p>
 
 The animation shows an earlier layout. The current dashboard opens on
-**Targets**: one tile per monitored process, with its assessment. Select a
-tile to open that process on **Summary**: Assessment, key measurements,
-process load, and memory use.
-Use the section links for **Threads**, **Resources**, **Memory**,
-**Monitor**, and **Settings**. Open **Timeline** below the summary charts for
-recordings and past assessments.
+**Targets**: an **Active issues** summary at top (worst first), one tile per
+monitored process (ordered by drag or `Alt`+Arrow), and a collapsible
+**Inactive targets** list for ended or archived targets. Select a tile to open
+that process on **Summary**: Assessment, key measurements, process load, and
+memory use.
+Use the section links for **Summary**, **Timeline**, **Pipeline** (when
+`--enable-pipeline` is active), **Threads**, **Resources**, **Memory**,
+**Monitor**, and **Settings**.
 
 Assessment lists the most severe findings first. Select **Show … more findings** to read
-the rest. Use **Settings** to edit watched-thread rules. Use **Theme** in the
-header to select **System**, **Light**, or **Dark**. Metric help includes a
-**Source** line and a detailed **Source** section.
+the rest. Charts share a linked time toolbar and **Analyze history ↗** deep
+view. Use **Settings** to edit watched-thread rules. Use **Theme** in the
+header to select **System**, **Light**, or **Dark**, and **Help** for keyboard
+shortcuts and the collector version. Section info buttons (`i`) open the
+**Source** panel on request; hovering a chart, bar, or tile for 3 seconds shows
+its readout and source. **Data sources** at the bottom of the page opens the
+page source guide.
 
 <p align="center">
   <img src="docs/assets/features.svg" alt="Animated examples: thread states, wait timelines, and resource pressure." width="100%">
@@ -48,7 +54,8 @@ header to select **System**, **Light**, or **Dark**. Metric help includes a
 ## Quick start
 
 Use Linux and run as the monitored process user.
-Source builds need a C++23 compiler with `std::expected` and `std::format`, Make,
+Source builds need a C++23 compiler with `<bit>` (`std::byteswap`),
+`std::expected`, and `std::format` (GCC 13+ or Clang 17+), Make,
 SQLite development files, and static C/C++ runtime libraries.
 Target control needs Python 3.11+. Building the collector needs Node.js 24+ and npm.
 Prefer binaries, or a separate production host? See [Two-host setup](#two-host-setup).
@@ -88,6 +95,11 @@ Each matching process is a target. Its ID is the process name, then
 `orders-api.2` for a second instance. Keep at least one name or pattern. See
 [multiple-target configuration](sampler/README.md#multiple-targets) and
 [per-target collector settings](collector/README.md#per-target-settings).
+
+To trace internal queue wait and service times of a C++17+ process, include the
+header-only [pipeline SDK](sdk/README.md) and start the sampler with
+`--enable-pipeline`. See
+[pipeline stages](sampler/README.md#pipeline-stages-of-an-instrumented-process).
 
 ## Two-host setup
 
@@ -220,8 +232,11 @@ To add `tri-scout` on the monitoring host, see [Ask an AI agent](#ask-an-ai-agen
 To run both programs on one host, extract both archives in `~` and run
 `~/triangulator/scripts/start.sh`. [Service files](deploy/).
 
-**Limits:** [Alert delivery](alerting/README.md) is not connected. UDP and HTTP have no authentication;
-use loopback HTTP, the SSH tunnel, and a firewall rule for UDP port 9400.
+**Limits:** [Alerting](alerting/README.md) runs as a separate standalone Python
+daemon (`python3 -m alerting`) that polls `GET /api/fleet`; it is not built
+into the collector, started by `scripts/start.sh`, or bundled in the release
+archives. UDP and HTTP have no authentication; use loopback HTTP, the SSH
+tunnel, and a firewall rule for UDP port 9400.
 
 ## How it works
 
@@ -231,7 +246,8 @@ use loopback HTTP, the SSH tunnel, and a firewall rule for UDP port 9400.
 
 [Design decisions](docs/design-decisions.md) · [Requirements](docs/requirements.md) ·
 [Sampler impact](docs/target-impact.md) ·
-[Sampler](sampler/README.md) · [Collector and API](collector/README.md)
+[Sampler](sampler/README.md) · [Collector and API](collector/README.md) ·
+[Pipeline SDK](sdk/README.md) · [Alerting](alerting/README.md)
 
 <details>
 <summary>Inside the collector: animated data flow and packet recovery</summary>
@@ -250,12 +266,13 @@ use loopback HTTP, the SSH tunnel, and a firewall rule for UDP port 9400.
   <img src="docs/assets/replay.svg" alt="Animated replay: a timeline cursor selects a recorded moment and the thread tiles show the stored states." width="100%">
 </p>
 
-Open **Timeline** below the Summary charts. Open **Past assessments** and select
-a finding, or drag the timeline handle back and release it, to inspect a
-recorded moment. Filter past findings by severity and type. Scroll the list or
-select **Load earlier** to check an earlier period. Select **Live** to return.
-Past assessments check selected recordings in the browser. They can miss brief
-problems and are computed again after a page reload.
+Select **Timeline** in the section bar (or below the Summary charts). Open
+**Past assessments** and select a finding, or drag the timeline handle back and
+release it, to inspect a recorded moment. Filter past findings by severity and
+type. Scroll the list or select **Load earlier** to check an earlier period.
+Select **Live** to return. Past assessments check selected recordings in the
+browser. They can miss brief problems and are computed again after a page
+reload.
 [Recording and replay limits](docs/measurement-limits.md#sampling-and-history)
 
 ## Ask an AI agent
@@ -285,30 +302,36 @@ the LLM. Triangulator holds no API key and calls no LLM. `make all`,
    From another machine, use `ssh collector-host node /path/to/tri-scout.mjs serve`
    as the command.
 
-The history tools are `timeseries(target, thread?, metric, window, step?)`,
-`top_threads(target, metric, window, n)`, and `compare(target, window_a, window_b)`.
-Use an exact target key from `list_targets`. Windows use inclusive start and
-exclusive end in Unix seconds. Metrics are `cpu_pct`, `run_delay_pct`,
-`read_bps`, and `write_bps`. Values are rollup means. Target values sum
-simultaneous thread values. Compare returns each metric for both windows
-and the absolute change, B minus A. Timeseries has at most 100 bucket means;
-step is seconds and increases as needed. Top threads caps n at 20 and returns
-opaque lifetime tokens for use as thread selectors. Separate sessions and
-reused TIDs have separate tokens. Each result stays within 16 KiB and reports
-omissions and unknown coverage. Discovery inspects at most 64 recordings and
-64 session/thread pairs per window. Threads absent from those recordings
-can be missed. Invalid rollups do not enter means. Missing samples, collector
-truncation, and unknown sampler throttle history are explicit.
+`tri-scout serve` exposes seven read-only MCP tools:
 
-Then ask, for example, "Is something wrong with my processes now?". The tools
-are `list_targets` and `status_now`. `status_now` gives the same verdicts and
-findings as the **Targets** page, and states data gaps. With
-`enabled = false` (the default), `tri-scout` exits with status 2 and sends no
-request. `--config <path>` selects another `collector.toml`.
+- **Live status:** `list_targets` and `status_now`. Ask, for example, "Is
+  something wrong with my processes now?". `status_now` fetches stored resource
+  samples (`/api/resources`) per target so its verdicts and findings match a
+  process's **Summary** page (including RSS growth), and states data gaps.
+- **Recorded history:** `timeseries(target, thread?, metric, window, step?)`,
+  `top_threads(target, metric, window, n)`, and `compare(target, window_a,
+  window_b)`. Use an exact target key from `list_targets`. Windows use
+  inclusive start and exclusive end in Unix seconds. Metrics are `cpu_pct`,
+  `run_delay_pct`, `read_bps`, and `write_bps`. Values are rollup means. Target
+  values sum simultaneous thread values. Compare returns each metric for both
+  windows and the absolute change, B minus A. Timeseries has at most 100 bucket
+  means; step is seconds and increases as needed. Top threads caps `n` at 20
+  and returns opaque lifetime tokens for use as thread selectors. Separate
+  sessions and reused TIDs have separate tokens. Each result stays within
+  16 KiB and reports omissions and unknown coverage. Discovery inspects at most
+  64 recordings and 64 session/thread pairs per window. Threads absent from
+  those recordings can be missed. Invalid rollups do not enter means. Missing
+  samples, collector truncation, and unknown sampler throttle history are
+  explicit.
+- **Incident log:** `list_incidents` and `get_incident` (described below).
+
+With `enabled = false` (the default), `tri-scout` exits with status 2 and sends
+no request. `--config <path>` selects another `collector.toml`.
 
 On the collector host, run `node build/tri-scout.mjs scan` to store incidents
 from every recording. `scripts/start.sh collector` also starts it when the
-built file is present and the switch is on. It writes only to
+built file is present and the switch is on (`scripts/stop.sh` stops only the
+sampler and collector). It writes only to
 `$TRIANGULATOR_HOME/data/scout/incidents.sqlite3`. Set `[scout] retention_days`
 to change the 90-day default. Each pass reads the switch again. An edit to
 `false` stops the scan at its next pass.
@@ -317,19 +340,20 @@ Ask "Was there an issue on 2026-10-29, and what was it?". One
 `list_incidents` call with `window: {start: 1793232000, end: 1793318400}`
 checks that UTC day. Bounds are Unix seconds; start is inclusive and end
 is exclusive. An optional `target` selects an exact stored target key.
-Results include overlapping incidents, newest first, with start, end or
-open state, target, kind, severity, short summary, and ID. Use
-`get_incident` with that ID for the stored rule evidence, first/worst/last
-observation timeline, and any thread identified by the rule.
+Results include overlapping incidents, newest first, with `start`, `end`,
+`last_observed`, `state` (`open`, `recovered`, `process_ended`, or `stale`),
+target, kind, severity, short summary, and ID. Use `get_incident` with that ID
+for the stored rule evidence, first/worst/last observation timeline, and any
+thread identified by the rule.
 
 Both tools open the store read-only while scan writes. A missing store
 explains that `tri-scout scan` has not run. Results stay within 16 KiB,
 with at most 20 listed incidents, and report omissions. They state unknown
 data completeness because the store has no coverage, packet-loss, access,
 or throttle history. An empty list does not prove that no issue occurred.
-The store has no per-sample timeline or contributor ranking. Open means
-active at the last scan, and an end is the last finding time, not a
-confirmed recovery time.
+The store has no per-sample timeline or contributor ranking. `open` means
+active at the last scan (switching to `stale` after 120 s without newer
+recordings), and `end` is the last finding time, not a confirmed recovery time.
 
 ## Performance
 
@@ -425,12 +449,11 @@ for each repeat, pooled percentiles, source and binary hashes, and the method.
 
 ## Test results
 
-Run `make check` for the normal checks. The dashboard check includes the pinned
-`777cf3a` parity oracle. It needs no Git history or network after dependencies
-are installed. Run `npm --prefix dashboard run check:controls` to verify that
-incorrect average timing, an early RSS PID filter, and an undefined help link
-are rejected. `npm --prefix dashboard run check:oracle-source` verifies the
-fixture extraction and needs that pinned Git commit locally.
+Run `make check` for the normal checks. The dashboard check (`npm --prefix
+dashboard run check`) runs type-checking, linting, formatting, Vitest, and the
+pinned `777cf3a` parity oracle; it needs no Git history or network after
+dependencies are installed. `npm --prefix dashboard run check:oracle-source`
+verifies the fixture extraction and needs that pinned Git commit locally.
 
 After `make check`, run `node tests/prove_dashboard.mjs` for the real collector
 and Chromium proof. It uses owned fixtures and ports. Set `CHROMIUM` to select
@@ -447,8 +470,8 @@ recorded execution result.
 | PASSED | 15 | - |
 | FAILED | 1 | QA-154 |
 | BLOCKED | 16 | QA-126, QA-127, QA-128, QA-129, QA-130, QA-131, QA-132, QA-133, QA-005, QA-102, QA-104, QA-105, QA-109, QA-112, QA-113, QA-118 |
-| NOT_RUN | 122 | QA-168, QA-167, QA-166, QA-165, QA-164, QA-163, QA-162, QA-161, QA-160, QA-159, QA-158, QA-157, QA-156, QA-155, QA-153, QA-152, QA-147, QA-146, QA-145, QA-143, QA-142, QA-141, QA-123, QA-124, QA-125, QA-134, QA-136, QA-137, QA-138, QA-139, QA-140, QA-004, QA-006, QA-007, QA-008, QA-009, QA-010, QA-011, QA-012, QA-013, QA-014, QA-015, QA-016, QA-017, QA-018, QA-019, QA-020, QA-021, QA-022, QA-023, QA-024, QA-025, QA-026, QA-028, QA-029, QA-030, QA-031, QA-032, QA-033, QA-034, QA-035, QA-036, QA-037, QA-038, QA-039, QA-045, QA-046, QA-047, QA-048, QA-049, QA-050, QA-051, QA-052, QA-053, QA-054, QA-055, QA-056, QA-057, QA-058, QA-059, QA-060, QA-061, QA-062, QA-063, QA-064, QA-065, QA-067, QA-068, QA-069, QA-070, QA-071, QA-072, QA-073, QA-074, QA-075, QA-076, QA-077, QA-078, QA-079, QA-080, QA-081, QA-082, QA-083, QA-084, QA-085, QA-086, QA-087, QA-088, QA-089, QA-090, QA-091, QA-092, QA-093, QA-094, QA-095, QA-096, QA-098, QA-099, QA-100, QA-107, QA-121, QA-122 |
-| **Total** | **154** | |
+| NOT_RUN | 129 | QA-169, QA-168, QA-167, QA-166, QA-165, QA-164, QA-163, QA-162, QA-161, QA-160, QA-159, QA-158, QA-157, QA-156, QA-155, QA-153, QA-152, QA-151, QA-150, QA-149, QA-148, QA-147, QA-146, QA-145, QA-144, QA-143, QA-142, QA-141, QA-123, QA-124, QA-125, QA-134, QA-135, QA-136, QA-137, QA-138, QA-139, QA-140, QA-004, QA-006, QA-007, QA-008, QA-009, QA-010, QA-011, QA-012, QA-013, QA-014, QA-015, QA-016, QA-017, QA-018, QA-019, QA-020, QA-021, QA-022, QA-023, QA-024, QA-025, QA-026, QA-028, QA-029, QA-030, QA-031, QA-032, QA-033, QA-034, QA-035, QA-036, QA-037, QA-038, QA-039, QA-045, QA-046, QA-047, QA-048, QA-049, QA-050, QA-051, QA-052, QA-053, QA-054, QA-055, QA-056, QA-057, QA-058, QA-059, QA-060, QA-061, QA-062, QA-063, QA-064, QA-065, QA-067, QA-068, QA-069, QA-070, QA-071, QA-072, QA-073, QA-074, QA-075, QA-076, QA-077, QA-078, QA-079, QA-080, QA-081, QA-082, QA-083, QA-084, QA-085, QA-086, QA-087, QA-088, QA-089, QA-090, QA-091, QA-092, QA-093, QA-094, QA-095, QA-096, QA-098, QA-099, QA-100, QA-107, QA-121, QA-122 |
+| **Total** | **161** | |
 <!-- qa-summary:end -->
 
 [All case results](docs/qa/test-cases.md#current-results) ·
@@ -458,10 +481,11 @@ recorded execution result.
 
 ## Documentation
 
-- [Design decisions](docs/design-decisions.md) and [multi-target decisions](docs/multi-target-design.md).
-- [Measurement limits](docs/measurement-limits.md) and [C++ standards](docs/cpp-coding-standards.md).
-- [Sampler](sampler/README.md), [collector](collector/README.md), and [configuration](config/).
+- [Design decisions](docs/design-decisions.md), [multi-target decisions](docs/multi-target-design.md), [collector decisions](docs/collector-reference.md), and [HTTP server](docs/http-server.md).
+- [Measurement limits](docs/measurement-limits.md), [C++ standards](docs/cpp-coding-standards.md), [mutation testing](docs/mutation-testing.md), and [self-hosted CI runner](docs/self-hosted-runner.md).
+- [Sampler](sampler/README.md), [collector](collector/README.md), [pipeline SDK](sdk/README.md), [alerting](alerting/README.md), and [configuration](config/).
+- [Sampler performance optimisations](docs/sampler-performance-optimisations.md), [target impact](docs/target-impact.md), and [sampler capacity](docs/sampler-capacity.md).
 - [HTTP server animation](docs/dashboard-http-animation.html) and [wire format animation](docs/wire-format-overview.html).
-- [Bug lab](bug-lab/README.md), [manual QA](docs/manual-qa.md), [test cases](docs/qa/test-cases.md), and [planned work](TODO.md).
+- [Bug lab](bug-lab/README.md), [long-running soak tests](scripts/soak/README.md), [manual QA](docs/manual-qa.md), [test cases](docs/qa/test-cases.md), and [planned work](TODO.md).
 
 [MIT license](LICENSE)

@@ -24,7 +24,8 @@ upgrade only with `tests/http_server_test.cpp`.
 
 Responses are HTTP/1.1 with `Connection: close`. Library-written errors have
 empty bodies. Requests without `Host` get 400; oversized targets get 414;
-invalid `Range` gets 416; handler exceptions get 500.
+invalid `Range` gets 416; handler exceptions get 500 (except `std::bad_alloc`,
+which calls `std::terminate`).
 
 ## Open decisions
 

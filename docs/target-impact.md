@@ -7,7 +7,7 @@
 - Sharing a sleeping, latency-sensitive thread's core roughly doubled late timer wakeups. Lower priority did not remove this effect.
 - Signal-lock and address-space-lock effects did not repeat reliably. This does not establish safety on other kernels.
 - Keep the sampler away from latency-critical target cores when possible. Priority is not a substitute for CPU placement.
-- These measurements predate automatic CPU throttling. They are evidence about placement, not the current default CPU budget.
-- Reproduce with `make benchmark-target-impact`. Method and exact probes: [driver](../tests/benchmark_target_impact.py), [victim](../tests/benchmark_victim.cpp).
+- These 2026-10-13 measurements predate automatic CPU throttling, the quiet-thread skip optimisation (2026-11-05), later hot-path optimisations, and the current 5 Hz / 2 s resource defaults. They are historical evidence about core placement, not the current default CPU budget.
+- Reproduce with `make benchmark-target-impact` (which also includes an `apart-5hz-res-2s` scenario). Method and exact probes: [driver](../tests/benchmark_target_impact.py), [victim](../tests/benchmark_victim.cpp).
 - Measure production Xeon and RHEL hosts separately. Desktop results provide no production tail-latency guarantee.
-- For a 16-target profile and improvement candidates, see [sampler performance optimisations](sampler-performance-optimisations.md).
+- For a 16-target profile, resource/memory-map probe costs ([heavy-probe measurements](sampler-performance-optimisations.md#heavy-probe-measurements)), and optimisation history, see [sampler performance optimisations](sampler-performance-optimisations.md).

@@ -82,7 +82,8 @@ original and current sampler in separate worktrees, build
 
 ```sh
 python3 tests/benchmark_sampler_multi.py --before /path/to/original/sampler \
-  --after build/triangulator-sampler --output build/sampler-multi.json
+  --after build/triangulator-sampler --duration 12 --repeats 3 \
+  --output build/sampler-multi.json
 ```
 
 Run `python3 scripts/render_sampler_parsing_results.py` to regenerate

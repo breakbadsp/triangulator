@@ -8,4 +8,4 @@
 - Exclude SQLite allocation, startup, new-day file creation, HTTP, replay, and periodic snapshots from the zero-allocation contract.
 - Historical measurement: 60 ticks, 25 threads, 12 resource samples; allocations fell from 6,452 to zero without raw storage, and from 13,952 to zero with it. Baseline: `9fa7bbc`.
 - SQLite separately made 22 and 107 allocations in the two cases, before and after.
-- Contract and executable proof: [collector_allocation_test.cpp](../tests/collector_allocation_test.cpp).
+- Contract and executable proof: [collector_allocation_test.cpp](../tests/collector_allocation_test.cpp) (covers `TMON`, `TRES`, `TVMA`, `TPIN`, `TPIP`, and multi-target `TTGT` fleet routing).
