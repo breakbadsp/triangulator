@@ -21,14 +21,14 @@ export const worstStall = (stalls: readonly Stall[]): Stall | null =>
     null,
   );
 
-/** The stages of the stalls, most frequent first. */
+/** In how many stalls each stage was slow, most frequent first. */
 function placesOf(stalls: readonly Stall[]): string | null {
   const places = new Map<string, number>();
-  for (const { peak } of stalls)
-    places.set(peak.stage.name, (places.get(peak.stage.name) ?? 0) + 1);
-  if (places.size < 2) return null;
+  for (const { name } of stalls.flatMap(({ stages }) => stages))
+    places.set(name, (places.get(name) ?? 0) + 1);
+  if (places.size < 2 || stalls.length < 2) return null;
   const list = [...places].sort((a, b) => b[1] - a[1]);
-  return `By stage: ${list.map(([name, n]) => `${name} ${String(n)}`).join(", ")}.`;
+  return `Slow stages: ${list.map(([name, n]) => `${name} in ${String(n)}`).join(", ")}.`;
 }
 
 /**
@@ -52,15 +52,16 @@ function commonOf(view: PipelineView): string | null {
 }
 
 export function pipelineHeadline(view: PipelineView): Headline {
-  const { rows, stalls, stuck, allowanceNs, range } = view;
+  const { rows, stalls, stuck, allowanceNs, range, quietSince } = view;
   const main = rows.filter((row) => row.kind === "main");
   const messages = Math.max(0, ...main.map((row) => row.stage.exited));
   const volume = `${count(messages, "message")} in the ${duration(range.end - range.start)} before ${clock(range.end)}.`;
   const last = stalls.at(-1);
-  const definition =
-    allowanceNs === null
+  const notes =
+    (quietSince === null ? "" : ` No messages since ${clock(quietSince)}.`) +
+    (allowanceNs === null
       ? " The program sets no limits, so the page cannot say what is too slow."
-      : "";
+      : "");
   const pattern =
     [placesOf(stalls), commonOf(view)].filter(Boolean).join(" ") || null;
   if (stuck)
@@ -86,7 +87,7 @@ export function pipelineHeadline(view: PipelineView): Headline {
           ? `1 stall: ${what}`
           : `${String(stalls.length)} stalls. The worst: ${what}`,
       pattern,
-      volume: `At least ${delayed.toLocaleString()} of ${count(messages, "message")} were delayed over ${formatNs(allowanceNs)} in the ${duration(range.end - range.start)} before ${clock(range.end)}.${stalls.length > 1 ? ` The last stall was at ${clock(last.peak.ts)}.` : ""}${definition}`,
+      volume: `At least ${delayed.toLocaleString()} of ${count(messages, "message")} were delayed over ${formatNs(allowanceNs)} in the ${duration(range.end - range.start)} before ${clock(range.end)}.${stalls.length > 1 ? ` The last stall was at ${clock(last.peak.ts)}.` : ""}${notes}`,
     };
   }
   let slowest = { name: "", ns: 0 };
@@ -101,7 +102,7 @@ export function pipelineHeadline(view: PipelineView): Headline {
         ? "No message finished"
         : `${allowanceNs === null ? "The" : "No stalls. The"} longest delay was ${formatNs(slowest.ns)} in ${slowest.name}`,
     pattern: null,
-    volume: volume + definition,
+    volume: volume + notes,
   };
 }
 
@@ -117,7 +118,7 @@ export function pipelineFinding(view: PipelineView): Finding | null {
     type: "pipeline",
     level,
     title,
-    detail: pattern ? when + pattern : volume,
+    detail: `${pattern ? when + pattern : volume} See Pipeline below.`,
     key: "pipeline",
     action: { section: "pipeline" },
   };

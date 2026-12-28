@@ -117,10 +117,12 @@ describe("Pipeline", () => {
     expect(screen.getByRole("status").textContent).toBe("1 stall");
     expect(screen.getByText(/^At least 1 of 9,600 messages/)).toBeDefined();
     const moment = screen.getByRole("region", { name: /^Moment at/ });
-    expect(moment.textContent).toContain("wal_log worked on message 31178 for");
+    expect(moment.textContent).toContain(
+      "wal_log worked on message #31178 for",
+    );
     expect(moment.textContent).toContain("Up to 39 messages were in its queue");
     expect(moment.textContent).toContain(
-      "disk_sync ran during all of it: 389 ms, begun 1 ms before. This shows the same time, not the cause.",
+      "disk_sync ran during all of it: 389 ms, usually 9 µs, begun 1 ms before. This shows the same time, not the cause.",
     );
     expect(within(moment).getByTitle(/^Message 31178: waited 0/)).toBeDefined();
   });

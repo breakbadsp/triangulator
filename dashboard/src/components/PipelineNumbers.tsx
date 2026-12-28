@@ -64,7 +64,9 @@ export function PipelineNumbers({
               ))}
               <th scope="col">Half under</th>
               <th scope="col">99% under</th>
-              <th scope="col">Longest</th>
+              <th scope="col">
+                Longest {activity === "svc" ? "work" : "wait"}
+              </th>
               <th scope="col">Limit (work)</th>
               <th scope="col">Over limit, at least</th>
               <th scope="col">Deepest queue</th>

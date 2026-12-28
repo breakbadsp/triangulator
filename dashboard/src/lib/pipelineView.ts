@@ -32,6 +32,8 @@ export interface Stall {
   readonly start: number;
   readonly end: number;
   readonly peak: Peak;
+  /** All main stages with a delay over the allowance in this time. */
+  readonly stages: readonly PipelineStage[];
 }
 
 export function stageKind(
@@ -113,8 +115,17 @@ export function findStalls(
         start: last.start,
         end: ts + bucketSecs,
         peak: worse(last.peak, peak),
+        stages: last.stages.includes(peak.stage)
+          ? last.stages
+          : [...last.stages, peak.stage],
       };
-    else stalls.push({ start: ts, end: ts + bucketSecs, peak });
+    else
+      stalls.push({
+        start: ts,
+        end: ts + bucketSecs,
+        peak,
+        stages: [peak.stage],
+      });
   }
   return stalls;
 }

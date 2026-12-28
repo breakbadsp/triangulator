@@ -32,6 +32,8 @@ export interface PipelineView {
   readonly moments: readonly (Moment | null)[];
   readonly common: ReturnType<typeof commonOverlap>;
   readonly stuck: ReturnType<typeof findStuck>;
+  /** When the last data of a live range ended, if that is a while ago. */
+  readonly quietSince: number | null;
 }
 
 export type PipelineState =
@@ -98,6 +100,10 @@ export function pipelineView(
   const rows = pipelineRows(history);
   const allowanceNs = allowance(rows);
   const stalls = findStalls(rows, allowanceNs, history.bucket_s);
+  const last = Math.max(...history.series.map(({ ts }) => ts));
+  const quiet = range.end - last - history.bucket_s;
+  // The end of a live range can be a step in the future. See usePipeline.
+  const usual = 8 + (range.end - range.start) / 60;
   const moments = stalls.map((stall) => buildMoment(rows, spans, stall));
   return {
     range,
@@ -109,6 +115,10 @@ export function pipelineView(
     moments,
     common: commonOverlap(moments),
     stuck: live ? findStuck(rows, history.bucket_s) : null,
+    quietSince:
+      live && Number.isFinite(quiet) && quiet > usual
+        ? last + history.bucket_s
+        : null,
   };
 }
 

@@ -56,9 +56,9 @@ function Story({
       <li>
         {slow.activity === "work" ? (
           <>
-            <Stage stage={own.stage} /> worked on message <b>{anchor.msg_id}</b>{" "}
-            for <b>{formatNs(length)}</b>. Half of all messages take under{" "}
-            {formatNs(own.stage.svc.p50_ns)} there.
+            <Stage stage={own.stage} /> worked on message{" "}
+            <b>#{anchor.msg_id}</b> for <b>{formatNs(length)}</b>. Half of all
+            messages take under {formatNs(own.stage.svc.p50_ns)} there.
             {part && (
               <>
                 {" "}
@@ -69,7 +69,7 @@ function Story({
           </>
         ) : (
           <>
-            Message <b>{anchor.msg_id}</b> waited <b>{formatNs(length)}</b> for{" "}
+            Message <b>#{anchor.msg_id}</b> waited <b>{formatNs(length)}</b> for{" "}
             <Stage stage={own.stage} />. Half of all messages wait under{" "}
             {formatNs(own.stage.wait.p50_ns)}.
           </>
@@ -102,7 +102,8 @@ function Story({
         <li key={`${String(stage.id)}-${bar.msg_id}`} className="pl-overlap">
           <Stage stage={stage} /> ran during{" "}
           {share > 0.98 ? "all" : `${String(Math.round(share * 100))}%`} of it:{" "}
-          <b>{formatNs(bar.svc_ns)}</b>, begun{" "}
+          <b>{formatNs(bar.svc_ns)}</b>, usually {formatNs(stage.svc.p50_ns)},
+          begun{" "}
           {bar.start_ns <= slow.start
             ? `${formatNs(slow.start - bar.start_ns)} before`
             : `${formatNs(bar.start_ns - slow.start)} after the start`}

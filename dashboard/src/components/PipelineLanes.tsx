@@ -443,8 +443,9 @@ export function PipelineLanes({
       <p className="pl-note pl-legend">
         {allowanceNs !== null && (
           <>
-            <i className="pl-key stall" /> over {formatNs(allowanceNs)} (dotted
-            line), the limits of all stages together: a stall{" "}
+            <i className="pl-key stall" /> stall: over {formatNs(allowanceNs)}{" "}
+            in one stage, more than the limits of all stages together (dotted
+            line){" "}
           </>
         )}
         <i className="pl-key normal" />{" "}

@@ -283,6 +283,15 @@ describe("the headline", () => {
       "warning",
     );
   });
+  it("says when the messages of a live range ended", () => {
+    const old = [point(3, 20, 1 * MS)];
+    expect(pipelineHeadline(view(old)).volume).toMatch(/ No messages since /);
+    expect(pipelineHeadline(view(old, spans(), false)).volume).not.toMatch(
+      /since/,
+    );
+    const fresh = [point(3, 292, 1 * MS)];
+    expect(pipelineHeadline(view(fresh)).volume).not.toMatch(/since/);
+  });
   it("does not call a stage stuck that others have passed", () => {
     const held = [1, 2, 3].map((s) => point(3, s, 0, 0, { rate_hz: 0 }));
     const rows = pipelineRows(history([...held, point(2, 9, 1000)]));
@@ -335,7 +344,7 @@ it("names where the stalls are when they are in several stages", () => {
       point(2, 60, 20 * MS),
     ]),
   );
-  expect(pattern).toBe("By stage: log 2, core 1.");
+  expect(pattern).toBe("Slow stages: log in 2, core in 1.");
 });
 
 it("keeps one height scale, and adds decades for a long stall", () => {
