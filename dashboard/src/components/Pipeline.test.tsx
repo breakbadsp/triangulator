@@ -152,6 +152,43 @@ describe("Pipeline", () => {
     );
   });
 
+  it("names the work that a message waited for", async () => {
+    replies.history = {
+      ...HISTORY,
+      series: [{ ...point(3, NOW - 100, 30e6), wait_max_ns: 44e6 }],
+    };
+    replies.spans = {
+      ...SPANS,
+      spans: [
+        { stage_id: 3, msg_id: "7", start_ns: 5e8, wait_ns: 14e6, svc_ns: 3e7 },
+        { stage_id: 3, msg_id: "8", start_ns: 5e8, wait_ns: 44e6, svc_ns: 1e3 },
+      ],
+    };
+    render(<Page />);
+    expect(
+      (await screen.findByRole("region", { name: /^Moment/ })).textContent,
+    ).toMatch(
+      /Message #8 waited 44 ms for wal_log\..* worked on message #7 for 30 ms\./,
+    );
+  });
+
+  it("shows a stage that is stuck, not an old stall", async () => {
+    const held = (ts: number) => ({ ...point(3, ts, 0), rate_hz: 0 });
+    replies.history = {
+      ...HISTORY,
+      series: [
+        point(3, NOW - 100, 126e6),
+        ...[NOW - 3, NOW - 2, NOW - 1].map(held),
+      ],
+    };
+    const { container } = render(<Page />);
+    expect(
+      await screen.findByRole("heading", { name: /^Stuck now: wal_log/ }),
+    ).toBeDefined();
+    expect(container.querySelectorAll('[data-level="held"]')).toHaveLength(3);
+    expect(screen.queryByRole("region", { name: /^Moment/ })).toBeNull();
+  });
+
   it("moves through time with the keyboard", async () => {
     render(<Page />);
     const slider = await screen.findByRole("slider");

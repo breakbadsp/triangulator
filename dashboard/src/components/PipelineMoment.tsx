@@ -43,6 +43,17 @@ function Story({
       ({ bar }) =>
         bar.msg_id === anchor.msg_id && bar.svc_ns > anchor.svc_ns / 2,
     );
+  // The work that the message waited for, when it is stored too.
+  const before = moment.rows
+    .find(({ row }) => row === own)
+    ?.bars.filter(
+      (bar) =>
+        bar !== anchor &&
+        bar.svc_ns > length / 4 &&
+        bar.end_ns > slow.start &&
+        bar.end_ns <= slow.end,
+    )
+    .sort((a, b) => b.svc_ns - a.svc_ns)[0];
   const others = view.rows.flatMap((row) => {
     if (row.kind !== "main" || row === own) return [];
     const delay = Math.max(
@@ -72,6 +83,15 @@ function Story({
             Message <b>#{anchor.msg_id}</b> waited <b>{formatNs(length)}</b> for{" "}
             <Stage stage={own.stage} />. Half of all messages wait under{" "}
             {formatNs(own.stage.wait.p50_ns)}.
+            {before && (
+              <>
+                {" "}
+                In that time the stage worked on message <b>
+                  #{before.msg_id}
+                </b>{" "}
+                for <b>{formatNs(before.svc_ns)}</b>.
+              </>
+            )}
           </>
         )}
       </li>

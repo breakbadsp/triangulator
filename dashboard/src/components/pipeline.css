@@ -185,6 +185,9 @@
 .stall {
   background: var(--critical);
 }
+.held {
+  background: color-mix(in srgb, var(--critical) 35%, var(--surface));
+}
 .normal {
   background: var(--axis);
 }
@@ -223,6 +226,9 @@
 }
 .pl-bar[data-level="stall"] {
   fill: var(--critical);
+}
+.pl-bar[data-level="held"] {
+  fill: color-mix(in srgb, var(--critical) 35%, var(--surface));
 }
 .pl-bar[data-level="background"] {
   fill: var(--pl-back);

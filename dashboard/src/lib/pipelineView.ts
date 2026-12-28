@@ -77,6 +77,10 @@ export function allowance(rows: readonly Row[]): number | null {
 export const delayOf = (point: PipelineSeriesPoint) =>
   Math.max(point.wait_max_ns, point.svc_max_ns);
 
+/** The stage held messages for the whole time and finished none. */
+export const isHeld = (point: PipelineSeriesPoint) =>
+  point.rate_hz === 0 && point.max_queue_depth > 0;
+
 function peakOf(stage: PipelineStage, point: PipelineSeriesPoint): Peak {
   const { ts, svc_max_ns, wait_max_ns } = point;
   return svc_max_ns >= wait_max_ns

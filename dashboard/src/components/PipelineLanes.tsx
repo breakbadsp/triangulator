@@ -15,6 +15,7 @@ import {
   delayOf,
   delayScale,
   findGaps,
+  isHeld,
   scaled,
   type Row,
 } from "../lib/pipelineView";
@@ -351,6 +352,18 @@ export function PipelineLanes({
                   )}
                   {row.points.map((item) => {
                     const delay = delayOf(item);
+                    if (row.kind === "main" && isHeld(item))
+                      return (
+                        <rect
+                          key={item.ts}
+                          className="pl-bar"
+                          data-level="held"
+                          x={x(item.ts)}
+                          y={floor - LANE + 7}
+                          width={Math.max(barWidth, step)}
+                          height={LANE - 7}
+                        />
+                      );
                     if (delay <= 0) return null;
                     const h = Math.max(2, scaled(scale, delay) * (LANE - 7));
                     return (
@@ -414,7 +427,11 @@ export function PipelineLanes({
               <strong>
                 {hovered.stage.name} · {clock(point?.ts ?? hoveredTime)}
               </strong>
-              {point ? (
+              {point && isHeld(point) ? (
+                <span>
+                  finished nothing, <b>{point.max_queue_depth}</b> in the queue
+                </span>
+              ) : point ? (
                 <>
                   {hovered.kind !== "background" &&
                     hovered.stage.queue_capacity > 0 && (
@@ -450,6 +467,14 @@ export function PipelineLanes({
         )}
         <i className="pl-key normal" />{" "}
         {allowanceNs === null ? "delay" : "shorter"}
+        {rows.some(
+          ({ kind, points }) => kind === "main" && points.some(isHeld),
+        ) && (
+          <>
+            {" "}
+            <i className="pl-key held" /> messages in the queue, none finished
+          </>
+        )}
         {rows.some(({ kind }) => kind === "background") && (
           <>
             {" "}

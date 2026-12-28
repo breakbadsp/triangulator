@@ -38,7 +38,9 @@ function Ready({
   const inRange = chosen && covers(chosen, view.range) ? chosen : null;
   const picked = inRange
     ? (stalls.find((stall) => covers(stall, inRange)) ?? inRange)
-    : worst;
+    : view.stuck
+      ? null
+      : worst;
   const index = stalls.findIndex((stall) => stall === picked);
   const known = view.moments[index];
   // The reply for a long range holds only its longest messages: enough to name
