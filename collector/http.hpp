@@ -543,7 +543,7 @@ class DashboardServer
     const auto& path = p_request.path_;
     if (path == "/api/replay" || path == "/api/history" ||
         path == "/api/resources" || path == "/api/pipeline/history" ||
-        path == "/api/pipeline/trace")
+        path == "/api/pipeline/spans" || path == "/api/pipeline/trace")
     {
       const auto stored = StoredTargetFor(p_request);
       if (!stored)
@@ -561,6 +561,10 @@ class DashboardServer
       else if (path == "/api/pipeline/history")
       {
         PipelineHistoryRoute(p_response, p_request, *stored);
+      }
+      else if (path == "/api/pipeline/spans")
+      {
+        PipelineSpansRoute(p_response, p_request, *stored);
       }
       else if (path == "/api/pipeline/trace")
       {
@@ -897,9 +901,11 @@ class DashboardServer
     RespondJson(p_response, 200, history);
   }
 
-  void PipelineTraceRoute(httplib::Response& p_response,
-                          const Request& p_request,
-                          const StoredTarget& p_target)
+  // Reads the longest stored spans of the requested range, or answers with an
+  // error.
+  std::optional<std::vector<collector::PipelineSpanRow>> ReadPipelineSpans(
+      httplib::Response& p_response, const Request& p_request,
+      const StoredTarget& p_target, std::size_t p_limit)
   {
     const double end = QueryNumber(p_request.query_, "end", WallNow());
     const double start = QueryNumber(p_request.query_, "start", end - 300);
@@ -909,13 +915,37 @@ class DashboardServer
     {
       Respond(p_response, 400, R"({"error":"a valid time range is required"})",
               "application/json");
+      return std::nullopt;
+    }
+    return collector::PipelineSpans(config_.data_dir_, start, end, p_limit,
+                                    p_target.filter_);
+  }
+
+  void PipelineSpansRoute(httplib::Response& p_response,
+                          const Request& p_request,
+                          const StoredTarget& p_target)
+  {
+    constexpr std::size_t kLimit = 512;
+    if (const auto spans =
+            ReadPipelineSpans(p_response, p_request, p_target, kLimit))
+    {
+      RespondJson(p_response, 200,
+                  PipelineSpansJson(*spans, spans->size() == kLimit));
+    }
+  }
+
+  void PipelineTraceRoute(httplib::Response& p_response,
+                          const Request& p_request,
+                          const StoredTarget& p_target)
+  {
+    const auto spans = ReadPipelineSpans(p_response, p_request, p_target, 4096);
+    if (!spans)
+    {
       return;
     }
-    const auto spans = collector::PipelineSpans(config_.data_dir_, start, end,
-                                                4096, p_target.filter_);
     const std::string name =
         p_target.filter_ ? p_target.filter_->id_ : std::string{"pipeline"};
-    const auto trace_json = RenderPerfettoTraceJson(name, 1, spans);
+    const auto trace_json = RenderPerfettoTraceJson(name, 1, *spans);
     p_response.set_header("Content-Disposition",
                           "attachment; filename=\"pipeline-trace.json\"");
     RespondJsonText(p_response, 200, trace_json);

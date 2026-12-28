@@ -198,10 +198,8 @@ class Ingest
             Pin(p_peer);
             const std::size_t count =
                 pipeline_->AcceptTailSpans(*pkt, p_now, span_rows_);
-            // The sampler sends the longest first. All 16 of each tick would
-            // need more space than the histograms.
             for (const auto& span :
-                 std::span{span_rows_}.first(std::min<std::size_t>(count, 4)))
+                 SelectStoredSpans(std::span{span_rows_}.first(count)))
             {
               if (auto saved = storage_.PipelineSpan(span); !saved)
               {

@@ -96,6 +96,7 @@ struct PipelineScratch final
   static constexpr std::size_t kInflightCap = 8192;  // power of 2
   static constexpr std::size_t kAliasCap = 4096;     // power of 2
   static constexpr std::size_t kProbeLimit = 16;
+  static constexpr std::size_t kTailPerStage = 4;
 
   struct InflightEntry
   {
@@ -125,6 +126,22 @@ struct PipelineScratch final
     // Queue depth relative to the start of the batch, and its highest value.
     std::int64_t depth_ = 0;
     std::int64_t depth_peak_ = 0;
+    // The longest spans of this tick, in no order.
+    std::array<pipeline_wire::TailSpan, kTailPerStage> tail_{};
+    std::size_t tail_count_ = 0;
+
+    // The place for a span with this total time, or nullptr when the stage
+    // already has kTailPerStage longer ones.
+    [[nodiscard]] pipeline_wire::TailSpan* TailPlace(
+        std::uint64_t p_total_ns) noexcept
+    {
+      if (tail_count_ < tail_.size())
+      {
+        return &tail_[tail_count_++];
+      }
+      auto& shortest = *std::ranges::min_element(tail_, {}, SpanTotal);
+      return p_total_ns > SpanTotal(shortest) ? &shortest : nullptr;
+    }
   };
 
   // One ring being merged. next_ and end_ are free-running event indexes.
@@ -147,9 +164,8 @@ struct PipelineScratch final
   // Index in descs_ for each stage ID, or -1.
   std::array<std::int8_t, pipemon_shm::kMaxStages> desc_index_{};
   std::array<RingCursor, pipemon_shm::kMaxThreads> cursors_{};
-  std::array<pipeline_wire::TailSpan, pipeline_wire::kMaxTailSpansPerPart>
+  std::array<pipeline_wire::TailSpan, pipemon_shm::kMaxStages * kTailPerStage>
       tail_spans_{};
-  std::size_t tail_count_ = 0;
   pipeline_wire::SchemaPacket schema_packet_{};
   pipeline_wire::StageHistPacket hist_packet_{};
   pipeline_wire::TailSpansPacket tail_packet_{};
@@ -251,21 +267,6 @@ struct PipelineScratch final
       }
     }
     return p_raw_id;
-  }
-
-  // Keeps the spans with the longest total time.
-  void OfferTail(const pipeline_wire::TailSpan& p_span) noexcept
-  {
-    if (tail_count_ < tail_spans_.size())
-    {
-      tail_spans_[tail_count_++] = p_span;
-      return;
-    }
-    auto shortest = std::ranges::min_element(tail_spans_, {}, SpanTotal);
-    if (SpanTotal(p_span) > SpanTotal(*shortest))
-    {
-      *shortest = p_span;
-    }
   }
 
   [[nodiscard]] static std::uint64_t SpanTotal(
@@ -413,7 +414,6 @@ class PipelineTarget final
 
   void LoadStages(PipelineScratch& p_scratch) const noexcept
   {
-    p_scratch.tail_count_ = 0;
     p_scratch.desc_index_.fill(-1);
     for (std::uint32_t index = 0; index < stage_count_; ++index)
     {
@@ -619,6 +619,13 @@ class PipelineTarget final
     const bool queued = p_entry.enqueue_tsc_ != 0 &&
                         p_entry.dequeue_tsc_ >= p_entry.enqueue_tsc_;
     const auto start = queued ? p_entry.enqueue_tsc_ : p_entry.dequeue_tsc_;
+    const auto wait_ns =
+        pipemon_shm::TscToNs(p_entry.dequeue_tsc_ - start, tsc_hz_);
+    auto* const place = accum.TailPlace(wait_ns + svc_ns);
+    if (place == nullptr)
+    {
+      return;
+    }
     const bool dropped = p_event.kind_ == static_cast<std::uint8_t>(
                                               pipemon_shm::EventKind::Drop);
     const auto& desc = p_scratch.descs_[static_cast<std::size_t>(
@@ -632,12 +639,12 @@ class PipelineTarget final
     {
       flags |= static_cast<std::uint8_t>(pipeline_wire::SpanFlags::Substage);
     }
-    p_scratch.OfferTail(pipeline_wire::TailSpan{
+    *place = pipeline_wire::TailSpan{
         .msg_id_ = p_msg_id,
         .enqueue_ns_ = WallNs(p_clock, start),
         .dequeue_ns_ = WallNs(p_clock, p_entry.dequeue_tsc_),
         .exit_ns_ = WallNs(p_clock, p_event.tsc_),
-        .wait_ns_ = pipemon_shm::TscToNs(p_entry.dequeue_tsc_ - start, tsc_hz_),
+        .wait_ns_ = wait_ns,
         .svc_ns_ = svc_ns,
         .drop_reason_ =
             dropped ? static_cast<std::uint32_t>(p_event.aux_id_) : 0u,
@@ -645,7 +652,7 @@ class PipelineTarget final
         .stage_id_ = p_event.stage_id_,
         .flags_ = flags,
         .msg_type_ = p_event.msg_type_,
-        .meta_ = p_event.meta_});
+        .meta_ = p_event.meta_};
   }
 
   template <typename TSend>
@@ -700,26 +707,53 @@ class PipelineTarget final
     }
   }
 
-  // Sends the longest spans of this tick, longest first.
+  // Sends the longest span of each stage, then the longest of the others. By
+  // length alone, one stage with a full queue takes all places, and the work of
+  // another stage at that moment stays unknown.
   template <typename TSend>
-  static void SendTail(pipeline_wire::Header p_header,
-                       PipelineScratch& p_scratch, TSend&& p_send) noexcept
+  void SendTail(pipeline_wire::Header p_header, PipelineScratch& p_scratch,
+                TSend&& p_send) const noexcept
   {
-    if (p_scratch.tail_count_ == 0)
+    auto& spans = p_scratch.tail_spans_;
+    std::size_t firsts = 0;
+    std::size_t count = 0;
+    for (std::uint32_t index = 0; index < stage_count_; ++index)
+    {
+      const auto& accum = p_scratch.stages_[p_scratch.descs_[index].stage_id_];
+      const auto tail = std::span{accum.tail_}.first(accum.tail_count_);
+      const auto longest =
+          std::ranges::max_element(tail, {}, PipelineScratch::SpanTotal);
+      for (auto it = tail.begin(); it != tail.end(); ++it)
+      {
+        spans[count] = *it;
+        if (it == longest)
+        {
+          std::swap(spans[firsts++], spans[count]);
+        }
+        ++count;
+      }
+    }
+    if (count == 0)
     {
       return;
     }
-    const auto spans =
-        std::span{p_scratch.tail_spans_}.first(p_scratch.tail_count_);
-    std::ranges::sort(spans, std::ranges::greater{},
-                      PipelineScratch::SpanTotal);
+    const auto longest_first = [](std::span<pipeline_wire::TailSpan> p_spans)
+    {
+      std::ranges::sort(p_spans, std::ranges::greater{},
+                        PipelineScratch::SpanTotal);
+    };
+    longest_first(std::span{spans}.first(firsts));
+    longest_first(std::span{spans}.subspan(firsts, count - firsts));
+    const auto sent = std::span{spans}.first(
+        std::min(count, pipeline_wire::kMaxTailSpansPerPart));
+    longest_first(sent);
     p_header.kind_ = pipeline_wire::PartKind::TailSpans;
-    p_header.count_ = static_cast<std::uint16_t>(spans.size());
+    p_header.count_ = static_cast<std::uint16_t>(sent.size());
     auto& packet = p_scratch.tail_packet_;
     packet.header_ = p_header;
-    std::ranges::copy(spans, packet.spans_.begin());
+    std::ranges::copy(sent, packet.spans_.begin());
     p_send(wire::AsBytes(packet).first(
-               pipeline_wire::TailSpansDatagramSize(spans.size())),
+               pipeline_wire::TailSpansDatagramSize(sent.size())),
            "pipeline tail spans");
   }
 

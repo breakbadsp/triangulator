@@ -4280,6 +4280,58 @@ void TestPipelineIngestStorage()
           "stored tail span over the SLA");
 }
 
+// One tick of a stall: 13 messages wait in one queue, and two other stages have
+// one slow span each. A quiet tick stores 4 spans.
+void TestStoredSpansOfAStall()
+{
+  const auto span =
+      [](std::uint16_t p_stage, std::uint64_t p_id, std::uint64_t p_ns)
+  {
+    PipelineSpanRow row{};
+    row.stage_id_ = p_stage;
+    row.msg_id_ = p_id;
+    row.svc_ns_ = p_ns;
+    return row;
+  };
+  std::vector<PipelineSpanRow> stall;
+  for (std::uint64_t i = 0; i < 13; ++i)
+  {
+    stall.push_back(span(3, i, 110'000'000 - i * 1'000'000));
+  }
+  stall.push_back(span(9, 100, 76'000'000));
+  stall.push_back(span(6, 101, 2'000'000));
+  stall.push_back(span(2, 102, 11'000));
+  const auto stored = SelectStoredSpans(stall);
+  std::vector<std::uint64_t> ids;
+  for (const auto& row : stored)
+  {
+    ids.push_back(row.msg_id_);
+  }
+  Require(ids == std::vector<std::uint64_t>{0, 100, 101, 1, 2, 3, 4, 5},
+          "the longest slow span of each stage, then the longest others");
+
+  std::vector<PipelineSpanRow> quiet;
+  for (std::uint64_t i = 0; i < 16; ++i)
+  {
+    quiet.push_back(span(static_cast<std::uint16_t>(i % 8), i, 50'000 - i));
+  }
+  Require(SelectStoredSpans(quiet).size() == 4 && quiet[3].msg_id_ == 3,
+          "a quiet tick stores the 4 longest");
+  Require(SelectStoredSpans(std::span{quiet}.first(2)).size() == 2,
+          "a tick with 2 spans stores both");
+
+  // 1,700,000,000 s in nanoseconds is more than a JavaScript number can hold.
+  stall.resize(1);
+  stall[0].enqueue_ns_ = 1'700'000'000'000'000'123ULL;
+  stall[0].dequeue_ns_ = stall[0].enqueue_ns_ + 7;
+  const auto json = PipelineSpansJson(stall, false);
+  Require(Field(json, "base_ns").AsString() == "1700000000000000123" &&
+              Field(Field(json, "spans").AsArray()[0], "start_ns").AsInt() == 0,
+          "exact times");
+  Require(Field(PipelineSpansJson({}, false), "spans").AsArray().empty(),
+          "no spans");
+}
+
 // Two messages wait and run in one stage at the same time. A slice of a thread
 // track cannot partly overlap another one, so each span is an async pair.
 void TestPerfettoOverlappingMessages()
@@ -4512,6 +4564,7 @@ int main()
     TestCollectorRestartRebindsEveryTarget();
     TestLegacyOwnerUsesSmallestSenderForWatches();
     TestPipelineIngestStorage();
+    TestStoredSpansOfAStall();
     TestPerfettoOverlappingMessages();
     TestPipelineEndsWithItsSession();
     TestPipelineBuckets();

@@ -18,6 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../common/pipeline_wire.hpp"
@@ -196,6 +197,75 @@ template <typename TCount>
                    {"hi_ns", static_cast<std::int64_t>(bounds.hi_ns_)}});
   }
   return edges;
+}
+
+// Moves the spans that go to disk to the front, and returns them. The sampler
+// sends the longest first. All 16 of each tick would need more space than the
+// histograms, so a tick stores 4, or 8 when it has slow spans. The longest slow
+// span of each stage goes first: the dashboard shows what else ran during a
+// stall, and one full queue must not push that out.
+[[nodiscard]] inline std::span<const PipelineSpanRow> SelectStoredSpans(
+    std::span<PipelineSpanRow> p_spans) noexcept
+{
+  constexpr std::size_t kQuiet = 4;
+  constexpr std::size_t kSlow = 8;
+  constexpr std::uint64_t kSlowNs = 1'000'000;
+  std::array<bool, pipeline_wire::kMaxStages> seen{};
+  const auto slow = [](const PipelineSpanRow& p_span)
+  {
+    return p_span.wait_ns_ + p_span.svc_ns_ >= kSlowNs ||
+           (p_span.flags_ & kSpanOverSla) != 0;
+  };
+  std::size_t firsts = 0;
+  std::size_t slow_count = 0;
+  for (std::size_t index = 0; index < p_spans.size(); ++index)
+  {
+    if (!slow(p_spans[index]))
+    {
+      continue;
+    }
+    ++slow_count;
+    const auto stage = p_spans[index].stage_id_ % pipeline_wire::kMaxStages;
+    if (!std::exchange(seen[stage], true))
+    {
+      // Keeps the order of the others. std::stable_partition can allocate.
+      const auto part = p_spans.subspan(firsts, index + 1 - firsts);
+      std::ranges::rotate(part, part.end() - 1);
+      ++firsts;
+    }
+  }
+  return p_spans.first(
+      std::min(p_spans.size(), std::clamp(slow_count, kQuiet, kSlow)));
+}
+
+// Renders the stored spans for the dashboard. A JSON number in JavaScript has
+// 53 bits, so the times are offsets from base_ns, and base_ns is text.
+[[nodiscard]] inline Json PipelineSpansJson(
+    const std::vector<PipelineSpanRow>& p_spans, bool p_truncated)
+{
+  const auto start = [](const PipelineSpanRow& p_span)
+  {
+    return p_span.enqueue_ns_ != 0 ? p_span.enqueue_ns_ : p_span.dequeue_ns_;
+  };
+  const std::uint64_t base =
+      p_spans.empty() ? 0
+                      : start(*std::ranges::min_element(p_spans, {}, start));
+  JsonArray rows;
+  rows.reserve(p_spans.size());
+  for (const auto& span : p_spans)
+  {
+    rows.emplace_back(
+        JsonObject{{"stage_id", static_cast<std::int64_t>(span.stage_id_)},
+                   {"msg_id", std::to_string(span.msg_id_)},
+                   {"start_ns", static_cast<std::int64_t>(start(span) - base)},
+                   {"wait_ns", static_cast<std::int64_t>(span.wait_ns_)},
+                   {"svc_ns", static_cast<std::int64_t>(span.svc_ns_)},
+                   {"tid", static_cast<std::int64_t>(span.tid_)},
+                   {"flags", static_cast<std::int64_t>(span.flags_)}});
+  }
+  return JsonObject{{"base_ns", std::to_string(base)},
+                    {"truncated", p_truncated},
+                    {"spans", std::move(rows)}};
 }
 
 // Renders a Perfetto-compatible Chrome Trace JSON document from stored or live
