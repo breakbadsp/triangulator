@@ -1,7 +1,7 @@
 import type { HelpTopicId } from "../help/topics";
 export type Level = "critical" | "serious" | "warning" | "info" | "good";
 export type FindingType =
-  "monitor" | "threads" | "watched" | "resources" | "memory";
+  "monitor" | "threads" | "watched" | "resources" | "memory" | "pipeline";
 export interface Finding {
   type: FindingType;
   level: Level;
@@ -20,6 +20,8 @@ export interface Finding {
     activity?: string;
     session?: string | null;
     generation?: number;
+    /** The page section with the details. */
+    section?: "pipeline";
   };
 }
 export const LEVEL_ORDER: readonly Level[] = [

@@ -4456,6 +4456,72 @@ void TestPipelineEndsWithItsSession()
           "the last second of the old process is stored");
 }
 
+// The sampler ticks at 5 Hz and not on the second. Each stored row must hold
+// the ticks of one second, so that no second looks empty.
+void TestPipelineRowsFollowSeconds()
+{
+  MonitorFixture fixture;
+  Config config;
+  config.max_targets_ = 1;
+  TargetFleet fleet{config, 1'700'000'000, fixture.storage_, fixture.sink_};
+  const PeerText peer{"127.0.0.1"};
+  target_wire::Packet target;
+  target.session_ = 1;
+  target.pid_ = 123;
+  target.process_start_ = 1;
+  target.effective_millihz_ = 5000;
+  target.configured_millihz_ = 5000;
+  target_wire::SetText(target.host_, "host-a");
+  target_wire::SetText(target.target_, "orders");
+  Require(fleet.Handle(wire::AsBytes(target), peer, 1'700'000'000).has_value(),
+          "announcement handled");
+  // 30 ticks: 1.17 s, 1.37 s, ... 6.97 s.
+  for (std::uint32_t tick = 0; tick < 30; ++tick)
+  {
+    const auto at = 1'170'000'000ULL + tick * 200'000'000ULL;
+    pipeline_wire::StageHistPacket hist{};
+    hist.header_ =
+        pipeline_wire::Header{.kind_ = pipeline_wire::PartKind::StageHist,
+                              .part_ = 0,
+                              .parts_ = 1,
+                              .session_ = 1,
+                              .sequence_ = 1 + tick,
+                              .pid_ = 123,
+                              .monotonic_ns_ = at,
+                              .wall_ns_ = 1'700'000'000'000'000'000ULL + at,
+                              .interval_ms_ = 200,
+                              .count_ = 1};
+    hist.stage_id_ = 3;
+    hist.enqueued_ = hist.dequeued_ = hist.exited_ = 10 + tick;
+    hist.svc_buckets_[pipeline_wire::BucketIndex(10'000)] = 1;
+    Require(fleet
+                .Handle(wire::AsBytes(hist), peer,
+                        1'700'000'000.0 + static_cast<double>(at) / 1e9)
+                .has_value(),
+            "histogram handled");
+  }
+  auto& slot = *fleet.Slots().front();
+  Require(slot.ingest_.StorePipeline(1'700'000'010.0).has_value(),
+          "store the last second");
+  fixture.storage_.RememberTarget(1, "host-a", "orders", 123, 1,
+                                  1'700'000'000.0);
+  Require(fixture.storage_.Flush(1'700'000'010.0).has_value(), "flush");
+  const auto history = PipelineHistory(
+      fixture.directory_.Path(), 1'700'000'000.0, 1'700'000'010.0, 1.0,
+      TargetFilter{"host-a", "orders", "", false});
+  std::vector<std::pair<double, double>> seconds;
+  for (const auto& point : Field(history, "series").AsArray())
+  {
+    seconds.emplace_back(Field(point, "ts").AsNumber() - 1'700'000'000.0,
+                         Field(point, "rate_hz").AsNumber());
+  }
+  // The first tick has only the starting point of the counters.
+  Require(seconds ==
+              std::vector<std::pair<double, double>>{
+                  {1, 4}, {2, 5}, {3, 5}, {4, 5}, {5, 5}, {6, 5}},
+          "one row for each second");
+}
+
 void TestPipelineBuckets()
 {
   PipelineCounts counts{};
@@ -4567,6 +4633,7 @@ int main()
     TestStoredSpansOfAStall();
     TestPerfettoOverlappingMessages();
     TestPipelineEndsWithItsSession();
+    TestPipelineRowsFollowSeconds();
     TestPipelineBuckets();
     std::puts(
         "C++ collector tests passed (decoding, classification, ticks, "

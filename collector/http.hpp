@@ -895,7 +895,7 @@ class DashboardServer
       return;
     }
     const double bucket =
-        std::max({1.0, least_bucket, std::ceil((end - start) / 240.0)});
+        std::max({1.0, least_bucket, std::ceil((end - start) / 310.0)});
     const auto history = collector::PipelineHistory(
         config_.data_dir_, start, end, bucket, p_target.filter_);
     RespondJson(p_response, 200, history);

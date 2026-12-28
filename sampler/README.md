@@ -116,6 +116,9 @@ work for it. A configuration reload cannot turn it on.
 - The sampler sends histograms, not events. At 50,000 messages/s the events are
   6 MB/s, and one lost datagram breaks the pairs in it. SLA checks, rates, and
   percentiles stay in the collector.
+- With the histograms go the 4 longest messages of each stage, up to 16 in a
+  tick. One list for all stages would hold only the stage that is always slow,
+  such as a disk sync, and lose the message that waited for it.
 
 ## CPU budget
 

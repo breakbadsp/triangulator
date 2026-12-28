@@ -962,11 +962,11 @@ const topics = {
       "With each memory sample (every 30 s by default), the sampler reads fields 10 and 12 of `/proc/PID/stat`: the minor and major faults of the whole process since it started, including threads that have ended. Check it yourself: `ps -o min_flt,maj_flt -p PID`.",
   },
   pipeline: {
-    title: "Pipeline stages and latency histograms",
+    title: "Pipeline: where messages wait and work",
     source:
-      "`/dev/shm/pipemon_<pid>` → sampler (`--enable-pipeline`, `TPIP` UDP) → collector (`/api/pipeline/live`, `/api/pipeline/history`, `/api/pipeline/trace`)",
+      "`/dev/shm/pipemon_<pid>` → sampler (`--enable-pipeline`, `TPIP` UDP) → collector (`/api/pipeline/history`, `/api/pipeline/spans`, `/api/pipeline/trace`)",
     sourceDetail:
-      "When triangulator-sampler starts with `--enable-pipeline`, it reads lock-free SHM stage counters and trace rings for each monitored PID, puts the latencies into histograms of 96 logarithmic buckets, and sends `TPIP` datagrams to the collector. The collector stores one row for each active stage and second in the SQLite day files. A percentile is the middle of its bucket, so it can be up to 13% off; a maximum is exact. The SLA applies to the service time. The number of breaches is a lower bound, because it leaves out the bucket that holds the SLA. The Perfetto file holds the 4 longest spans of each sampler tick.",
+      "The process writes the time at which each message enters and leaves each stage. The sampler puts the times into histograms of 96 logarithmic buckets, and also sends the 4 longest messages of each stage, up to 16, in each tick. The collector stores one row for each active stage and second, and 4 to 8 of the longest messages of each tick. Usual means the median. A median or percentile is the middle of its bucket, so it can be up to 13% off; a longest time is exact. The line for a stall is the sum of the work limits that the program sets for its stages, without the parts of a stage. Stalls in neighbouring seconds count as one. Counts over a line or a limit leave out the bucket that holds it, so they are the least possible number. Background work is a stage with no limit and no queue, in a program that sets limits for others. The page compares times only. It does not know the cause.",
   },
 } as const;
 

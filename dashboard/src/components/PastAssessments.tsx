@@ -10,6 +10,7 @@ export const HISTORY_TYPES: Record<FindingType, string> = {
   watched: "Watched threads",
   resources: "Resources & network",
   memory: "Memory",
+  pipeline: "Pipeline",
 };
 export const HISTORY_LEVELS = [
   ["critical", "Critical"],
