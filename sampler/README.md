@@ -6,6 +6,8 @@ Read Linux thread and resource data. Send samples to the collector over UDP.
   <img src="../docs/assets/sampler-flow.svg" alt="The sampler reads the target process through /proc, samples threads at 0.2 to 10 Hz, and sends UDP datagrams to the collector." width="100%">
 </p>
 
+*(Note: the diagram above shows an earlier version; PID selection was removed and targets are now selected by process name or pattern only.)*
+
 ## Design constraints
 
 The sampler must keep its overhead on the target host negligible. Run exactly
@@ -40,8 +42,11 @@ Every second memory sample, starting with the first, also reads
 `/proc/PID/maps`. The others carry only the summary, so the mapping count and
 the layout update every second interval.
 Set `resource_interval_s` or `memory_interval_s` to `0` to disable that source.
-Both intervals are limited by the thread sampling frequency. See
-[target impact](../docs/target-impact.md) for measured costs and limits.
+Set `status_fallback = false` to disable `/proc/PID/status` fallback reads when
+needed. Both intervals are limited by the thread sampling frequency. See
+[heavy-probe measurements](../docs/sampler-performance-optimisations.md#heavy-probe-measurements)
+for resource and memory-map costs, and [target impact](../docs/target-impact.md)
+for thread-sampling core-placement impact.
 
 ## Run separately
 
@@ -78,8 +83,15 @@ table fails at startup with an error that shows the `process_names` line to
 use. A reload with such a key keeps the previous configuration.
 
 Each target has its own session. A process restart changes only that session.
-A global setting change starts new sessions for all targets. The sampler shares one
-process-name scan and one descriptor budget. One tick runs at most one heavy
+Reloading `rate_hz`, `cpu_budget_pct`, `collector`, `status_fallback`,
+`resource_interval_s`, or `memory_interval_s` starts new sessions for all
+targets; changes to `process_names`, `process_patterns`, `critical_names`,
+`critical_extra_budget_pct`, and `max_targets` keep existing sessions for
+retained slots (shrinking `max_targets` releases slots above the new limit).
+The sampler shares one process-name scan, one descriptor budget, and a shared
+`sock_diag` cache across targets. Quiet sleeping threads whose `schedstat`
+counters and `wchan` have not changed skip `stat` and `io` reads (two reads
+instead of four). One tick runs at most one heavy
 scan (resources or memory maps), so all targets together get one heavy scan
 per tick. A cycle gives each target one resource scan, and memory maps one
 turn when a sample is busy or due. When the targets ask for more than that,
@@ -93,11 +105,26 @@ a resource sample every 3.2 to 3.4 s, and a memory-map sample about every
 cycles, so the 16 samples need at most 17 turns together to stay within
 60 s. The collector measures the real interval, and the dashboard shows it
 next to the configured one. Raise `rate_hz` or the intervals, or disable a
-source, to avoid the stretch. Exit-log reads share
-one time limit of at most 50 ms for the full tick.
+source, to avoid the stretch. Exit-log reads share one time limit of
+`min(tick_interval / 4, 50 ms)` for the full tick (for example 25 ms at 10 Hz,
+50 ms at 5 Hz or slower).
 
-The sampler sends TTGT at session start and every 10 seconds. Upgrade the
-collector first. Older collectors count TTGT as an invalid packet.
+### Wire datagrams, identity, exits, and logging
+
+The sampler emits seven UDP datagram types (all non-blocking):
+
+- `TMON` v2: per-tick thread samples (with effective sample interval).
+- `TRES` v1: resource counters and up to 24 fullest sockets.
+- `TVMA` v1: memory summary and (every second sample) up to 1,000 coalesced regions.
+- `TPIN` v1: process identity every 10 seconds (`cmdline`, `exe`, `cwd`, `ppid`, credentials/capabilities/seccomp/`cpus_allowed`, and `oom_score_adj`).
+- `TEND` v2: exit reports collected via `pidfd_open`/`PIDFD_GET_INFO` (Linux 6.15+) or zombie `/proc/PID/stat` field 52 and best-effort `/dev/kmsg` reads (matching names across nested PID namespaces when readable under `kernel.dmesg_restrict`), repeated for 5 ticks to tolerate UDP loss.
+- `TTGT` v1: target announcements and releases, sent at session start, every 10 seconds, immediately on effective rate, `excluded`, or `flags` changes, and on every tick while releasing. Upgrade the collector first; older collectors count `TTGT` as an invalid packet.
+- `TPIP` v1: opt-in pipeline schemas, 96-bucket stage histograms, and tail spans when started with `--enable-pipeline`.
+
+Warnings go to non-blocking stderr with UTC timestamps and rate limiting (at
+most once per 60 seconds per warning kind). Startup, reload, and per-target
+monitoring start/end lifecycle lines are bounded to at most 10 lines per
+60 seconds per target.
 
 ## Pipeline stages of an instrumented process
 
@@ -116,9 +143,17 @@ work for it. A configuration reload cannot turn it on.
 - The sampler sends histograms, not events. At 50,000 messages/s the events are
   6 MB/s, and one lost datagram breaks the pairs in it. SLA checks, rates, and
   percentiles stay in the collector.
-- With the histograms go the 4 longest messages of each stage, up to 16 in a
-  tick. One list for all stages would hold only the stage that is always slow,
-  such as a disk sync, and lose the message that waited for it.
+- With the histograms go up to 4 longest messages of each stage, sent in one
+  datagram of at most 16 tail spans per tick (first taking the single longest
+  span of each stage, then filling remaining slots with the longest remaining
+  spans). One list for all stages would hold only the stage that is always
+  slow, such as a disk sync, and lose the message that waited for it.
+- Note on helper scripts: `scripts/start.sh` launches the sampler with only the
+  config path (it does not pass `--enable-pipeline`), and `scripts/set-rate.sh`
+  and dashboard local target controls expect a 2-argument command line
+  (`[binary, config]`). Start the sampler directly when using
+  `--enable-pipeline`, and edit `sampler.toml` directly to change rates or
+  targets.
 
 ## CPU budget
 
@@ -133,11 +168,15 @@ increases by 25%, up to `rate_hz`. Without critical targets, all targets use
 the same effective rate. A rate change keeps their sessions.
 
 `critical_names` lists exact names from `process_names`. While a critical
-target has a process, the CPU ceiling is `cpu_budget_pct` plus
+target has a process (plus a 5-second hold across brief critical-target
+restarts), the CPU ceiling is `cpu_budget_pct` plus
 `critical_extra_budget_pct` (default 5, range 0..50). A cut slows the other
 targets first, against `cpu_budget_pct`: they are sampled on every Nth tick
 only, down to 0.2 Hz. The critical targets slow down only when the total use is
-above the ceiling and the other targets are at 0.2 Hz. One CPU total is
+above the ceiling and the other targets are at 0.2 Hz. Recovery is staged in
+reverse: the critical rate rises once total use stays below 60% of the ceiling
+for five seconds, and non-critical targets step back up once total use stays
+below 60% of `cpu_budget_pct`. One CPU total is
 measured, not the cost of each target: a per-target clock read would add a
 syscall per target per tick, and discovery and the heavy scans belong to no
 target. The ceiling decision uses five seconds of the ticks that sample a live critical target, added up across gaps, so a target that is live for less than five seconds at a time is held to it too. A critical name with no running process does not raise the ceiling. TMON reports the effective interval.
@@ -169,8 +208,10 @@ are not, unless a rule matches their names too. A child that a rule selects
 is collected once, as its own match.
 
 A scan starts no more often than once every 10 seconds. Each sampling tick examines
-at most 512 `/proc` directory entries, each with at most 16 bounded 15-byte
-rule comparisons and one `/proc/PID/stat` read (name and start time).
+at most 512 `/proc` directory entries. For non-tracked PIDs, it reads
+`/proc/PID/comm` first and checks at most 16 bounded 15-byte rules, opening
+`/proc/PID/stat` (name and start time) only for already-tracked PIDs, matching
+candidates, or names containing `\` or `\n`.
 At pass end, at most 32 fixed candidates get one identity check. Admission
 selects the lowest candidate PIDs, with reserved waiting-name slots first.
 Existing instances stay. Failed identity checks wait for another pass. The last
@@ -195,14 +236,14 @@ at a limit of one each second. Invalid or unreadable files keep the previous
 valid configuration. A lost watch queues a reload and retries after 10 seconds;
 recovery queues another reload. `SIGHUP` works while the watch is unavailable.
 
-Dashboard Add and Remove are local testing controls. Add in list mode needs
-one exact name and persists in this file. Remove deletes that exact-name
+Dashboard Add and Remove are local testing controls. Add needs one exact name
+and persists it in `process_names` in this file. Remove deletes that exact-name
 rule and stops every matching instance. A pattern that also selects the name
 blocks Remove. Edit patterns on the monitored host. The collector and helper
 both check this restriction. A rename after admission also blocks Remove: the
-ID keeps the old name, so the collector cannot name the current rule. Legacy table controls keep their existing form.
-Upgrade the collector first: discovery uses the two TTGT reserved bytes for
-selection, release, and a capped excluded count. Legacy packets keep zeroes.
+ID keeps the old name, so the collector cannot name the current rule.
+Upgrade the collector first: `TTGT` carries `flags` (selection and release) and
+a capped `excluded` count. Older collectors ignore or reject those packets.
 UDP is lossy: five release notices reduce loss but cannot guarantee delivery.
 The collector keeps history and rejects released sessions using its bounded
 1024-entry retired-session cache. Idle expiry handles lost release notices.

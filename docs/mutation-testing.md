@@ -17,10 +17,19 @@ rm -rf mutants/
 ```
 
 The removal clears cached results, including results from earlier runs. This
-ensures test changes are checked. This mutates `alerting/` and runs
-`tests/test_alerting.py`. The tool keeps its
+ensures test changes are checked. By default (`pyproject.toml`), this mutates
+`alerting/` and runs only `tests/test_alerting.py`; mutations in `daemon.py`
+and `monitor.py` need `tests/test_alerting_daemon.py` and
+`tests/test_monitor.py` added to the selection to be killed. The tool keeps its
 working copies and results in `mutants/`. See a change with
 `/tmp/triangulator-mutation-venv/bin/mutmut show <mutant-name>`. Delete `mutants/` to start a fresh run.
+
+## Sampler
+
+`tests/mutate_sampler.py` runs targeted source mutations against
+`sampler/parsing.hpp` using `tests/sampler_test.cpp` (`python3 tests/mutate_sampler.py`).
+*(Note: its second mutation currently searches for `if (token.size() != 1)` and
+needs updating to match `state_token.size() != 1` in `sampler/parsing.hpp`.)*
 
 ## Dashboard
 

@@ -16,8 +16,8 @@ then give the item to one agent), `Accepted` (design agreed, not built).
 
 ### REQ-0001: Agent access to incident history
 
-Status: Implemented for the approved four-step scope. Priority: Highest.
-The runbook, long-term tier, read-only SQL, `list_sessions`, and `correlate` remain open.
+Status: Open (four-step PR #202 scope implemented; runbook, long-term tier,
+read-only SQL, `list_sessions`, and `correlate` remain open). Priority: Highest.
 
 #### Need
 
@@ -64,19 +64,19 @@ answer these questions from the collected data:
    comparison with a baseline, and references to the raw rows. Kinds include
    CPU saturation, run-queue delay, memory pressure or major faults, I/O
    stall, PSI pressure, process exit or OOM, thread stall, and socket
-   backlog. Decide whether the alerting program is this detector, so that
-   one rule set serves both alerts and agents.
+   backlog. *(Decided in PR #202: `tri-scout scan` is separate from `alerting/`
+   and reuses `dashboard/src/lib/assess`.)*
 2. **Agent tools.** One read-only program, for example an MCP server, with:
-   - `list_targets`, `list_sessions`
-   - `episodes(window)`, `episode_detail(id)`
-   - `current_status()`: open episodes, and recent minutes compared with a
+   - `list_targets` *(implemented)*, `list_sessions` *(open)*
+   - `episodes(window)`, `episode_detail(id)` *(delivered as `list_incidents`, `get_incident`)*
+   - `current_status()` *(delivered as `status_now`)*: open episodes, and recent minutes compared with a
      baseline
-   - `correlate(episode)`: first signal to move, contributing threads,
+   - `correlate(episode)` *(open)*: first signal to move, contributing threads,
      exits, PSI, and changes compared with the last good period
-   - `compare(window_a, window_b)`, `top_threads(metric, window, n)`
+   - `compare(window_a, window_b)`, `top_threads(metric, window, n)` *(implemented)*
    - `timeseries(target, thread, metric, window, step)`, downsampled in the
-     tool
-   - read-only SQL with a row limit, and a schema glossary
+     tool *(implemented)*
+   - read-only SQL with a row limit, and a schema glossary *(open)*
 3. **Runbook.** For each episode kind: likely causes and workarounds.
 4. **Long-term tier.** Episodes and 1-minute rollups kept longer than the
    7-day raw retention, for recurrence and trend questions.
@@ -105,9 +105,9 @@ answer these questions from the collected data:
   runtime `node_modules`. It has two modes:
   - `tri-scout scan`: a long-running process on the collector host. It reads
     every recording in the day files in read-only mode, applies the rules,
-    and stores incidents in `data/scout/incidents.sqlite3`. It checks every
-    recording, not the Timeline sample of at most 120 recordings per period,
-    so it does not miss a short incident.
+    and stores incidents in `$TRIANGULATOR_HOME/data/scout/incidents.sqlite3`.
+    It checks every recording, not the Timeline sample of at most 120
+    recordings per period, so it does not miss a short incident.
   - `tri-scout serve`: the MCP server, on stdio. The client starts it, on the
     collector host or through `ssh`. Register it as `tri`, for example
     `claude mcp add tri -- node /opt/triangulator/tri-scout.mjs serve`.
@@ -117,24 +117,18 @@ answer these questions from the collected data:
 - **Optional deploy.** `make all`, `make release`, and the sampler and
   collector packages do not contain `tri-scout`. It is a separate release
   file. `scripts/start.sh` starts `tri-scout scan` only when the file is
-  present and the switch is on, and says nothing when the file is absent.
+  present and the switch is on, and says nothing when the file is absent
+  (`scripts/stop.sh` stops only the sampler and collector).
 - **Switch.** `[scout] enabled` in `collector.toml`, `false` by default. When
   it is off, both modes exit with status 2 at start. `serve` reads it again
   on each tool call and `scan` on each pass. The collector ignores the table.
 - **Safety.** No collector, sampler, `common/`, or day-file format changes.
-  `serve` sends only GET requests that the dashboard already sends. The
-  day files use WAL, so a reader does not block the collector writer.
+  For live and history tools, `serve` sends only GET requests that the
+  dashboard already sends; `list_incidents` and `get_incident` read
+  `incidents.sqlite3` directly in read-only mode. The day files use WAL, so a
+  reader does not block the collector writer.
 - **Delivery:** (1) switch, `list_targets`, `status_now`; (2) `scan` and the
   incident store; (3) `list_incidents`, `get_incident`; (4) `timeseries`,
   `top_threads`, `compare`, and the release file.
 - **Not in this series:** `list_sessions`, `correlate`, read-only SQL, the
   runbook, and the long-term tier.
-
-## Target configuration
-
-### REQ-0024: Local target configuration and discovery
-
-Status: Implemented. Source identifier: REQ-TARGET-001 in PR194.
-
-The requirement and acceptance criteria are in
-[Local configuration and discovery](multi-target-design.md#req-0024-local-configuration-and-discovery).

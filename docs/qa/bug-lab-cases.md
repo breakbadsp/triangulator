@@ -1,7 +1,7 @@
 # Bug lab cases
 
 - Fixture: [bugbench.c](../../bug-lab/bugbench.c). Compile only the fixture; test downloaded product binaries.
-- Use QA-001 setup, isolated scratch storage, and one owned scenario at a time. Select the fixture PID, not its wrapper.
+- Use QA-001 setup, isolated scratch storage, and one owned scenario at a time. Configure `process_names` or `process_patterns` (for example `bb-*`), open the fixture's tile on **Targets**, and verify the displayed PID matches the fixture, not its wrapper.
 - Record package version, fixture revision and hash, compiler, host limits, and configuration.
 - Use 2 Hz thread samples, 2-second resource samples, 5-second memory samples, and 5-second recordings. Record changes.
 - Run QA-101 first. Run each fault for at least 30 seconds longer than observation. Observe for 70 seconds unless the row says otherwise.
@@ -13,7 +13,7 @@
 | Case ID | Scenario | Feature | Priority | Additional setup | Expected results |
 | --- | --- | --- | --- | --- | --- |
 | QA-101 | `healthy` | Control | High | Run in an unconstrained scope with no unrelated pressure. | The selected healthy process has no resource-fault warning. Idle workers do not cause a lock, leak, or saturation warning. |
-| QA-102 | `cpu-spin` | CPU saturation | High | None. | Overview identifies `worker-hot` as saturating a core. Its thread detail shows high CPU use. |
+| QA-102 | `cpu-spin` | CPU saturation | High | None. | **Summary** identifies `worker-hot` as saturating a core. Its thread detail shows high CPU use. |
 | QA-103 | `cpu-oversub` | CPU scheduling | High | Confirm that more runnable workers exist than available cores. | The dashboard reports threads waiting for CPU and shows run delay. It does not attribute this to a nonexistent CPU quota. |
 | QA-104 | `cpu-throttle` | CPU quota | High | Start in a user scope with `CPUQuota=50%`. | The dashboard identifies quota throttling and the 0.50-core quota. The resource section shows throttled periods. |
 | QA-105 | `yield-storm` | Kernel CPU time | Medium | Confirm sustained high system CPU time in the fixture. | The saturated-thread finding identifies CPU spent in the kernel and suggests a polling or yield loop. |
@@ -31,4 +31,4 @@
 | QA-117 | `listen-full` | Listen backlog | High | Confirm a full listen queue or dropped incoming connections. | Resources reports listen-queue pressure or incoming drops. SYN-SENT sockets do not get a zero-window peer finding. |
 | QA-118 | `thread-churn` | Sampling limits | High | Run with the documented sampling rate. | Thread creation and exit counts are identified as a lower bound. Help explains that short-lived threads can be missed. Low sampled counts are not presented as proof of no churn. |
 | QA-119 | `thread-leak` | Sustained thread growth | High | Observe for at least 165 seconds. Confirm continuing count growth. | The assessment reports sustained thread-count growth. The thread count increases; the finding distinguishes sustained growth from a short startup burst. The Targets page, tri-scout `status_now`, and a recording give the same finding without an open tab. |
-| QA-120 | `stopped` | Stopped process | High | Run `healthy`. After 45 seconds, send `SIGSTOP` to its PID. Observe for another 25 seconds. | The dashboard reports stopped threads rather than an absent target. After `SIGCONT`, fresh samples and normal activity return. |
+| QA-120 | `stopped` | Stopped process | High | Run `healthy`. After 45 seconds, send `SIGSTOP` to its PID. Observe for another 25 seconds. | The dashboard reports stopped threads (critical finding; see also QA-155) rather than an absent target. After `SIGCONT`, fresh samples and normal activity return. |

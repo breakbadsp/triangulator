@@ -22,8 +22,9 @@ earlier processes.
 
 ```bash
 python3 scripts/soak/soak_ctl.py start --profile daily --with-scout
+python3 scripts/soak/soak_ctl.py status   # check soak units and timers
 python3 scripts/soak/soak_ctl.py report   # memory range and every finding so far
-python3 scripts/soak/soak_ctl.py audit    # one audit now; the timer runs one every 30 minutes
+python3 scripts/soak/soak_ctl.py audit    # one audit now (--no-browser skips Chromium); timer runs every 30 min
 python3 scripts/soak/soak_ctl.py stop     # keeps the results
 ```
 
@@ -37,9 +38,9 @@ the alerts and the dashboard with it:
 | Process | Behavior | An error is |
 | --- | --- | --- |
 | `soak-steady` | Always healthy | any alert |
-| `soak-daily` | Exact name, stops and returns | a wrong state or PID, a reminder after a planned stop |
+| `soak-daily` | Exact name, stops and returns | a wrong state or PID, or a `target_absent` alert / exit reminder after a planned stop |
 | `soak-wk-batch` | Pattern, released while down | the same |
-| `soak-fault` | Uses a full CPU for 20 s | a fault without its own alert, an alert that stays open |
-| `soak-ch-dup` | A second instance for a short time | a reminder after a planned stop |
+| `soak-fault` | Uses a full CPU for 20 s (`daily`; 18 s in `fast`) | a fault without its own alert, an alert that stays open |
+| `soak-ch-dup` | A second instance for a short time | a `target_absent` alert or exit reminder after a planned stop |
 
 `soak_ctl.py audit-live` checks the installation in `~/triangulator`. It only reads.

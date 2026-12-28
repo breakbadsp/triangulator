@@ -43,9 +43,17 @@ the collector enforces, and the open decisions.
 
 ## Multiple viewers
 
-Live views share one collector and one monitored target. Changing the target
-affects all viewers. Each browser view keeps
-its own filters, selected recording, and live chart buffer.
+Live views share one collector monitoring up to `max_targets` targets at once.
+Each browser tab selects its own viewed target via `?target=<host>/<id>`
+without affecting other viewers, and keeps its own filters, selected recording,
+and live chart buffer. Only changing the monitored target set (**Add target**,
+**Remove**, or **Remove from Targets**) or saving watched-thread rules affects
+all viewers.
+
+All mutating HTTP endpoints (`POST /api/watches`, `POST /api/watches/reset`,
+`POST /api/targets`, and `POST /api/targets/retained/remove`) require the
+header `X-Triangulator: 1` (and a matching `Origin` when sent) or return
+HTTP 403.
 
 The HTTP listener runs up to 64 connection workers. A slow connection does not
 hold up other workers. A complete request must arrive within 5 seconds, including
@@ -68,42 +76,51 @@ Cancel or a failed read keeps the draft. Copy any edits you need before reloadin
 
 ## Dashboard layout
 
-The dashboard opens on **Targets**: one tile per monitored process, worst
-first. A tile shows the process name, host and target ID, and an
-assessment dot. Open its dashboard for measurements. Point at a tile with
-findings, or focus it, to see up to four findings. Select a tile to open that
-process; **All targets** in its header returns. A link with
-`?target=host/id` opens one process directly. With a local sampler,
-**Add target** and **Remove** on a tile change the monitored set; a process
-name that matches several processes lists them so you can pick a PID.
+The dashboard opens on **Targets**: an **Active issues** summary above the grid
+(sorted worst first), the active target tile grid (ordered by user-saved drag
+or `Alt`+Arrow order, defaulting to alphabetical by key), and a collapsible
+**Inactive targets** section for ended or archived targets. A tile shows the
+process name, host and target ID, and an assessment dot. Open its dashboard for
+measurements. Point at a tile with findings, or focus it, to see up to four
+findings. Select a tile to open that process; **All targets** in its header
+returns. A link with `?target=host/id` opens one process directly. With a local
+sampler, **Add target** asks for an exact Linux process name (1–15 bytes),
+confirms monitoring every process with that exact name, and adds it to
+`process_names` in `sampler.toml`; **Remove** on an active tile removes that
+exact-name rule.
 
 On a process page, **Summary** starts with Assessment, then key measurements, process load, and
 memory use. Assessment shows up to eight findings, most severe first. Select
 **Show … more findings** to read the rest.
 
-The section links are **Summary**, **Threads**, **Resources**,
-**Memory**, **Monitor**, and **Settings**. Open **Timeline** below the Summary
-charts for recordings and **Past assessments**. Settings currently edits only
-[watched-thread rules](../config/collector.toml).
+The section links are **Summary**, **Timeline**, **Pipeline** (shown when
+`pipeline_available` is true for the target), **Threads**, **Resources**,
+**Memory**, **Monitor**, and **Settings**. Open **Timeline** for recordings and
+**Past assessments**. Charts share a linked time toolbar and **Analyze history
+↗** view. Settings currently edits only [watched-thread rules](../config/collector.toml).
 
-Use **Theme** in the header to select **System**, **Light**, or **Dark**.
-Theme and panel open/closed choices are saved in the browser. See the
+Use **Theme** in the header to select **System**, **Light**, or **Dark**, and
+**Help** for a short overview, keyboard shortcuts, and the collector build
+version (`GET /api/version`). Theme, tile order, and panel open/closed choices
+are saved in the browser. See the
 [measurement limits](../docs/measurement-limits.md) for replay constraints.
 
 ## Dashboard help
 
-Pause over a metric, table cell, or chart point for 1.2 seconds to see its
-explanation. Move into the card to read it, or press Escape to close it.
-Select an information button for examples, measurement limits, related topics,
-and a chart data table where available. Keyboard users can focus the information
-button; touch users can tap it. **How to read this page** contains the page guide.
+Section headings, **Targets**, **Process details**, **Add target**, and the
+thread detail drawer provide an info button (`i`) that opens the **Source**
+panel on click or keyboard activation. Each measurement topic shows its source
+(Linux file and counter, collector calculation, API, or browser calculation);
+UI control topics show a brief description. Measurement help intentionally
+omits examples, measurement limits, related-topic links, and chart data tables
+(see [contextual help design](../docs/contextual-help-design.md)).
 
-Each metric help card includes a **Source** line. The detailed guide includes a
-**Source** section with its Linux file and counter, collector calculation, API,
-or browser calculation. Where applicable, it gives a command to check the source.
-
-The guide includes **Show help on hover or focus**. This preference is saved in
-the browser. Turning it off keeps explicit guide access available.
+Hovering a chart, bar, or grid tile for 3 seconds opens a readout card with the
+hovered values and its source; press Escape or move away to close it. At the
+bottom of the page, **Data sources** → **Page source** opens the page guide.
+Separately, the **Help** button in the top bar shows the application overview,
+keyboard shortcuts (`/`, `Alt`+Arrow, `Esc`), and the build version from
+`GET /api/version`.
 
 ### Sampler senders
 
@@ -124,21 +141,41 @@ A target slot whose sampler has been silent for longer than
 hold its slot. The default is 600 seconds; the range is 1..86400. The check
 runs in the periodic refresh. The released target disappears from
 `/api/targets`; its stored history remains. The Targets overview keeps the
-last published view of up to 64 released targets until collector restart.
-These entries use no live slots. The oldest entry is removed first; a
-returning key replaces its retained view. `/api/fleet` includes these entries
-with `archived: true`, and explicit target reads can inspect their final data.
-Use Remove from Targets to remove a retained tile for every viewer. This
-keeps sampler rules, stored history, and recordings. The removal request
-matches the target key and session so it cannot remove a replacement. A sampler that returns later takes
-a free slot as a new session.
+last published view of up to 64 released or archived targets. When replay
+recording is enabled, startup also restores up to 64 most recently recorded
+targets from `data_dir/targets/*/replay` (marked `archived: true, restored:
+true`) unless explicitly removed. These entries use no live slots. The oldest
+entry is removed first; a returning key replaces its retained view.
+`/api/fleet` includes these entries with `archived: true`, and explicit target
+reads can inspect their final data. Use **Remove from Targets** to remove a
+retained tile for every viewer (this writes a `removed` marker under the target
+directory so it stays hidden across restarts, while keeping sampler rules,
+stored history, and recordings). The removal request matches the target key and
+session so it cannot remove a replacement. A sampler that returns later takes a
+free slot as a new session.
 
-Use `GET /api/targets` to list targets. `GET /api/fleet` returns that list
-and the live view of each target from one publication, so the overview needs
-one request each poll. Add `?target=<host>/<id>` to API
-requests to select one target. Without this parameter, the collector uses a
-`default` target if present, then the first key by host and ID. Unknown keys
-return HTTP 404. Replay files
+Use `GET /api/version` for the collector build version, `GET /api/targets` to
+list targets, and `GET /api/fleet` for that list plus the live view of each
+target from one publication, so the overview needs one request each poll. Add
+`?target=<host>/<id>` to API requests to select one target (`GET /api/live`,
+`GET /api/last-target`, `GET /api/memory-map`, `GET /api/history`,
+`GET /api/resources`, `GET /api/replay`, `GET /api/watches`, and the pipeline
+routes below). Without this parameter, the collector uses a `default` target if
+present, then the first key by host and ID. Unknown keys return HTTP 404.
+
+### Pipeline telemetry
+
+When the sampler runs with `--enable-pipeline`, the collector ingests `TPIP` v1
+datagrams, computes rates, Little's Law metrics, SLA breaches, and percentiles
+from the 96-bucket histograms, and stores 1-second stage rows
+(`pipeline_stage_sample`) and tail spans (`pipeline_tail_span`) in the SQLite
+day files. Targets with pipeline data set `pipeline_available: true` in
+`/api/live` and expose:
+
+- `GET /api/pipeline/live` — current stage metrics, histograms, stalls, and tail spans.
+- `GET /api/pipeline/history` — time-window stage history from SQLite day files.
+- `GET /api/pipeline/spans` — slowest recorded tail spans for a time range.
+- `GET /api/pipeline/trace` — Chrome Trace Event JSON (Perfetto-compatible) download. Replay files
 have a separate directory for each announced target. Only the `default` target
 of one fixed sender keeps `data_dir/replay`: the smallest address in
 `sampler_ips`, or the first sender the collector heard when the list is empty.
@@ -207,8 +244,10 @@ settings limit hits. File reads do not run during target discovery.
 Target testing controls verify the local runtime sampler executable, user,
 and loopback collector endpoint. Remove also requires a target whose UDP
 packets have a kernel-reported loopback source. Host names do not grant
-access. Both target POST routes require a loopback HTTP client unless
-`network_target_control = true` is set. This option is off by default and
-has no authentication. Enable it only for testing on a trusted network.
-The browser can then be remote; the sampler must still be local. Remote
-samplers require edits to `sampler.toml` on their hosts.
+access. `GET /api/targets/control` and `POST /api/targets` require a loopback
+HTTP client unless `network_target_control = true` is set. This option is off
+by default and has no authentication. Enable it only for testing on a trusted
+network. The browser can then be remote; the sampler must still be local.
+Remote samplers require edits to `sampler.toml` on their hosts.
+`POST /api/targets/retained/remove` does not use the loopback check; it
+enforces `X-Triangulator: 1` and a same-host `Origin` when sent.

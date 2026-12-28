@@ -229,24 +229,31 @@ repeat; the script builds the two benchmark binaries in that checkout.
 
 ## Profile and improvement candidates
 
-- **Thread file reads:** In a 5.1-second steady trace, each of
+*(Recorded from the 2026-11-02 16-target profile; status notes reflect later changes on `master`.)*
+
+- **Thread file reads (implemented — see Quiet threads above):** In a 5.1-second steady trace, each of
   `/proc/PID/task/TID/stat`, `schedstat`, `io`, and `wchan` was read 20,000
   times. This is four reads per thread per tick. No thread-file opens appeared
   in that steady window. About 77% of sampler CPU time was system time in the
-  separate 20-second profile. Investigate whether some counters can be read
-  less often while preserving the required data and its freshness.
-- **Parsing and clearing:** `perf` user-mode cycle samples attributed about
+  separate 20-second profile. Quiet sleeping threads now take two reads
+  (`schedstat` + `wchan`) instead of four (`sampler/proc.hpp`).
+- **Parsing and clearing (implemented):** `perf` user-mode cycle samples attributed about
   57% to stat parsing, tokenization, trimming, and number parsing; memory
-  clearing accounted for about 11%. Test a smaller parsing pass and less
-  clearing. These percentages are shares of user-mode samples, not shares of
-  total CPU time.
-- **Heavy probes:** Reduce repeated work in resource and memory-map scans, and
+  clearing accounted for about 11%. Subsequent changes removed read-buffer
+  zero-fills, added `[[likely]]`/`[[unlikely]]` hints and a `kHexDigit` lookup
+  table (`sampler/parsing.hpp`), batched UDP sends with `sendmmsg()`, and
+  added a dirty-flag skip in `KernelLog::Note`.
+- **Heavy probes (partially implemented):** Reduce repeated work in resource and memory-map scans, and
   make the requested sampling intervals consistent with the available scan
-  capacity. Any lower sampling rate changes data freshness and needs an
-  explicit product decision.
-- **Discovery:** The steady trace included about 420 process `stat` reads per
-  second on this host. Test discovery on hosts with more processes and avoid
-  repeated work without weakening the documented discovery bound.
+  capacity. Later changes added shared `SamplerScratch`, `HostMemoryProbe`
+  `/proc/meminfo` caching, a shared multi-target `sock_diag` cache with
+  inode pre-filtering and cheap-family-first early exit (`sampler/resources.hpp`),
+  and alternating summary-only memory samples (`sampler/memory.hpp`). Any
+  further rate reduction changes data freshness and needs a product decision.
+- **Discovery (implemented):** The steady trace included about 420 process `stat` reads per
+  second on this host. `Discovery::Examine` (`sampler/discovery.hpp`) now
+  pre-filters non-tracked PIDs via `/proc/PID/comm` before opening `stat`, and
+  `FindTarget` (`sampler/proc.hpp`) reads `/proc/PID/task/PID/stat` first.
 
 The `strace` run changes execution time. Use its syscall counts to identify
 work, not its timings as production latency. The user-mode `perf` profile had
@@ -258,26 +265,24 @@ sampler's single-thread, bounded-work, and no-allocation constraints.
 
 Recorded on 2026-11-03 from a code reading at `master` revision `9a090fe5`.
 That revision includes the parsing optimisation (`e59a2d3a`) and the
-`constexpr` changes (#238, #239). Nothing below is measured. The order is the
-expected effect on the profile above.
+`constexpr` changes (#238, #239). Status notes reflect current `master`.
 
 Worth trying:
 
-- **Do not zero-fill read buffers.** `Thread::TakeSample` declares an 8 KB
-  buffer with `{}` for each thread on each tick. `ReadProcessStat` does the
-  same with a 4 KB buffer. `ReadAtStart` returns a view of only the bytes
-  that `pread` wrote, so the zero-fill has no use. Remove the `{}`, or use the
-  C++26 `[[indeterminate]]` attribute. This is the most probable source of
-  the memory-clearing share.
-- **`[[likely]]` and `[[unlikely]]` on error branches in the hot parsers.**
-  The sampler has none now. Keep only the hints that the parsing benchmarks
-  show to help.
-- **C++23 `[[assume(...)]]` for proved bounds in `parsing.hpp`.** It can
+- **Do not zero-fill read buffers (implemented).** Removed `{}` zero-fill on
+  stack read buffers across `sampler/proc.hpp`, `sampler/io.hpp`,
+  `sampler/discovery.hpp`, `sampler/kernel_log.hpp`, `sampler/memory.hpp`,
+  `sampler/process_info.hpp`, and `sampler/resources.hpp`.
+- **`[[likely]]` and `[[unlikely]]` on error branches in the hot parsers (implemented).**
+  Added across `sampler/parsing.hpp`, `sampler/memory.hpp`, and
+  `sampler/proc.hpp`.
+- **C++23 `[[assume(...)]]` for proved bounds in `parsing.hpp` (open).** It can
   remove repeated length checks. A false assumption is undefined behavior, so
   use it only after a check that proves the bound.
-- **A `Rescan` lookup table that needs no clear.** `ThreadCache::Rescan`
-  clears a 64 KB table on each call. A table that keeps a generation number
-  in each slot needs no clear. This has an effect only when thread lists change often.
+- **A `Rescan` lookup table that needs no clear (open; shrunk from 64 KB to 8 KiB).**
+  `ThreadCache::Rescan` (`sampler/proc.hpp`) now clears an 8 KiB table
+  (`4096 uint16_t` slots) rather than 64 KB. A table that keeps a generation
+  number in each slot would avoid clearing it when thread lists change often.
 
 Safety, with no expected speed gain:
 
@@ -312,8 +317,9 @@ isolated probe costs, not measurements of 16 simultaneous targets.
 | 300 files, 100 sockets, 5,061 map lines | 4.14 ms | 3.00 ms |
 | 1,000 files, 400 sockets, 30,061 map lines | 7.21 ms | 17.11 ms |
 
-To repeat these probe tests at the measured revision, build
-`build/benchmark-victim` and `build/benchmark-sampling`, then run:
+To repeat these probe tests, run `make benchmark-slow-samples` (or build
+`build/benchmark-victim` and `build/benchmark-sampling` and run the command
+below; `benchmark_slow_samples.py` also supports a `many-sockets` shape):
 
 ```sh
 python3 tests/benchmark_slow_samples.py --shapes threads-only service large \

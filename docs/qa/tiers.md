@@ -27,9 +27,12 @@ Select cases from the paths the change touches. This is the only source of this 
 
 | Path | Cases |
 | --- | --- |
-| `dashboard/` | UI, replay, help, and target-selection cases, such as QA-005, QA-007, QA-061 to QA-063, QA-082 to QA-100 |
-| `sampler/` | Sampler cases, such as QA-030 and QA-060 |
+| `dashboard/` | UI, replay, help, and target-selection cases, such as QA-005, QA-007, QA-061 to QA-063, QA-082 to QA-096, QA-098 to QA-100, QA-136 to QA-168 |
+| `dashboard/src/scout/` | Optional `tri-scout` MCP and incident-scan cases: QA-126 to QA-133 |
+| `sampler/` | Sampler cases, such as QA-030, QA-060, QA-140, QA-142, QA-169 |
+| `sdk/`, `common/` | Wire format and pipeline cases: QA-010, QA-165, QA-166, QA-168 |
 | `collector/` (not the dashboard) | Collector and API cases, such as QA-058 and QA-078 |
+| `alerting/` | Standalone alerting daemon cases: QA-157, QA-158, QA-160 |
 | `scripts/`, `deploy/` | Install, upgrade, and script cases, such as QA-001, QA-006, QA-065, QA-067 to QA-070 |
 
 - A UI-only change skips sampler and collector performance cases.

@@ -4,9 +4,9 @@
 
 - Use one unprivileged sampler per host. A process per target would repeat scans and increase cost.
 - Use one thread and monotonic deadlines. This keeps scheduling and shared state simple.
-- Send raw counters over non-blocking UDP. Production hosts must not wait for the collector or write history to disk.
+- Send raw counters over non-blocking UDP. Production hosts must not wait for the collector or write history to disk. The opt-in `--enable-pipeline` path is an approved exception that compacts high-rate `/dev/shm/pipemon_<pid>` trace events into raw 96-bucket latency histograms and bounded top-K tail spans (`TPIP`) before non-blocking UDP send, without percentiles, rules, alerts, or disk writes.
 - Accept packet loss. Reliable delivery and local buffering would add work to the monitored host.
-- Compute rates and findings away from the target. Keep interpretation out of the sampler.
+- Compute rates and findings away from the target. Keep interpretation out of the sampler, except for the two approved exceptions: automatic CPU-budget throttling (with `critical_names` priority) and opt-in `--enable-pipeline` compaction.
 - Bound storage and scans. A large target must not cause unbounded work or allocation.
 - Use C++ or Rust for high-rate processing. See [collector decisions](collector-reference.md) for evidence and analysis boundaries.
 - Use static release binaries. Production hosts must not need a language runtime or shared libraries.

@@ -2,13 +2,14 @@
 
 - Keep one sampler per host to share scans and bound total cost. See [sampler constraints](../AGENTS.md#sampler-constraints).
 - Give each target its own session. This preserves existing packet and process-lifetime semantics.
-- Share sampling intervals across targets. Per-target rates would complicate the single loop.
+- Share configured sampling intervals (`rate_hz`) across targets. Under CPU-budget throttling, `critical_names` keeps critical targets at `rate_hz` while sampling non-critical targets on every Nth tick (down to 0.2 Hz).
 - Keep selection in each browser tab. The collector has no shared current target.
-- Open the dashboard on a Targets overview: one tile per target with the Assessment verdict of its latest live view, worst first. Use local testing controls there. See [REQ-0024](#req-0024-local-configuration-and-discovery). Tiles run the same rules in the browser; the thread churn rule and the memory-map layout rules need history kept in a tab, so they do not run on tiles.
-- Preserve single-target configuration and stored history during upgrades.
-- The owner approved automatic throttling on 2026-10-20, with a default budget of 1% of one CPU core. The owner raised the default to 10% in #225, because 1% throttled 13 real targets to about 1.6 Hz. This is the approved exception to raw-counter-only sampling.
+- Open the dashboard on a Targets overview: an Active issues summary (worst first), one tile per active target with its Assessment verdict (ordered by user drag / `Alt`+Arrow order, alphabetical by default), and a collapsible Inactive targets section. Use local testing controls there. See [REQ-0024](#req-0024-local-configuration-and-discovery). Tiles run the same rules in the browser; the thread churn rule and the memory-map layout rules need history kept in a tab, so they do not run on tiles.
+- Preserve stored history and legacy `sampler_ip` collector settings during upgrades. Legacy single-target sampler keys (`target_pid`, `target_process`, `[[target]]`) are rejected at startup and reload.
+- The owner approved automatic throttling on 2026-10-20, with a default budget of 1% of one CPU core. The owner raised the default to 10% in #225, because 1% throttled 13 real targets to about 1.6 Hz. Automatic throttling and the opt-in `--enable-pipeline` SHM compaction path are the two approved exceptions to raw-counter-only sampling.
+- Share per-tick scratch buffers (`SamplerScratch`), `/proc/meminfo` reads (`HostMemoryProbe`), and the `sock_diag` socket cache across targets; attach `/dev/shm/pipemon_<pid>` per target only when `--enable-pipeline` is enabled.
 - Open: decide whether limited access to other users' targets is sufficient.
-- Track unresolved budget and blocking-read choices in [requirements](requirements.md) (REQ-0009 to REQ-0012).
+- Track unresolved blocking-read exceptions (`/dev/kmsg` and `sock_diag`) and approved exceptions in [sampler constraints](../AGENTS.md#sampler-constraints).
 - Configuration and behavior: [sampler README](../sampler/README.md#multiple-targets), [collector README](../collector/README.md#per-target-settings).
 
 ## REQ-0024: Local configuration and discovery
@@ -118,7 +119,9 @@ process_patterns = ["worker-*"]
   A matching pattern blocks Remove. So does a rename: the process keeps the
   ID of its old name, so the ID no longer names the rule that selects it.
   The helper checks the current file again.
-  Other rules stay unchanged. Removing the last name leaves a valid empty list.
+  Other rules stay unchanged. Removing the last exact name is rejected unless
+  at least one `process_patterns` entry remains; when a pattern remains,
+  `process_names` becomes a valid empty list.
 - Network target mutations need `network_target_control = true` on the
   collector. It is off by default. Sampler locality is a separate mandatory
   check for loopback and network clients.
