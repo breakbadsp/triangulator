@@ -41,14 +41,7 @@ function Ready({
     : view.stuck
       ? null
       : worst;
-  const index = stalls.findIndex((stall) => stall === picked);
-  const known = view.moments[index];
-  // The reply for a long range holds only its longest messages: enough to name
-  // the stall, but short work that ran beside it can be missing.
-  const complete = known && view.allSpans;
-  const loaded = useMoment(view, picked && !complete ? picked : null);
-  // Until the full list is here, or when it cannot be read, show the short one.
-  const moment = complete || typeof loaded === "string" ? known : loaded;
+  const moment = useMoment(view, picked);
   const listed = [...stalls].sort((a, b) => b.peak.ns - a.peak.ns);
   const page = readPage();
   const trace = new URLSearchParams({
@@ -128,7 +121,7 @@ function Ready({
           view={view}
           at={picked}
           time={"peak" in picked ? picked.peak.ts : picked.start}
-          moment={moment ?? loaded}
+          moment={moment}
         />
       )}
       <PipelineNumbers

@@ -272,6 +272,25 @@ const BARS_PER_STAGE = 5;
 /** Background work must cover this much of a delay before the page names it. */
 const NOTABLE_SHARE = 0.1;
 
+/**
+ * The messages of both replies. A reply holds what ended in its time, so work
+ * that ran beside a moment and ended later is only in the one for more time.
+ */
+export function mergeSpans(
+  around: PipelineSpans,
+  range: PipelineSpans,
+): PipelineSpans {
+  const shift = Number(BigInt(range.base_ns) - BigInt(around.base_ns));
+  const key = (span: PipelineSpan) =>
+    `${String(span.stage_id)} ${span.msg_id} ${String(span.start_ns)}`;
+  const spans = new Map(around.spans.map((span) => [key(span), span]));
+  for (const span of range.spans) {
+    const moved = { ...span, start_ns: span.start_ns + shift };
+    spans.set(key(moved), moved);
+  }
+  return { ...around, spans: [...spans.values()] };
+}
+
 /** The stored messages around the longest one that ended in [start, end]. */
 export function buildMoment(
   rows: readonly Row[],

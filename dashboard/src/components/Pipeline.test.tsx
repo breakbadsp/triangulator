@@ -63,7 +63,13 @@ const SPANS = {
 let replies: { history: unknown; spans: unknown; around?: unknown };
 const asked: URL[] = [];
 
-function Page({ available = true }: { readonly available?: boolean }) {
+function Page({
+  available = true,
+  ended = false,
+}: {
+  readonly available?: boolean;
+  readonly ended?: boolean;
+}) {
   const time = useGraphTime({
     now: NOW,
     span: 300,
@@ -78,7 +84,7 @@ function Page({ available = true }: { readonly available?: boolean }) {
         <Pipeline
           available={available}
           context="x"
-          state={usePipeline(available, time)}
+          state={usePipeline(available, time, ended)}
         />
       </GraphTime>
     </HelpGuideProvider>
@@ -143,20 +149,16 @@ describe("Pipeline", () => {
     expect(levels).toEqual(["stall", "normal", "background"]);
   });
 
-  it("reads the messages of a second that the reader clicks", async () => {
+  it("shows the second that the reader clicks", async () => {
     const { container } = render(<Page />);
-    await screen.findByRole("status");
+    await screen.findByRole("slider");
     const plot = container.querySelector(".pl-canvas");
     if (!plot) throw new Error("no lanes");
-    replies.spans = { base_ns: "0", spans: [] };
     fireEvent.pointerDown(plot, { button: 0, clientX: 0 });
     fireEvent.pointerUp(plot, { button: 0, clientX: 0 });
-    expect(
-      await screen.findByText(/No single messages are stored/),
-    ).toBeDefined();
-    expect(asked.at(-1)?.searchParams.get("start")).toBe(
-      String(Number(asked[0]?.searchParams.get("start")) - 2),
-    );
+    expect(screen.getByText(/No single messages are stored/)).toBeDefined();
+    // The whole range is here already.
+    expect(asked).toHaveLength(2);
   });
 
   it("names the work that a message waited for", async () => {
@@ -194,6 +196,37 @@ describe("Pipeline", () => {
     ).toBeDefined();
     expect(container.querySelectorAll('[data-level="held"]')).toHaveLength(3);
     expect(screen.queryByRole("region", { name: /^Moment/ })).toBeNull();
+  });
+
+  it("does not say that a dead process is stuck now", async () => {
+    const held = (ts: number) => ({ ...point(3, ts, 0), rate_hz: 0 });
+    replies.history = {
+      ...HISTORY,
+      series: [NOW - 3, NOW - 2, NOW - 1].map(held),
+    };
+    render(<Page ended />);
+    expect(
+      await screen.findByRole("heading", {
+        name: /^wal_log was stuck when the data ended at/,
+      }),
+    ).toBeDefined();
+    expect(screen.queryByText(/Stuck now/)).toBeNull();
+  });
+
+  it("keeps long work that ended after the second list", async () => {
+    // The disk sync is in the reply for the range, not in the one around it.
+    replies.spans = { ...SPANS, truncated: true };
+    replies.around = { ...SPANS, spans: [SPANS.spans[0]] };
+    render(<Page />);
+    await screen.findByRole("slider");
+    await vi.waitFor(() => {
+      expect(asked).toHaveLength(3);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      screen.getByText(/ran during all of it/, { selector: "li" }),
+    ).toBeDefined();
+    expect(screen.queryByText(/No background work|can be missing/)).toBeNull();
   });
 
   it("moves through time with the keyboard", async () => {

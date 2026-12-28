@@ -41,7 +41,7 @@ function commonOf(view: PipelineView): string | null {
   const known = moments.filter((moment) => moment !== null).length;
   const share =
     common.count < known
-      ? `${view.allSpans ? "" : "at least "}${String(common.count)} of ${String(known)}`
+      ? `${view.spans.truncated ? "at least " : ""}${String(common.count)} of ${String(known)}`
       : known === 2
         ? "both"
         : `all ${String(known)}`;

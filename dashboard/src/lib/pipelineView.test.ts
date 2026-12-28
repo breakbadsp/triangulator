@@ -8,7 +8,7 @@ import {
   type PipelineSpans,
   type PipelineStage,
 } from "../api/pipeline";
-import { pipelineView } from "../hooks/usePipeline";
+import { pipelineView, type RangeEnd } from "../hooks/usePipeline";
 import { pipelineFinding, pipelineHeadline } from "./pipelineText";
 import {
   busyShare,
@@ -17,6 +17,7 @@ import {
   delayScale,
   findGaps,
   findStuck,
+  mergeSpans,
   pipelineRows,
   stageKind,
 } from "./pipelineView";
@@ -120,9 +121,9 @@ const spans = (...list: PipelineSpan[]): PipelineSpans => ({
 const view = (
   series: readonly PipelineSeriesPoint[],
   stored = spans(),
-  live = true,
+  until: RangeEnd = "live",
   stages?: readonly PipelineStage[],
-) => pipelineView(RANGE, history(series, stages), stored, live);
+) => pipelineView(RANGE, history(series, stages), stored, until);
 
 describe("stages", () => {
   it("tells steps, parts and background work apart", () => {
@@ -168,7 +169,7 @@ describe("stalls", () => {
     ]);
   });
   it("makes no judgement without limits", () => {
-    const free = view([point(1, 5, 900 * MS)], spans(), true, [
+    const free = view([point(1, 5, 900 * MS)], spans(), "live", [
       stage(1, "a", 0),
     ]);
     expect(free.stalls).toEqual([]);
@@ -228,6 +229,27 @@ describe("a moment", () => {
     expect(beside(350, 5)).toMatchObject({ overlaps: [], brief: true });
     expect(beside(600, 5)).toMatchObject({ brief: false, complete: true });
     expect(beside(600, 5, true)).toMatchObject({ complete: false });
+  });
+  it("joins two replies with different time bases", () => {
+    const range = spans(
+      span(3, "1", 300, 0, 100),
+      span(9, "long", 200, 0, 5e3),
+    );
+    const around: PipelineSpans = {
+      base_ns: `${String(T0 + 19)}000000000`,
+      truncated: false,
+      spans: [span(3, "1", 1300, 0, 100), span(9, "short", 1310, 0, 5)],
+    };
+    const { base_ns, truncated, spans: all } = mergeSpans(around, range);
+    expect({ base_ns, truncated }).toEqual({
+      base_ns: around.base_ns,
+      truncated: false,
+    });
+    expect(all.map((item) => [item.msg_id, item.start_ns / MS])).toEqual([
+      ["1", 1300],
+      ["short", 1310],
+      ["long", 1200],
+    ]);
   });
   it("has none when no message of that time is stored", () => {
     expect(view([point(3, 20, 100 * MS)]).moments).toEqual([null]);
@@ -297,15 +319,22 @@ describe("the headline", () => {
       ) as string,
       volume: expect.stringMatching(/ No messages since /) as string,
     });
+    // The clock of the page stops with the process, so no gap shows it.
+    expect(pipelineHeadline(view(series, spans(), "ended"))).toMatchObject({
+      level: "warning",
+      title: expect.stringMatching(
+        /^log was stuck when the data ended/,
+      ) as string,
+    });
     // A past range has no "now".
-    expect(pipelineHeadline(view(series, spans(), false)).level).toBe(
+    expect(pipelineHeadline(view(series, spans(), "past")).level).toBe(
       "warning",
     );
   });
   it("says when the messages of a live range ended", () => {
     const old = [point(3, 20, 1 * MS)];
     expect(pipelineHeadline(view(old)).volume).toMatch(/ No messages since /);
-    expect(pipelineHeadline(view(old, spans(), false)).volume).not.toMatch(
+    expect(pipelineHeadline(view(old, spans(), "past")).volume).not.toMatch(
       /since/,
     );
     const fresh = [point(3, 294, 1 * MS)];

@@ -262,16 +262,12 @@ export function PipelineMoment({
   readonly at: Interval;
   /** The second to name: that of the longest delay. */
   readonly time: number;
-  readonly moment: Moment | "loading" | "error" | null;
+  readonly moment: Moment | null;
 }) {
   return (
     <section className="pl-moment" aria-label={`Moment at ${clock(time)}`}>
       <h3>What happened at {clock(time)}</h3>
-      {moment === "loading" ? (
-        <p className="pl-note">Loading the messages of this moment…</p>
-      ) : moment === "error" ? (
-        <p className="pl-note">Cannot read the messages of this moment.</p>
-      ) : moment === null ? (
+      {moment === null ? (
         <p className="pl-note">
           No single messages are stored for this moment. Only the longest of
           each second are.

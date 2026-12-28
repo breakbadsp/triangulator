@@ -150,7 +150,12 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
       graphs.preset();
     } else graphs.preset(seconds);
   }
-  const pipeline = usePipeline(Boolean(view?.pipeline_available), graphs);
+  const pipeline = usePipeline(
+    Boolean(view?.pipeline_available),
+    graphs,
+    mode.kind === "final" ||
+      Boolean(view?.health.sampler_silent || view?.health.target_absent),
+  );
   function findingAction(action: NonNullable<Finding["action"]>) {
     if (action.section) {
       document

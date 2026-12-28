@@ -12,6 +12,7 @@ import {
   commonOverlap,
   findStalls,
   findStuck,
+  mergeSpans,
   pipelineRows,
   type Moment,
   type Row,
@@ -23,8 +24,8 @@ import { usePoll } from "./usePoll";
 export interface PipelineView {
   readonly range: Interval;
   readonly history: PipelineHistory;
-  /** False when the range has more stored messages than one reply holds. */
-  readonly allSpans: boolean;
+  /** Cut, when the range has more stored messages than one reply holds. */
+  readonly spans: PipelineSpans;
   readonly rows: readonly Row[];
   readonly allowanceNs: number | null;
   readonly stalls: readonly Stall[];
@@ -32,7 +33,7 @@ export interface PipelineView {
   readonly moments: readonly (Moment | null)[];
   readonly common: ReturnType<typeof commonOverlap>;
   readonly stuck: ReturnType<typeof findStuck>;
-  /** When the last data of a live range ended, if that is a while ago. */
+  /** When the data ended, if no more of it is expected. */
   readonly quietSince: number | null;
 }
 
@@ -43,6 +44,12 @@ export type PipelineState =
   | { readonly kind: "ready"; readonly view: PipelineView };
 
 const LEAST_SECS = 300;
+/**
+ * - `live`: the range ends now.
+ * - `ended`: it ends with the process, or with what the sampler last sent.
+ * - `past`: the reader selected it.
+ */
+export type RangeEnd = "live" | "ended" | "past";
 /** Newer data than this is still on its way to the dashboard. */
 const USUAL_LAG_SECS = 8;
 
@@ -50,6 +57,8 @@ const USUAL_LAG_SECS = 8;
 export function usePipeline(
   enabled: boolean,
   time: Pick<ReturnType<typeof useGraphTime>, "range" | "linked" | "recorded">,
+  /** The process has exited, or the sampler sends nothing. */
+  ended: boolean,
 ): PipelineState {
   const live = !time.linked && !time.recorded;
   // A new tab shares only the seconds since it opened. These values are stored,
@@ -92,18 +101,19 @@ export function usePipeline(
         ? { kind: "error", message: error.message }
         : { kind: "loading" };
     if (!data.history) return { kind: "empty", range: data.range };
+    const until = !live ? "past" : ended ? "ended" : "live";
     return {
       kind: "ready",
-      view: pipelineView(data.range, data.history, data.spans, live),
+      view: pipelineView(data.range, data.history, data.spans, until),
     };
-  }, [data, error, live]);
+  }, [data, error, live, ended]);
 }
 
 export function pipelineView(
   range: Interval,
   history: PipelineHistory,
   spans: PipelineSpans,
-  live: boolean,
+  until: RangeEnd,
 ): PipelineView {
   const rows = pipelineRows(history);
   const allowanceNs = allowance(rows);
@@ -114,37 +124,39 @@ export function pipelineView(
   return {
     range,
     history,
-    allSpans: !spans.truncated,
+    spans,
     rows,
     allowanceNs,
     stalls,
     moments,
     common: commonOverlap(moments),
-    stuck: live ? findStuck(rows, history.bucket_s) : null,
+    stuck: until !== "past" ? findStuck(rows, history.bucket_s) : null,
     quietSince:
-      live && Number.isFinite(quiet) && quiet > USUAL_LAG_SECS
+      Number.isFinite(quiet) &&
+      (until === "ended" || (until === "live" && quiet > USUAL_LAG_SECS))
         ? last + history.bucket_s
         : null,
   };
 }
 
 /**
- * All stored messages around one moment, for one that is not in the reply for
- * the range, or not with all that ran beside it.
+ * All stored messages around one moment. It needs a read of its own only when
+ * the reply for the range is cut: that one has just its longest messages.
  */
 export function useMoment(
   view: PipelineView,
   at: (Interval & { readonly peak?: { readonly ns: number } }) | null,
-): Moment | "loading" | "error" | null {
+): Moment | null {
+  const { rows, spans } = view;
   const start = at?.start;
   const end = at?.end;
   // The slow part can begin long before the second in which it ended.
   const before = (at?.peak?.ns ?? 0) / 1e9;
+  const read = spans.truncated && start !== undefined && end !== undefined;
   const load = useCallback(
     async (signal: AbortSignal) =>
-      start === undefined || end === undefined
-        ? null
-        : {
+      read
+        ? {
             start,
             spans: parsePipelineSpans(
               await getJson<unknown>(
@@ -152,14 +164,17 @@ export function useMoment(
                 signal,
               ),
             ),
-          },
-    [start, end, before],
+          }
+        : null,
+    [read, start, end, before],
   );
-  const { data, error } = usePoll(load, null);
-  const { rows } = view;
+  const { data } = usePoll(load, null);
   return useMemo(() => {
     if (start === undefined || end === undefined) return null;
-    if (data?.start !== start) return error ? "error" : "loading";
-    return buildMoment(rows, data.spans, { start, end });
-  }, [rows, data, error, start, end]);
+    // Until that reply is here, or when it fails, the cut list has to do. The
+    // moment then says that it is not complete.
+    const all =
+      read && data?.start === start ? mergeSpans(data.spans, spans) : spans;
+    return buildMoment(rows, all, { start, end });
+  }, [rows, spans, data, read, start, end]);
 }
