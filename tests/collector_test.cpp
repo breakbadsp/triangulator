@@ -4559,6 +4559,177 @@ void TestPipelineBuckets()
           "service times over the SLA");
 }
 
+void TestPipelineLiveThreadsAndRecent()
+{
+  PipelineMonitor monitor{};
+  constexpr std::uint64_t kSession = 91;
+  constexpr double kBase = 1'700'000'000.0;
+
+  pipeline_wire::SchemaPacket schema{};
+  schema.header_ =
+      pipeline_wire::Header{.kind_ = pipeline_wire::PartKind::Schema,
+                            .session_ = kSession,
+                            .sequence_ = 1,
+                            .pid_ = 4444,
+                            .monotonic_ns_ = 1'000'000'000ULL,
+                            .wall_ns_ = 1'700'000'000'000'000'000ULL,
+                            .interval_ms_ = 200,
+                            .count_ = 1};
+  std::memcpy(schema.pipeline_name_.data(), "fanout", 6);
+  schema.tsc_hz_ = 3'000'000'000ULL;
+  schema.stage_total_ = 1;
+  schema.stages_[0].stage_id_ = 2;
+  schema.stages_[0].sla_ns_ = 1'000'000;
+  schema.stages_[0].queue_capacity_ = 128;
+  std::memcpy(schema.stages_[0].name_.data(), "sender", 6);
+  monitor.AcceptSchema(schema, kBase);
+
+  // Send 18 ticks at 5 Hz so the 15-slot ring wraps chronologically.
+  // Each tick completes 10 messages (8 exited, 2 dropped) but only 4 timed
+  // (simulating same-msg_id fan-out loss).
+  for (std::uint32_t i = 0; i < 18; ++i)
+  {
+    pipeline_wire::StageHistPacket hist{};
+    hist.header_ = pipeline_wire::Header{
+        .kind_ = pipeline_wire::PartKind::StageHist,
+        .session_ = kSession,
+        .sequence_ = 2 + i,
+        .pid_ = 4444,
+        .monotonic_ns_ = (i + 1u) * 200'000'000ULL,
+        .wall_ns_ = 1'700'000'000'000'000'000ULL +
+                    static_cast<std::uint64_t>(i) * 200'000'000ULL,
+        .interval_ms_ = 200,
+        .count_ = 1};
+    hist.stage_id_ = 2;
+    hist.enqueued_ = 100 + i * 10;
+    hist.dequeued_ = 100 + i * 10;
+    hist.exited_ = 80 + i * 8;
+    hist.dropped_ = 20 + i * 2;
+    hist.queue_depth_ = i;
+    hist.max_queue_depth_ = i + 2;
+    hist.in_service_ = 1;
+    hist.wait_buckets_[pipeline_wire::BucketIndex(50'000)] = 4;
+    hist.wait_sum_ns_ = 200'000;
+    hist.wait_max_ns_ = 60'000;
+    hist.svc_buckets_[pipeline_wire::BucketIndex(200'000)] = 4;
+    hist.svc_sum_ns_ = 800'000;
+    hist.svc_max_ns_ = 250'000;
+    monitor.AcceptStageHist(hist, kBase + static_cast<double>(i) * 0.2);
+  }
+
+  // Feed 33 distinct tids plus tid 0 to verify skipping tid 0 and LRU eviction
+  // of the oldest tid when kMaxSeenThreads (32) is exceeded.
+  std::array<PipelineSpanRow, pipeline_wire::kMaxTailSpansPerPart> out{};
+  const auto send_span =
+      [&](std::uint32_t p_tid, std::uint64_t p_msg, bool p_drop, double p_at)
+  {
+    pipeline_wire::TailSpansPacket tail{};
+    tail.header_ = pipeline_wire::Header{
+        .kind_ = pipeline_wire::PartKind::TailSpans,
+        .session_ = kSession,
+        .sequence_ = 100,
+        .pid_ = 4444,
+        .monotonic_ns_ = 5'000'000'000ULL,
+        .wall_ns_ = static_cast<std::uint64_t>(p_at * 1e9),
+        .interval_ms_ = 200,
+        .count_ = 1};
+    tail.spans_[0] = pipeline_wire::TailSpan{
+        .msg_id_ = p_msg,
+        .enqueue_ns_ = 1000,
+        .dequeue_ns_ = 2000,
+        .exit_ns_ = 5000,
+        .wait_ns_ = 1000,
+        .svc_ns_ = 3000,
+        .drop_reason_ = p_drop ? 7u : 0u,
+        .tid_ = p_tid,
+        .stage_id_ = 2,
+        .flags_ = p_drop ? static_cast<std::uint8_t>(
+                               pipeline_wire::SpanFlags::Dropped)
+                         : std::uint8_t{0}};
+    Require(monitor.AcceptTailSpans(tail, p_at, out) == 1, "one span accepted");
+  };
+
+  // tid 0 must be ignored immediately (not merely evicted later).
+  send_span(0, 1, false, kBase + 1.0);
+  Require(Field(Field(monitor.Snapshot(kBase + 1.1), "stages").AsArray()[0],
+                "threads")
+              .AsArray()
+              .empty(),
+          "tid 0 is never recorded");
+  // tid 1000 is oldest and will be evicted by tid 1032.
+  send_span(1000, 2, false, kBase + 1.0);
+  // tid 1001 gets 2 spans (1 dropped) so it sorts first.
+  send_span(1001, 3, false, kBase + 2.0);
+  send_span(1001, 4, true, kBase + 2.5);
+  for (std::uint32_t t = 1002; t < 1032; ++t)
+  {
+    send_span(t, 10 + t, false,
+              kBase + 2.0 + static_cast<double>(t - 1000) * 0.01);
+  }
+  // 33rd unique tid (large >2^53 msg_id) evicts tid 1000.
+  constexpr std::uint64_t kBigMsgId = (std::uint64_t{1} << 54) + 12345ULL;
+  send_span(1032, kBigMsgId, false, kBase + 3.5);
+  // Sending tid 0 after overflow must not evict an active tid or appear.
+  send_span(0, kBigMsgId + 1, false, kBase + 3.6);
+
+  const auto snap = monitor.Snapshot(kBase + 4.0);
+  const auto& stages = Field(snap, "stages").AsArray();
+  Require(stages.size() == 1, "single stage in live snapshot");
+  const auto& st = stages[0];
+  // Last 5 ticks = 1.0 s: 50 completed (40 exited + 10 dropped), 20 timed.
+  Require(std::abs(Field(st, "rate_1s_hz").AsNumber() - 50.0) < 0.5,
+          "1s rolling rate is 50/s");
+  Require(std::abs(Field(st, "drop_rate_1s_hz").AsNumber() - 10.0) < 0.5,
+          "1s rolling drop rate is 10/s");
+  Require(
+      Field(st, "timed_1s").AsInt() == 20 && Field(st, "done_1s").AsInt() == 50,
+      "timed vs done counts across 1s window");
+  const auto& recent = Field(st, "recent");
+  const auto& rts = Field(recent, "ts").AsArray();
+  const auto& rq = Field(recent, "queue_depth").AsArray();
+  Require(rts.size() == PipelineMonitor::kTickSlots && rq.size() == 15,
+          "15 recent ticks retained");
+  Require(rq.front().AsInt() == 3 && rq.back().AsInt() == 17,
+          "recent ring ordered oldest to newest after wrap");
+
+  const auto& threads = Field(st, "threads").AsArray();
+  Require(threads.size() == PipelineMonitor::kMaxSeenThreads,
+          "32 active threads retained");
+  Require(Field(threads[0], "tid").AsInt() == 1001 &&
+              Field(threads[0], "spans").AsInt() == 2 &&
+              Field(threads[0], "drops").AsInt() == 1,
+          "top thread sorted by spans with drop count");
+  bool saw_evicted = false;
+  bool saw_zero = false;
+  bool saw_new = false;
+  for (const auto& entry : threads)
+  {
+    const auto tid = Field(entry, "tid").AsInt();
+    saw_evicted = saw_evicted || tid == 1000;
+    saw_zero = saw_zero || tid == 0;
+    saw_new = saw_new || tid == 1032;
+  }
+  Require(!saw_evicted && !saw_zero && saw_new,
+          "tid 0 skipped and oldest tid evicted on overflow");
+
+  // 64-bit msg_id > 2^53 preserved verbatim as string in tail_spans.
+  const auto& tail_spans = Field(snap, "tail_spans").AsArray();
+  Require(tail_spans.size() >= 2 &&
+              Field(tail_spans[tail_spans.size() - 2], "msg_id").AsString() ==
+                  std::to_string(kBigMsgId) &&
+              Field(tail_spans.back(), "msg_id").AsString() ==
+                  std::to_string(kBigMsgId + 1),
+          "live tail span msg_id emitted as exact text");
+
+  // Advancing wall time past kThreadActiveWindowSecs hides stale threads
+  // without mutating monitor state.
+  const auto stale_snap = monitor.Snapshot(kBase + 20.0);
+  Require(Field(Field(stale_snap, "stages").AsArray()[0], "threads")
+              .AsArray()
+              .empty(),
+          "threads older than active window are omitted");
+}
+
 int main()
 {
   try
@@ -4635,6 +4806,7 @@ int main()
     TestPipelineEndsWithItsSession();
     TestPipelineRowsFollowSeconds();
     TestPipelineBuckets();
+    TestPipelineLiveThreadsAndRecent();
     std::puts(
         "C++ collector tests passed (decoding, classification, ticks, "
         "sessions, rollups, storage, health, resource samples, memory map, "

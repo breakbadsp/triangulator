@@ -1,8 +1,10 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Thread } from "../api/types";
 import { HelpGuideProvider } from "../help/HelpGuide";
 import { GraphTime, useGraphTime } from "../hooks/graphTime";
 import { usePipeline } from "../hooks/usePipeline";
+import { usePipelineLive } from "../hooks/usePipelineLive";
 import { Pipeline } from "./Pipeline";
 
 const NOW = 1_700_000_300;
@@ -310,5 +312,323 @@ describe("Pipeline", () => {
     replies.history = { ...HISTORY, ring_drops: 12 };
     render(<Page />);
     expect(await screen.findByText(/^12 events were lost/)).toBeDefined();
+  });
+});
+
+const LIVE_PAYLOAD = {
+  available: true,
+  pipeline_name: "oms_live",
+  session: "77",
+  pid: 4444,
+  updated: NOW - 1,
+  stale: false,
+  ring_drops: 0,
+  stages: [
+    {
+      id: 1,
+      parent_id: 0,
+      is_substage: false,
+      name: "receiver",
+      sla_ns: 100_000,
+      queue_capacity: 0,
+      rate_hz: 1200,
+      rate_1s_hz: 1200,
+      drop_rate_1s_hz: 0,
+      timed_1s: 120,
+      done_1s: 120,
+      in_service: 1,
+      util_rho: 0.2,
+      peak_3s_svc_p999_ns: 30_000,
+      threads: [{ tid: 501, spans: 10, drops: 0, age_s: 0.1 }],
+      recent: {
+        ts: [NOW - 0.4, NOW - 0.2],
+        rate_hz: [1100, 1200],
+        queue_depth: [0, 0],
+        svc_p50_ns: [8_000, 9_000],
+        svc_p99_ns: [22_000, 24_000],
+      },
+    },
+    {
+      id: 2,
+      parent_id: 0,
+      is_substage: false,
+      name: "sender",
+      sla_ns: 200_000,
+      queue_capacity: 256,
+      queue_depth: 12,
+      peak_3s_queue_depth: 48,
+      dropped: 14,
+      rate_hz: 1100,
+      rate_1s_hz: 1100,
+      drop_rate_1s_hz: 25,
+      timed_1s: 40,
+      done_1s: 100,
+      in_service: 2,
+      util_rho: 0.65,
+      peak_3s_sla_breach: true,
+      peak_3s_wait_p999_ns: 80_000,
+      peak_3s_svc_p999_ns: 310_000,
+      threads: [
+        { tid: 601, spans: 9, drops: 3, age_s: 0.2 },
+        { tid: 602, spans: 4, drops: 0, age_s: 0.3 },
+      ],
+      recent: {
+        ts: [NOW - 0.4, NOW - 0.2],
+        rate_hz: [1000, 1100],
+        queue_depth: [10, 12],
+        svc_p50_ns: [15_000, 16_000],
+        svc_p99_ns: [250_000, 280_000],
+      },
+    },
+  ],
+  tail_spans: [
+    {
+      ts: NOW - 0.2,
+      stage_id: 2,
+      stage_name: "sender",
+      msg_id: "9007199254740999",
+      wait_ns: 40_000,
+      svc_ns: 310_000,
+      drop_reason: 403,
+      tid: 601,
+      flags: 129,
+    },
+  ],
+};
+
+function LivePage({
+  available = true,
+  ended = false,
+  samplerSilent = false,
+  recorded = false,
+  osThreads = [],
+  onOpenThread,
+}: {
+  readonly available?: boolean;
+  readonly ended?: boolean;
+  readonly samplerSilent?: boolean;
+  readonly recorded?: boolean;
+  readonly osThreads?: readonly Thread[];
+  readonly onOpenThread?: (thread: Thread) => void;
+}) {
+  const time = useGraphTime({
+    now: NOW,
+    span: 300,
+    buffer: [],
+    replay: false,
+    recorded,
+    resume: () => undefined,
+  });
+  const live = usePipelineLive(available, {
+    paused: Boolean(time.linked || time.recorded),
+    stopped: ended,
+  });
+  return (
+    <HelpGuideProvider>
+      <GraphTime value={time}>
+        <Pipeline
+          available={available}
+          context="x"
+          state={usePipeline(available, time, ended)}
+          live={live}
+          osThreads={osThreads}
+          onOpenThread={onOpenThread}
+          samplerSilent={samplerSilent}
+          ended={ended}
+          now={NOW}
+        />
+      </GraphTime>
+    </HelpGuideProvider>
+  );
+}
+
+describe("PipelineLivePanel", () => {
+  let liveBody: unknown;
+  const liveAsked: string[] = [];
+
+  beforeEach(() => {
+    liveBody = LIVE_PAYLOAD;
+    liveAsked.length = 0;
+    vi.stubGlobal("fetch", (path: string) => {
+      const url = new URL(path, "http://test");
+      liveAsked.push(url.pathname);
+      const body = url.pathname.endsWith("/live")
+        ? liveBody
+        : url.pathname.endsWith("/history")
+          ? HISTORY
+          : SPANS;
+      return Promise.resolve(new Response(JSON.stringify(body)));
+    });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("shows live stages, fan-out untimed warning, drop reasons, and opens ThreadDrawer on chip click", async () => {
+    const opened: Thread[] = [];
+    const senderThread: Thread = {
+      tid: 601,
+      name: "sender-0",
+      cpu_pct: 42,
+      state: "Running",
+    };
+    render(
+      <LivePage
+        osThreads={[senderThread]}
+        onOpenThread={(thread) => {
+          opened.push(thread);
+        }}
+      />,
+    );
+    const liveCard = await screen.findByLabelText("Live pipeline");
+    expect(within(liveCard).getByText("oms_live")).toBeDefined();
+    expect(
+      within(liveCard).getByText(/Only 40% of completions timed/),
+    ).toBeDefined();
+    expect(within(liveCard).getByText(/r403×1/)).toBeDefined();
+
+    // Clicking the matched sender thread chip opens ThreadDrawer
+    const chip = within(liveCard).getByRole("button", {
+      name: /sender-0 \(601\)/,
+    });
+    fireEvent.click(chip);
+    expect(opened).toEqual([senderThread]);
+
+    // Unmatched thread renders as non-interactive text, not a button
+    expect(within(liveCard).getByText("tid 602")).toBeDefined();
+
+    // Clicking a span's msg_id filters the live span stream
+    fireEvent.click(
+      within(liveCard).getByRole("button", { name: "#9007199254740999" }),
+    );
+    expect(
+      within(liveCard).getByRole("button", {
+        name: /Message #9007199254740999 · Clear filter/,
+      }),
+    ).toBeDefined();
+  });
+
+  it("shows Live paused bar in recorded/historical mode without polling /api/pipeline/live", async () => {
+    render(<LivePage recorded />);
+    await screen.findByRole("heading", { name: /^1 stall:/ });
+    expect(screen.getByText(/Live paused — viewing/)).toBeDefined();
+    expect(liveAsked.filter((p) => p.endsWith("/live"))).toEqual([]);
+  });
+
+  it("freezes and labels stale live snapshots", async () => {
+    liveBody = { ...LIVE_PAYLOAD, stale: true, updated: NOW - 12 };
+    render(<LivePage />);
+    const liveCard = await screen.findByLabelText("Live pipeline");
+    expect(liveCard.getAttribute("data-frozen")).toBe("true");
+    expect(within(liveCard).getAllByText(/No data for 12s since/)).toBeTruthy();
+  });
+
+  it("resets sparklines and span filter on session change, pauses spans on hover, and halts polling when stopped", async () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<LivePage />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const liveCard = screen.getByLabelText("Live pipeline");
+      // Initial session "77" has 2 recent ticks -> sparklines rendered.
+      expect(
+        within(liveCard).getByLabelText("Live 60s trends for receiver"),
+      ).toBeDefined();
+
+      // Hovering pauses the live span list across incoming polls.
+      const spanHeading = within(liveCard).getByText("Recent slow spans");
+      const spanSection = spanHeading.closest(".pl-live-spans");
+      if (!spanSection) throw new Error("expected span section");
+      fireEvent.mouseEnter(spanSection);
+      expect(within(liveCard).getByText("(paused)")).toBeDefined();
+
+      // Next poll adds a new span in the same session: hidden while hovered.
+      liveBody = {
+        ...LIVE_PAYLOAD,
+        updated: NOW,
+        tail_spans: [
+          ...LIVE_PAYLOAD.tail_spans,
+          {
+            ts: NOW,
+            stage_id: 2,
+            stage_name: "sender",
+            msg_id: "9007199254741000",
+            wait_ns: 10_000,
+            svc_ns: 50_000,
+            drop_reason: 0,
+            tid: 602,
+            flags: 0,
+          },
+        ],
+      };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+      expect(
+        within(liveCard).queryByRole("button", { name: "#9007199254741000" }),
+      ).toBeNull();
+      fireEvent.mouseLeave(spanSection);
+      expect(
+        within(liveCard).getByRole("button", { name: "#9007199254741000" }),
+      ).toBeDefined();
+
+      // Apply a msg_id filter, then switch to a new session "78" with only 1 tick.
+      fireEvent.click(
+        within(liveCard).getByRole("button", { name: "#9007199254741000" }),
+      );
+      expect(
+        within(liveCard).getByRole("button", {
+          name: /Message #9007199254741000 · Clear filter/,
+        }),
+      ).toBeDefined();
+
+      liveBody = {
+        ...LIVE_PAYLOAD,
+        session: "78",
+        updated: NOW + 1,
+        stages: LIVE_PAYLOAD.stages.map((s) => ({
+          ...s,
+          recent: {
+            ts: [NOW + 1],
+            rate_hz: [500],
+            queue_depth: [0],
+            svc_p50_ns: [5000],
+            svc_p99_ns: [10000],
+          },
+        })),
+      };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+      // Sparkline buffer reset (< 2 ticks in new session) and span filter cleared.
+      expect(
+        within(liveCard).queryByLabelText("Live 60s trends for receiver"),
+      ).toBeNull();
+      expect(
+        within(liveCard).queryByRole("button", { name: /Clear filter/ }),
+      ).toBeNull();
+
+      // Transitioning to stopped freezes the last view and halts /live polling.
+      rerender(<LivePage ended />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const livePollsBefore = liveAsked.filter((p) =>
+        p.endsWith("/live"),
+      ).length;
+      expect(liveCard.getAttribute("data-frozen")).toBe("true");
+      expect(within(liveCard).getAllByText(/Stopped at /)).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3500);
+      });
+      const livePollsAfter = liveAsked.filter((p) =>
+        p.endsWith("/live"),
+      ).length;
+      expect(livePollsAfter).toBe(livePollsBefore);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

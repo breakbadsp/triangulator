@@ -13,6 +13,7 @@ import { MemoryMap } from "./components/MemoryMap";
 import { Monitor } from "./components/Monitor";
 import { Pipeline } from "./components/Pipeline";
 import { usePipeline } from "./hooks/usePipeline";
+import { usePipelineLive } from "./hooks/usePipelineLive";
 import { pipelineFinding } from "./lib/pipelineText";
 import { ProcessExit, ProcessInfo } from "./components/ProcessCards";
 import { Resources, type ResourceRange } from "./components/Resources";
@@ -150,12 +151,18 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
       graphs.preset();
     } else graphs.preset(seconds);
   }
+  const pipelineStopped =
+    mode.kind === "final" || released || Boolean(view?.health.target_absent);
+  const pipelineEnded = pipelineStopped || Boolean(view?.health.sampler_silent);
   const pipeline = usePipeline(
     Boolean(view?.pipeline_available),
     graphs,
-    mode.kind === "final" ||
-      Boolean(view?.health.sampler_silent || view?.health.target_absent),
+    pipelineEnded,
   );
+  const pipelineLive = usePipelineLive(Boolean(view?.pipeline_available), {
+    paused: Boolean(graphs.linked || graphs.recorded),
+    stopped: pipelineStopped,
+  });
   function findingAction(action: NonNullable<Finding["action"]>) {
     if (action.section) {
       document
@@ -301,6 +308,14 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
               available={Boolean(view?.pipeline_available)}
               context={context}
               state={pipeline}
+              live={pipelineLive}
+              osThreads={view?.threads ?? []}
+              onOpenThread={(thread) => {
+                openThread(thread, session);
+              }}
+              samplerSilent={Boolean(view?.health.sampler_silent)}
+              ended={pipelineStopped}
+              now={now}
             />
             <Threads
               view={view}

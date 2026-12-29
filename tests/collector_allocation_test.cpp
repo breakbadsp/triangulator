@@ -366,22 +366,61 @@ struct Totals
 void RunPipeline(Ingest& p_ingest, const PeerText& p_peer,
                  std::uint32_t p_sequence, double p_now, Phase& p_phase)
 {
+  pipeline_wire::SchemaPacket schema{};
+  schema.header_.kind_ = pipeline_wire::PartKind::Schema;
+  schema.header_.session_ = 5;
+  schema.header_.monotonic_ns_ = p_sequence * 1'000'000'000ULL;
+  schema.header_.wall_ns_ = static_cast<std::uint64_t>(p_now * 1e9);
+  schema.header_.count_ = 1;
+  schema.tsc_hz_ = 3'000'000'000ULL;
+  schema.stage_total_ = 1;
+  schema.stages_[0].stage_id_ = 1;
+  schema.stages_[0].sla_ns_ = 1'000'000;
+  std::memcpy(schema.pipeline_name_.data(), "alloc_pipe", 10);
+  std::memcpy(schema.stages_[0].name_.data(), "stage1", 6);
+
   pipeline_wire::StageHistPacket stage{};
+  stage.header_ = schema.header_;
   stage.header_.kind_ = pipeline_wire::PartKind::StageHist;
-  stage.header_.session_ = 5;
-  stage.header_.monotonic_ns_ = p_sequence * 1'000'000'000ULL;
-  stage.header_.wall_ns_ = static_cast<std::uint64_t>(p_now * 1e9);
+  stage.header_.count_ = 1;
   stage.stage_id_ = 1;
   stage.exited_ = p_sequence;
   stage.svc_buckets_.fill(1);
+
   pipeline_wire::TailSpansPacket tail{};
   tail.header_ = stage.header_;
   tail.header_.kind_ = pipeline_wire::PartKind::TailSpans;
   tail.header_.count_ = pipeline_wire::kMaxTailSpansPerPart;
+  // Cycle 40 non-zero tids across kMaxSeenThreads (32) to exercise insert,
+  // lookup hit, and LRU eviction in RecordStageThread with zero allocations.
+  for (std::size_t i = 0; i < pipeline_wire::kMaxTailSpansPerPart; ++i)
+  {
+    const auto idx =
+        static_cast<std::uint32_t>(p_sequence) *
+            static_cast<std::uint32_t>(pipeline_wire::kMaxTailSpansPerPart) +
+        static_cast<std::uint32_t>(i);
+    tail.spans_[i] = pipeline_wire::TailSpan{
+        .msg_id_ = idx + 1u,
+        .enqueue_ns_ = 1000,
+        .dequeue_ns_ = 2000,
+        .exit_ns_ = 3000,
+        .wait_ns_ = 1000,
+        .svc_ns_ = 1000,
+        .tid_ = 1u + (idx % 40u),
+        .stage_id_ = 1,
+        .flags_ = (i % 4 == 0) ? static_cast<std::uint8_t>(
+                                     pipeline_wire::SpanFlags::Dropped)
+                               : std::uint8_t{0}};
+  }
   Counter counter{p_phase};
-  Require(p_ingest.Handle(wire::AsBytes(stage), p_peer, p_now).has_value() &&
-              p_ingest.Handle(wire::AsBytes(tail), p_peer, p_now).has_value(),
-          "pipeline datagrams");
+  Require(
+      p_ingest.Handle(wire::AsBytes(schema).first(
+                          pipeline_wire::SchemaDatagramSize(1)),
+                      p_peer, p_now)
+              .has_value() &&
+          p_ingest.Handle(wire::AsBytes(stage), p_peer, p_now).has_value() &&
+          p_ingest.Handle(wire::AsBytes(tail), p_peer, p_now).has_value(),
+      "pipeline datagrams");
 }
 
 // Feeds p_ticks thread ticks, one resource sample per five ticks and one
