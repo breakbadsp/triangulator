@@ -55,12 +55,19 @@ struct Output
 class Reader
 {
  public:
-  Output Tick(std::uint32_t p_pid)
+  void Reset()
   {
+    target_->Reset();
+  }
+
+  Output Tick(std::uint32_t p_pid, std::uint64_t p_session = 7)
+  {
+    // All target slots use the same temporary workspace in the sampler.
+    static PipelineScratch scratch;
     Output output;
     now_ += Nanoseconds{3'000'000'000};
-    target_.Step(
-        p_pid, 7, now_, now_, 200, *scratch_,
+    target_->Step(
+        p_pid, p_session, now_, now_, 200, scratch,
         [&](std::span<const std::byte> p_bytes, std::string_view)
         {
           if (const auto stage = pipeline_wire::DecodeStageHist(p_bytes))
@@ -83,9 +90,8 @@ class Reader
   }
 
  private:
-  std::unique_ptr<PipelineScratch> scratch_ =
-      std::make_unique<PipelineScratch>();
-  PipelineTarget target_;
+  std::unique_ptr<PipelineTarget> target_ =
+      std::make_unique_for_overwrite<PipelineTarget>();
   Nanoseconds now_{0};
 };
 
@@ -264,21 +270,128 @@ void TestPeakDepth(Reader& p_reader)
           "the peak counts the messages that waited before the tick");
 }
 
+void TestTargetIsolation()
+{
+  using pipemon_shm::EventKind;
+  // Feed two target sessions from the same test ring in turn. They share the
+  // same scratch, just as the sampler's target slots do.
+  Reader quiet;
+  Reader busy;
+  quiet.Tick(Pid(), 7);
+  busy.Tick(Pid(), 8);
+  Put(0, 1, kFirst, EventKind::Dequeue, 1);
+  Put(0, 2, kFirst, EventKind::Alias, 2, 3);
+  quiet.Tick(Pid(), 7);
+
+  for (std::uint64_t id = 10; id < 30'010; ++id)
+  {
+    Put(0, id, kFirst, EventKind::Dequeue, id);
+    Put(1, id, kSecond, EventKind::Alias, id, id + 50'000);
+  }
+  Put(1, 30'010, kSecond, EventKind::Alias, 2, 4);
+  busy.Tick(Pid(), 8);
+  busy.Reset();
+
+  Put(0, 40'000, kFirst, EventKind::Exit, 1);
+  Put(0, 40'001, kFirst, EventKind::Dequeue, 2);
+  Put(0, 40'002, kFirst, EventKind::Exit, 3);
+  const auto output = quiet.Tick(Pid(), 7);
+  Require(
+      output.spans_.size() == 2 && output.spans_[0].msg_id_ == 1 &&
+          output.spans_[1].msg_id_ == 3,
+      "another target's table pressure and reset preserve spans and aliases");
+}
+
+void TestCorrelationReset()
+{
+  using pipemon_shm::EventKind;
+  Reader reader;
+  enum class Transition
+  {
+    Reset = 0,
+    Session,
+    PidChange
+  };
+  for (const auto transition :
+       {Transition::Reset, Transition::Session, Transition::PidChange})
+  {
+    reader.Tick(Pid());
+    Put(0, 1, kFirst, EventKind::Dequeue, 1);
+    Put(0, 2, kFirst, EventKind::Alias, 2, 3);
+    reader.Tick(Pid());
+    if (transition == Transition::Reset)
+    {
+      reader.Reset();
+    }
+    if (transition == Transition::PidChange)
+    {
+      // A different PID with no segment, then reuse the original PID.
+      reader.Tick(4'194'999);
+    }
+    const auto session = transition == Transition::Session ? 8u : 7u;
+    reader.Tick(Pid(), session);
+    Put(0, 3, kFirst, EventKind::Exit, 1);
+    Put(0, 4, kFirst, EventKind::Dequeue, 2);
+    Put(0, 5, kFirst, EventKind::Exit, 2);
+    const auto output = reader.Tick(Pid(), session);
+    Require(output.spans_.size() == 1 && output.spans_.front().msg_id_ == 2,
+            "a new attachment clears prior spans and aliases");
+  }
+}
+
+void TestCollidingMessages()
+{
+  using pipemon_shm::EventKind;
+  Reader reader;
+  reader.Tick(Pid());
+  // Both (stage << 16) XOR message values are identical.
+  constexpr std::uint64_t kOther = 1 + (3u << 16);
+  Require(PipelineCorrelation::MixKey(kFirst, 1) ==
+              PipelineCorrelation::MixKey(kSecond, kOther),
+          "the test messages collide");
+  Put(0, 1, kFirst, EventKind::Dequeue, 1);
+  Put(0, 2, kSecond, EventKind::Dequeue, kOther);
+  Put(0, 3, kFirst, EventKind::Exit, 1);
+  Put(0, 4, kSecond, EventKind::Exit, kOther);
+  const auto output = reader.Tick(Pid());
+  Require(Count(output.stages_.at(kFirst).svc_buckets_) == 1 &&
+              Count(output.stages_.at(kSecond).svc_buckets_) == 1,
+          "equal hashes must preserve both stages' service times");
+}
+
 void TestTables()
 {
-  auto scratch = std::make_unique<PipelineScratch>();
-  // Two keys in one probe window. The erase of the first must not hide the
-  // second, or give it a second entry.
-  scratch->UpsertInflight(5, 1).enqueue_tsc_ = 11;
-  scratch->UpsertInflight(5 + PipelineScratch::kInflightCap, 2).enqueue_tsc_ =
-      22;
-  scratch->FindInflight(5)->used_ = false;
-  auto* second = scratch->FindInflight(5 + PipelineScratch::kInflightCap);
+  auto state = std::make_unique<PipelineCorrelation>();
+  // An erase in one probe window must not hide a colliding key or duplicate it.
+  const auto slot = [](std::uint16_t p_stage, std::uint64_t p_id)
+  {
+    return PipelineCorrelation::MixKey(p_stage, p_id) %
+           PipelineCorrelation::kInflightCap;
+  };
+  Require(slot(kFirst, 218) == slot(kSecond, 218) &&
+              slot(kFirst, 218) == slot(kFirst, 4743),
+          "the test messages share a slot");
+  auto& first = state->UpsertInflight(kFirst, 218, 1);
+  first.enqueue_tsc_ = 11;
+  state->UpsertInflight(kSecond, 218, 2).enqueue_tsc_ = 22;
+  state->UpsertInflight(kFirst, 4743, 3).enqueue_tsc_ = 33;
+  Require(first.enqueue_tsc_ == 11, "each key field distinguishes messages");
+  first.used_ = false;
+  auto* second = state->FindInflight(kSecond, 218);
   Require(second != nullptr && second->enqueue_tsc_ == 22,
           "an erase keeps the rest of the probe window");
+  Require(&state->UpsertInflight(kSecond, 218, 4) == second,
+          "a key has one entry");
+
   Require(
-      &scratch->UpsertInflight(5 + PipelineScratch::kInflightCap, 3) == second,
-      "a key has one entry");
+      PipelineCorrelation::MixKey(0, 3) % PipelineCorrelation::kAliasCap ==
+          PipelineCorrelation::MixKey(0, 51) % PipelineCorrelation::kAliasCap,
+      "the test aliases share a slot");
+  state->PutAlias(3, 100);
+  state->PutAlias(51, 200);
+  state->PutAlias(3, 101);
+  Require(state->ResolveAlias(3) == 101 && state->ResolveAlias(51) == 200,
+          "colliding alias IDs remain independent");
 }
 
 void TestDamagedSegment(Reader& p_reader)
@@ -393,6 +506,9 @@ int main()
     TestBusyRingAndBacklogOrder(reader);
     TestFreshEventsWait(reader);
     TestPeakDepth(reader);
+    TestTargetIsolation();
+    TestCorrelationReset();
+    TestCollidingMessages();
     TestTables();
     TestDamagedSegment(reader);
     TestAttachSkipsBacklog();

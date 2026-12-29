@@ -127,7 +127,10 @@ class TargetSampler final
         logger_(p_logger),
         host_(p_host),
         scratch_(p_scratch),
-        pipeline_scratch_(p_pipeline_scratch)
+        pipeline_scratch_(p_pipeline_scratch),
+        pipeline_(p_pipeline_scratch
+                      ? std::make_unique_for_overwrite<PipelineTarget>()
+                      : nullptr)
   {
     // Assign() then never allocates for an ID.
     id_.reserve(target_wire::kMaxIdBytes);
@@ -361,7 +364,7 @@ class TargetSampler final
     {
       return;
     }
-    pipeline_.Step(
+    pipeline_->Step(
         static_cast<std::uint32_t>(p_pid), session_, ClockNow(CLOCK_MONOTONIC),
         ClockNow(CLOCK_REALTIME), TickIntervalMs(config_.Interval(), stride_),
         *pipeline_scratch_,
@@ -647,7 +650,10 @@ class TargetSampler final
     next_process_info_ = Nanoseconds{0};
     next_announcement_ = Nanoseconds{0};
     monitoring_logged_ = false;
-    pipeline_.Reset();
+    if (pipeline_)
+    {
+      pipeline_->Reset();
+    }
     return {};
   }
 
@@ -754,7 +760,7 @@ class TargetSampler final
   Nanoseconds next_layout_{0};
   Nanoseconds next_process_info_{0};
   PipelineScratch* pipeline_scratch_ = nullptr;
-  PipelineTarget pipeline_;
+  std::unique_ptr<PipelineTarget> pipeline_;
 };
 
 // One process and one monotonic loop handle every configured target.
