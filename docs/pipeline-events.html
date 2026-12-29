@@ -1,0 +1,1885 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>From pipemon.hpp to the dashboard</title>
+<style>
+:root{color-scheme:light dark;--paper:var(--background,#fff);--ink:var(--foreground,#1d2938);--dim:var(--muted-foreground,#586778);--line:var(--border,#d2dae2);--pane:var(--card,#fff);--r:var(--radius,12px);--mono:var(--font-mono,ui-monospace,monospace);--teal:light-dark(#00796d,#53dfc3);--blue:light-dark(#365dc5,#91adff);--violet:light-dark(#8942ac,#da9ff6);--gold:light-dark(#b45f06,#ffc565);--rose:light-dark(#c22f4b,#ff8ca0);--soft:color-mix(in srgb,var(--ink) 4%,var(--paper));--grid:color-mix(in srgb,var(--ink) 11%,transparent);--rail:color-mix(in srgb,var(--ink) 46%,var(--paper))}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 var(--font-sans,system-ui,sans-serif);color:var(--ink)}
+main{max-width:1000px;margin:0 auto;padding-block:8px;container-type:inline-size}
+button,select{font:inherit;font-size:13px;font-weight:550;color:inherit;cursor:pointer;background:none;border:1px solid transparent;border-radius:7px;min-height:34px;padding:5px 10px;white-space:nowrap}
+button:hover,select:hover{background:var(--soft);border-color:var(--line)}
+button:disabled{opacity:.35;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button svg{vertical-align:-3px;width:16px;height:16px}
+.row,.segment,.transport,.messages,.toolbar,.head,.foot,.sub{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.head,.toolbar,.sub,.foot{justify-content:space-between}
+.head{margin:0 0 12px}
+.head b{font-size:15px;letter-spacing:-.2px}
+.tag,.mono,code{font-family:var(--mono);font-size:12px}
+.tag{color:var(--dim);font-weight:550;letter-spacing:.06em;font-size:11px;text-transform:uppercase}
+.segment{border-radius:9px;background:var(--soft);gap:1px;padding:3px;flex-wrap:nowrap}
+.segment button{color:var(--dim);min-height:31px;padding:4px 10px}
+.segment button[aria-pressed=true]{background:var(--pane);color:var(--ink);box-shadow:0 1px 3px #1018251f;border-color:var(--line)}
+.stage{background:var(--soft);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;margin-top:12px}
+.sub{padding:10px 14px 5px;gap:4px}
+.sub .tag{letter-spacing:.03em}
+.messages{gap:4px}
+.messages button{color:var(--c);font:600 12px var(--mono);min-height:28px;padding:4px 7px}
+.messages button[aria-pressed=true]{border-color:var(--c);background:color-mix(in srgb,var(--c) 9%,transparent)}
+.messages button:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:6px}
+#scene{background-image:radial-gradient(var(--grid) .85px,transparent .95px);background-size:14px 14px}
+#scene.lanes{background:none}
+#scene>svg{display:block;width:100%}#scene.map{background:none}
+svg text{font-family:inherit;fill:var(--ink);user-select:none;font-weight:600}
+svg .small{fill:var(--dim);font-weight:500;font-size:11px}
+#scene{overflow-x:auto}
+svg [data-part],svg [data-tick]{cursor:pointer}
+svg [data-part]:hover rect,svg [data-part]:focus-visible rect{stroke:var(--ink);stroke-width:2}
+svg [data-tick]:hover .column{fill:var(--grid)}
+.legend{color:var(--dim);font-size:12px;padding:7px 15px 12px;display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.legend b{color:var(--ink);font-weight:550}
+.transport{gap:5px;margin:12px 0}
+.transport button,.transport select{border:1px solid var(--line);height:36px}
+#play{min-width:85px;background:var(--ink);color:var(--paper);border-color:transparent}
+#play:hover{opacity:.86}
+#prev,#next{padding:5px 8px}
+input[type=range]{accent-color:var(--teal);cursor:pointer;width:100%;margin:0;height:30px}
+.scrub{flex:1;min-width:64px;margin:0 7px}
+#step{min-width:49px;text-align:center;font-variant-numeric:tabular-nums}
+#summary{border-top:1px solid var(--line);padding:13px 0 0}
+#summary h2{margin:3px 0 5px;font-size:19px;line-height:1.25;letter-spacing:-.45px}
+p{margin:0 0 10px}
+#desc{max-width:85ch}
+#context{font:600 11.5px var(--mono);letter-spacing:.04em;text-transform:uppercase}
+#change{background:var(--soft);border-radius:9px;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:14px;padding:11px 15px}
+#change code{display:block;overflow-wrap:anywhere;font-size:12.5px}
+#change .tag{display:block;margin-bottom:3px}
+#change b{font-size:19px;color:var(--dim)}
+#back{display:none;color:var(--teal);padding:3px 6px;min-height:27px}
+details{margin:9px 0 6px}
+summary{cursor:pointer;font-weight:550;font-size:13px;padding:4px 0}
+#detail{font-size:13px;margin:7px 0}
+#refs{display:flex;gap:5px 14px;flex-wrap:wrap}
+a{color:var(--teal);font:12px/1.6 var(--mono);overflow-wrap:anywhere;text-underline-offset:3px}
+.foot{font-size:11.5px;color:var(--dim);padding-top:7px;border-top:1px solid var(--line)}
+@container(max-width:570px){
+.toolbar{gap:6px}.toolbar>.row{width:100%;justify-content:space-between}.toolbar .segment button{padding-inline:7px}.transport button{min-width:28px}.toolbar .segment{width:100%;overflow-x:auto}.toolbar .segment button{flex:1}
+.sub{padding:9px 9px 3px}.legend{padding:5px 9px 10px;gap:3px;font-size:11px}
+.head{gap:2px}.head b{font-size:14px}.head .tag{font-size:10px}
+.transport{gap:4px}.transport button,.transport select{padding:4px 6px;font-size:12px}
+#prev,#next{padding:4px}#play{min-width:67px}.scrub{margin:0 3px;min-width:36px}
+#step{min-width:41px;font-size:11px}#change{padding:10px;gap:6px}#change code{font-size:11.5px}
+.messages button{padding:3px 5px;font-size:11px}
+}
+@media(prefers-color-scheme:dark){:root{--paper:var(--background,#14181e);--ink:var(--foreground,#edf1f7);--dim:var(--muted-foreground,#adb9c8);--pane:var(--card,#1e252e);--line:var(--border,#38414c)}}
+#intro{margin:10px 0}
+#many[hidden]{display:none}
+
+body{background:var(--paper)}main{padding-inline:16px}
+#summary pre,article pre{font:12px/1.5 var(--mono);background:var(--soft);border:1px solid var(--line);border-radius:9px;padding:11px 14px;margin:10px 0;overflow-x:auto;tab-size:2}
+#codebox a{display:block;margin-top:10px}#change code{white-space:pre-line}
+svg .band{font-size:11px;fill:var(--dim);font-weight:600}
+article{margin-top:40px;padding-bottom:40px;font-size:15px;line-height:1.55}article h2{font-size:21px;letter-spacing:-.4px;margin:42px 0 8px}
+article h3{font-size:15px;margin:0 0 4px}article p,article li{max-width:75ch}article li>pre{max-width:none}article .how li{margin-bottom:20px;max-width:none}article ul li{margin-bottom:7px}
+.scroll{overflow-x:auto;margin:12px 0}table{border-collapse:collapse;width:100%;font-size:13.5px}th,td{text-align:left;padding:7px 14px 7px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--dim);font-weight:600}
+td{font-variant-numeric:tabular-nums}tr.hi td{background:color-mix(in srgb,var(--teal) 11%,transparent)}
+.bytes{display:flex;gap:2px;font-size:11px;line-height:1.35;overflow-x:auto;margin:10px 0 0}.bytes div{background:color-mix(in srgb,var(--blue) 12%,transparent);padding:7px 8px;min-width:44px;border-radius:4px;color:var(--dim)}.bytes b{display:block;font-family:var(--mono);color:var(--ink)}
+article p code,article td code,article li>p code{white-space:nowrap}code,pre,.mono{font-variant-ligatures:none}article figure{margin:14px 0}article img{width:100%;height:auto;border:1px solid var(--line);border-radius:var(--r);display:block}figcaption{color:var(--dim);font-size:13px;margin-top:6px}
+.transport{position:sticky;bottom:0;background:var(--paper);padding:8px 0;margin:4px 0;z-index:1}#camera[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}#picture{max-width:85ch;border-left:3px solid var(--teal);padding-left:12px}#scene{overflow:hidden}#scene.lanes{overflow-x:auto}
+.copy{border-color:var(--line);margin-bottom:10px}#demo{max-height:420px;overflow:auto}
+</style>
+</head>
+<body>
+<main>
+<div class="head"><b id="heading"></b><span class="tag">Guided simulation</span></div>
+<div class="toolbar">
+<div class="segment" aria-label="Guide">
+<button id="map" aria-pressed="true"><svg viewBox="0 0 18 18" stroke="currentColor" stroke-width="1.5" fill="none"><rect x="1" y="2" width="6" height="5" rx="1"/><rect x="11" y="11" width="6" height="5" rx="1"/><path d="M7 4.5H14V11M11 13.5H4V7"/></svg> Flow map</button>
+<button id="lanes" aria-pressed="false"><svg viewBox="0 0 18 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 4h6m-2 5h8m-4 5h6"/></svg> Timeline</button>
+</div>
+<div class="segment" aria-label="Journey" id="many"></div>
+</div>
+<p id="intro"></p>
+<section class="stage"  aria-label="Message activity">
+<div class="sub"><div class="messages" id="messages"></div><span class="tag" id="state"></span></div>
+<div id="scene"></div>
+<div class="legend"><span id="hint"></span><span id="counts"></span></div>
+</section>
+<div class="transport">
+<button id="play"></button>
+<button id="prev" title="Previous step" aria-label="Previous step">◀</button><button id="next" title="Next step" aria-label="Next step">▶</button>
+<div class="scrub"><input id="scrub" type="range" min="0" max="10" value="0" aria-label="Simulation step"></div>
+<span class="mono" id="step"></span>
+<button id="again" title="Play this step again" aria-label="Play this step again">↻</button><button id="camera" aria-pressed="true" title="Zoom to the active parts">Follow</button><select id="speed" aria-label="Playback speed"><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+</div>
+<section id="summary">
+<div class="row"><span id="context"></span><button id="back">↩ Back to message</button></div>
+<h2 id="title"></h2><p id="desc"></p>
+<p id="picture" hidden></p><div id="change"></div><div id="codebox"></div>
+<details id="more"><summary>Module notes &amp; source</summary><p id="detail"></p><div id="refs"></div></details>
+</section>
+<div class="foot"><span>Values from a real demo run · Playback speed is illustrative</span><span class="mono" id="revision"></span></div>
+<article>
+<h2>One message, seven events</h2>
+<p>This is what the rings held for message #8000 in the demo below, sorted by time. The first three are in the ring of the parse thread and the other four in the ring of the risk thread, so the sampler has to merge both.</p>
+<div class="scroll"><table>
+<thead><tr><th>Time</th><th>Ring</th><th>Slot</th><th>Stage</th><th>Kind</th><th>Written by</th></tr></thead>
+<tbody>
+<tr><td>0.00 µs</td><td>parse</td><td>23997</td><td>1 parse</td><td>Dequeue</td><td>guard created</td></tr>
+<tr><td>0.09 µs</td><td>parse</td><td>23998</td><td>1 parse</td><td>Exit</td><td>guard destroyed</td></tr>
+<tr class="hi"><td>0.11 µs</td><td>parse</td><td>23999</td><td>2 risk</td><td>Enqueue</td><td>PIPE_ENQUEUE</td></tr>
+<tr class="hi"><td>49.50 µs</td><td>risk</td><td>31996</td><td>2 risk</td><td>Dequeue</td><td>guard created</td></tr>
+<tr><td>61.86 µs</td><td>risk</td><td>31997</td><td>3 rules</td><td>Dequeue</td><td>guard created</td></tr>
+<tr><td>12,138.40 µs</td><td>risk</td><td>31998</td><td>3 rules</td><td>Exit</td><td>guard destroyed</td></tr>
+<tr class="hi"><td>12,138.58 µs</td><td>risk</td><td>31999</td><td>2 risk</td><td>Exit</td><td>guard destroyed</td></tr>
+</tbody></table></div>
+<p>The highlighted rows give stage 2 its two numbers: a <b>wait</b> of 49.39 µs and <b>work</b> of 12.09 ms. A stage without PIPE_ENQUEUE has only work.</p>
+<p>Each event is 32 bytes, so two fit in one cache line:</p>
+<div class="bytes" role="img" aria-label="Event layout: time 8 bytes, message ID 8, second ID 8, stage 2, kind 1, type 1, meta 4">
+<div style="flex:8"><b>tsc_</b>8 · CPU ticks</div><div style="flex:8"><b>msg_id_</b>8 · your ID</div><div style="flex:8"><b>aux_id_</b>8 · drop reason or new ID</div><div style="flex:3"><b>stage</b>2</div><div style="flex:2.4"><b>kind</b>1</div><div style="flex:2.4"><b>type</b>1</div><div style="flex:4"><b>meta_</b>4</div></div>
+
+<h2>What survives each hop</h2>
+<div class="scroll"><table>
+<thead><tr><th>Where</th><th>Every message</th><th>The slowest messages</th><th>Kept for</th></tr></thead>
+<tbody>
+<tr><td>Ring</td><td>each event, with ID</td><td>the same</td><td>until the next tick</td></tr>
+<tr><td>Datagram</td><td>counts in 96 buckets</td><td>up to 4 per stage, 16 per tick, with ID</td><td>one send</td></tr>
+<tr><td>Day file</td><td>1 row per stage and second</td><td>4 to 8 per tick, with ID</td><td>retention_days</td></tr>
+<tr><td>Page</td><td>percentiles, one point per second or longer</td><td>the 512 longest of the range</td><td>while it is open</td></tr>
+</tbody></table></div>
+<p>So a count or percentile covers all messages, but you can only look up a message by ID if it was among the slowest.</p>
+
+<h2>Add it to your program</h2>
+<ol class="how">
+<li><h3>Name the stages</h3>
+<pre>#include "sdk/pipemon.hpp"
+namespace pipemon = triangulator::pipemon;
+
+constexpr auto kRiskStage = pipemon::MakeStage(kRisk, "risk", 200us, 1024);
+constexpr std::array kStages{
+    pipemon::MakeStage(kParse, "parse", 100us, 0),          // no queue
+    kRiskStage,                                             // queue of 1024
+    pipemon::MakePart(kRules, kRiskStage, "rules", 100us),  // inside risk
+    pipemon::MakeBackground(kSync, "sync"),  // no message waits for it
+};</pre>
+<p>IDs must be below 32. A name keeps 23 characters. The limit is for the work, not for the wait. Set limits: without any, the page cannot call anything a stall.</p></li>
+<li><h3>Call Init once, before the first hook</h3>
+<pre>pipemon::InitConfig config;
+config.pipeline_name_ = "demo";
+config.stages_ = kStages;
+if (!PIPE_INIT(config)) { /* no data, but the hooks stay safe to call */ }</pre>
+<p>If you fork, call it in the child. A child shares the rings of its parent, and a ring allows only one writer. The defaults allow 16 threads at once and use up to 34 MB in /dev/shm.</p></li>
+<li><h3>Record Enqueue before the push</h3>
+<pre>PIPE_ENQUEUE(kRisk, id, 0, 0);  // stage, message ID, type, meta
+queue.Push(id);</pre>
+<p>If a Dequeue is seen before its Enqueue, the sampler gets neither the wait nor the work of that message.</p></li>
+<li><h3>Guard the work</h3>
+<pre>const auto id = queue.Pop();
+PIPE_STAGE_GUARD(risk, kRisk, id, 0, 0);  // Dequeue now, Exit at end of scope
+...
+if (rejected) PIPE_DROP(risk, kReasonLimit);  // Drop instead of Exit</pre>
+<p>Use the same ID as in the Enqueue. It must be unique among the messages that are in this stage at that time. If the real ID is known only later, start with PIPE_NEXT_CORR_ID() and link the two with PIPE_ALIAS.</p></li>
+<li><h3>Name the threads and shut down</h3>
+<pre>PIPE_REGISTER_THREAD("risk");  // at the start of each thread
+PIPE_SHUTDOWN();               // at the end of main</pre>
+<p>Registering is optional. It moves the setup cost of a ring out of the first message. Build with <code>-DPIPEMON_DISABLED</code> to compile all hooks away.</p></li>
+</ol>
+
+<h2>Try it in five minutes</h2>
+<p>This demo has two message stages, a part and a background job. Every 2,000th message takes 12 ms. It uses its own ports, so it does not touch an installation that already runs. Run everything from the repository root.</p>
+<details><summary>pipe_demo.cpp (save as build/pipe-demo/pipe_demo.cpp)</summary><pre id="demo">// pipe_demo.cpp: two threads, one queue, and a stall every 4 seconds.
+#include &lt;array&gt;
+#include &lt;atomic&gt;
+#include &lt;chrono&gt;
+#include &lt;condition_variable&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstdio&gt;
+#include &lt;deque&gt;
+#include &lt;mutex&gt;
+#include &lt;thread&gt;
+
+#include "sdk/pipemon.hpp"
+
+namespace pipemon = triangulator::pipemon;
+using namespace std::chrono_literals;
+
+// 1. Name the stages. An ID must be below 32.
+constexpr std::uint16_t kParse = 1, kRisk = 2, kRules = 3, kSync = 4;
+constexpr auto kRiskStage = pipemon::MakeStage(kRisk, "risk", 200us, 1024);
+constexpr std::array kStages{
+    pipemon::MakeStage(kParse, "parse", 100us, 0),          // no queue
+    kRiskStage,                                             // has a queue
+    pipemon::MakePart(kRules, kRiskStage, "rules", 100us),  // inside risk
+    pipemon::MakeBackground(kSync, "sync"),  // no message waits for it
+};
+
+struct Queue
+{
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::deque&lt;std::uint64_t&gt; ids_;
+
+  void Push(std::uint64_t p_id)
+  {
+    {
+      const std::lock_guard lock{mutex_};
+      ids_.push_back(p_id);
+    }
+    ready_.notify_one();
+  }
+
+  std::uint64_t Pop()
+  {
+    std::unique_lock lock{mutex_};
+    ready_.wait(lock, [this] { return !ids_.empty(); });
+    const auto id = ids_.front();
+    ids_.pop_front();
+    return id;
+  }
+};
+
+int main()
+{
+  // 2. Call Init once, before the first hook.
+  pipemon::InitConfig config;
+  config.pipeline_name_ = "demo";
+  config.stages_ = kStages;
+  if (!PIPE_INIT(config))
+  {
+    std::fputs("pipemon: init failed\n", stderr);
+    return 1;
+  }
+
+  Queue queue;
+  std::thread risk{[&amp;queue]
+                   {
+                     PIPE_REGISTER_THREAD("risk");
+                     while (const auto id = queue.Pop())
+                     {
+                       // 4. The guard records DEQUEUE now and EXIT at the end
+                       // of its scope.
+                       PIPE_STAGE_GUARD(risk, kRisk, id, 0, 0);
+                       PIPE_STAGE_GUARD(rules, kRules, id, 0, 0);
+                       std::this_thread::sleep_for(id % 2000 == 0 ? 12ms
+                                                                  : 20us);
+                     }
+                   }};
+  std::atomic&lt;bool&gt; stop{false};
+  std::thread sync{[&amp;stop]
+                   {
+                     PIPE_REGISTER_THREAD("sync");
+                     for (std::uint64_t id = 1; !stop; ++id)
+                     {
+                       {
+                         PIPE_STAGE_GUARD(sync, kSync, id, 0, 0);
+                         std::this_thread::sleep_for(3ms);
+                       }
+                       std::this_thread::sleep_for(200ms);
+                     }
+                   }};
+
+  PIPE_REGISTER_THREAD("parse");
+  for (std::uint64_t id = 1; id &lt;= 60'000; ++id)
+  {
+    {
+      PIPE_STAGE_GUARD(parse, kParse, id, 0, 0);
+    }
+    // 3. Record ENQUEUE before the push, with the same ID as the guard.
+    PIPE_ENQUEUE(kRisk, id, 0, 0);
+    queue.Push(id);
+    std::this_thread::sleep_for(2ms);
+  }
+  queue.Push(0);
+  stop = true;
+  risk.join();
+  sync.join();
+  PIPE_SHUTDOWN();
+}</pre><button class="copy" data-copy="demo">Copy code</button></details>
+<pre id="cmd1">make -j4 all
+mkdir -p build/pipe-demo
+g++ -std=c++17 -O2 -pthread -I. build/pipe-demo/pipe_demo.cpp -o build/pipe-demo/pipe_demo
+
+cat &gt; build/pipe-demo/collector.toml &lt;&lt;'EOF'
+udp_host = "127.0.0.1"
+udp_port = 19400
+http_host = "127.0.0.1"
+http_port = 19401
+data_dir = "build/pipe-demo/data"
+EOF
+cat &gt; build/pipe-demo/sampler.toml &lt;&lt;'EOF'
+process_names = ["pipe_demo"]
+collector = "127.0.0.1:19400"
+EOF
+
+build/triangulator-collector build/pipe-demo/collector.toml &amp;
+build/pipe-demo/pipe_demo &amp;
+build/triangulator-sampler build/pipe-demo/sampler.toml --enable-pipeline &amp;</pre><button class="copy" data-copy="cmd1">Copy commands</button>
+<p>Open <code>http://127.0.0.1:19401</code>, choose <b>pipe_demo</b>, then the <b>Pipeline</b> tab. The demo runs for about two minutes. Then look at each hop yourself:</p>
+<pre id="cmd2"># 1. The shared file, and the stage names inside it
+ls -l /dev/shm/pipemon_$(pgrep -x pipe_demo)
+strings -n 4 /dev/shm/pipemon_$(pgrep -x pipe_demo) | head -6
+
+# 2. The newest tick in the collector
+curl -s http://127.0.0.1:19401/api/pipeline/live |
+  jq '.stages[] | {name, exited, rate_hz, svc_max: .svc.max_ns}'
+
+# 3. The slowest stored messages
+sqlite3 -readonly -header build/pipe-demo/data/*.sqlite3 \
+  "SELECT msg_id, stage_name, wait_ns, svc_ns FROM pipeline_tail_span
+   ORDER BY wait_ns + svc_ns DESC LIMIT 5"
+
+# 4. What the page reads
+curl -s http://127.0.0.1:19401/api/pipeline/spans | jq '.spans | length'</pre><button class="copy" data-copy="cmd2">Copy commands</button>
+<p>Stop the two programs with <code>kill %1 %3</code>. For your own program, put its process name (at most 15 characters, as in /proc/&lt;pid&gt;/comm) in process_names, and start the sampler with <code>--enable-pipeline</code>.</p>
+
+<h2>Read the screen</h2>
+<figure><img alt="Pipeline section of the dashboard: headline with 5 stalls, a list of stalls, one lane per stage, and the moment at 12:04:45 with message 2000 working for 12.3 ms while three others wait" src="data:image/webp;base64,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"><figcaption>The demo in the dashboard, from a second run. Here the slow message is #2000.</figcaption></figure>
+<ul class="read">
+<li><b>Headline.</b> A stall is a second in which one message spent more than the allowance in one stage. The allowance is the sum of the limits of the main stages: 100 + 200 = 300 µs. Parts and background work do not count.</li>
+<li><b>Lanes.</b> One bar per second, as high as the longest single delay. The scale is logarithmic. Red is over the allowance.</li>
+<li><b>What happened at…</b> One bar per stored message. Orange is waiting, blue is working. Here one message blocks <code>risk</code>, and the ones behind it wait.</li>
+<li><b>rules inside risk.</b> It has the same 12.3 ms, so the time was lost in <code>rules</code> and not elsewhere in <code>risk</code>.</li>
+<li><b>Usual wait and work.</b> These are medians from the histogram. The 64 ns of <code>parse</code> is the middle of the first bucket and means “under 128 ns”.</li>
+<li><b>Delay.</b> A new message shows up within a few seconds: next tick, end of its second, commit, then the next read by the page.</li>
+</ul>
+
+<h2>If something is missing</h2>
+<div class="scroll"><table>
+<thead><tr><th>You see</th><th>Check</th></tr></thead>
+<tbody>
+<tr><td>No file /dev/shm/pipemon_&lt;pid&gt;</td><td>PIPE_INIT was not called or returned false.</td></tr>
+<tr><td>File exists, no Pipeline tab</td><td>Was the sampler started with <code>--enable-pipeline</code>? A config reload cannot turn it on. Does the file belong to the sampler's user? Is the process in process_names? Discovery runs every 10 s. The sampler does not log a refused file.</td></tr>
+<tr><td>Tab exists, “No messages in…”</td><td>No hook ran in this time range. Data from before the attach is skipped.</td></tr>
+<tr><td>Counts are right, times are missing</td><td>Dequeue came before Enqueue, two messages had the same ID at once, or the mode is CountersOnly.</td></tr>
+<tr><td>“no queue” for a stage that has one</td><td>PIPE_ENQUEUE is missing, or uses another ID or stage than the guard.</td></tr>
+<tr><td>“events were lost”</td><td>A ring was full, or more threads than max_threads_ use hooks. The counts are still exact.</td></tr>
+<tr><td>Gaps, or half of the messages</td><td>A second sampler with <code>--enable-pipeline</code> reads the same process. A ring supports only one reader.</td></tr>
+<tr><td>“The program sets no limits”</td><td>Every main stage has limit 0. Give MakeStage a limit.</td></tr>
+</tbody></table></div>
+</article>
+</main>
+<script id="model" type="application/json">
+{
+ "title": "From pipemon.hpp to the dashboard",
+ "intro": "Follow one message from a macro in your C++ code to a bar on the Pipeline page. Start with the stage table, then the slow message, then the usual one. Each part is drawn as what it does. Select one to see it up close.",
+ "revision": "triangulator d998657d",
+ "sourceRoot": "https://github.com/breakbadsp/triangulator/blob/d998657da9fe0dba258d35d2557d7a2ce7ecd88b/",
+ "parts": {
+  "hooks": {
+   "name": "SDK hooks",
+   "owner": "Your threads",
+   "why": "The PIPE_ macros turn points in your code into counter updates and 32-byte events.",
+   "input": "Stage ID + message ID",
+   "output": "Counter +1 and one TraceEvent",
+   "notes": "Each hook first loads the mode byte. Mode 0 returns at once, and that is also the state before Init. Mode 1 only counts. Mode 2 counts and records events. A thread's first hook claims a ring, which costs system calls; PIPE_REGISTER_THREAD does this early.",
+   "refs": [
+    "sdk/pipemon.hpp:592",
+    "sdk/pipemon.hpp:628",
+    "sdk/pipemon.hpp:306"
+   ],
+   "box": [
+    14,
+    30,
+    292,
+    164
+   ],
+   "picture": "Two threads with a queue between them. The braces are the guard's scope: { writes Dequeue, } writes Exit. While one message is slow, the next ones pile up in the queue.",
+   "demo": [
+    1,
+    [
+     "enq",
+     "guard"
+    ]
+   ]
+  },
+  "init": {
+   "name": "Init",
+   "owner": "Your main thread",
+   "why": "Init creates the shared file and publishes the stage names and limits.",
+   "input": "InitConfig",
+   "output": "A mapped segment",
+   "notes": "Init returns false for 0 or more than 32 threads, a ring size that is not a power of two, more than 32 stages, or a failed open, ftruncate or mmap. It also removes segments whose process is gone.",
+   "refs": [
+    "sdk/pipemon.hpp:463",
+    "sdk/pipemon.hpp:439",
+    "sdk/pipemon.hpp:153"
+   ],
+   "box": [
+    14,
+    200,
+    292,
+    72
+   ],
+   "picture": "A power switch. While it is off, every hook reads mode 0 and returns. Init also grows the shared file to its full size at once.",
+   "demo": [
+    0,
+    [
+     "init"
+    ]
+   ]
+  },
+  "ring": {
+   "name": "Event rings",
+   "owner": "One per thread",
+   "why": "Each thread writes to its own ring, so writers never wait for each other.",
+   "input": "TraceEvent",
+   "output": "Events in time order",
+   "notes": "Each ring has one writer (your thread) and one reader (the sampler). write_idx_ and read_idx_ only grow; the slot is index & mask. When a ring is full, the event is dropped and dropped_events_ goes up. Your thread never waits.",
+   "refs": [
+    "common/pipemon_shm.hpp:101",
+    "common/pipemon_shm.hpp:74",
+    "sdk/pipemon.hpp:412"
+   ],
+   "box": [
+    330,
+    30,
+    294,
+    134
+   ],
+   "picture": "A ring, because the slot is index & mask and wraps around. The outer arrow is your thread's write head and the inner one is the sampler's read head. Read slots stay pale: the bytes are still there, but may be overwritten. 16 of the 65,536 slots are drawn, with the real slot positions of this run.",
+   "demo": [
+    1,
+    [
+     "write",
+     "write2",
+     "drain"
+    ]
+   ]
+  },
+  "counters": {
+   "name": "Stage counters",
+   "owner": "All threads",
+   "why": "Exact totals for each stage. They stay right even when events are dropped.",
+   "input": "fetch_add",
+   "output": "enqueued, dequeued, exited, dropped",
+   "notes": "Each stage has its own 64-byte cache line, so two stages never share one.",
+   "refs": [
+    "common/pipemon_shm.hpp:89",
+    "sdk/pipemon.hpp:602"
+   ],
+   "box": [
+    330,
+    168,
+    294,
+    50
+   ],
+   "picture": "Odometers. They only count up and never reset, and they turn even when a full ring drops the event. The sampler reads them directly and not through the rings.",
+   "demo": [
+    1,
+    [
+     "write",
+     "write2"
+    ]
+   ]
+  },
+  "table": {
+   "name": "Header + stages",
+   "owner": "Written by Init",
+   "why": "The segment describes itself, so the sampler needs no settings for each program.",
+   "input": "StageDescriptor list",
+   "output": "Names, limits, layout",
+   "notes": "magic_ is written last with release order. A sampler that attaches too early sees no magic value and tries again.",
+   "refs": [
+    "common/pipemon_shm.hpp:139",
+    "common/pipemon_shm.hpp:58",
+    "sdk/pipemon.hpp:541"
+   ],
+   "box": [
+    330,
+    222,
+    294,
+    50
+   ],
+   "picture": "Name tags with a seal. The seal is the magic value: it is stamped last, and a sampler does not touch a segment without it.",
+   "demo": [
+    0,
+    [
+     "table"
+    ]
+   ]
+  },
+  "replay": {
+   "name": "Drain + Replay",
+   "owner": "Sampler thread",
+   "why": "Reads all rings in time order and turns pairs of events into durations.",
+   "input": "TraceEvents",
+   "output": "Histograms + 4 longest per stage",
+   "notes": "At most 65,536 events of one target in a tick. Events younger than 1 ms stay for the next tick, because another thread may not have published an older one yet. Open messages live in a fixed table of 8,192 entries.",
+   "refs": [
+    "sampler/pipeline.hpp:481",
+    "sampler/pipeline.hpp:531",
+    "sampler/pipeline.hpp:292"
+   ],
+   "box": [
+    648,
+    30,
+    296,
+    166
+   ],
+   "picture": "Two streams zip into one line in time order. Calipers measure wait and work. Each result falls into one of 96 bins; the bars show the real counts of this tick, on a log scale. Below are the four places for the longest messages.",
+   "demo": [
+    null,
+    [
+     "drain",
+     "pair",
+     "tail"
+    ]
+   ]
+  },
+  "send": {
+   "name": "TPIP datagrams",
+   "owner": "Sampler thread",
+   "why": "Packs the results of a tick into UDP datagrams and sends them without waiting.",
+   "input": "Histograms, spans, counters",
+   "output": "StageHist, TailSpans, Schema",
+   "notes": "Per tick: one 920-byte StageHist for each stage and at most one TailSpans (48 + 64 bytes per span). A Schema goes out at attach and then every 10 s. sendto uses MSG_DONTWAIT; a full socket buffer loses the datagram silently.",
+   "refs": [
+    "sampler/pipeline.hpp:659",
+    "sampler/pipeline.hpp:714",
+    "sampler/main.cpp:560",
+    "common/pipeline_wire.hpp:142"
+   ],
+   "box": [
+    800,
+    200,
+    144,
+    72
+   ],
+   "picture": "Envelopes drawn to scale: the width follows the real number of bytes. There is one per stage and one for the slowest messages.",
+   "demo": [
+    1,
+    [
+     "send"
+    ]
+   ]
+  },
+  "attach": {
+   "name": "Attach",
+   "owner": "Sampler thread",
+   "why": "Finds the shared file of a target, checks it, and maps it.",
+   "input": "Target PID",
+   "output": "Checked mapping",
+   "notes": "Tried every 2 s until it works, and only with --enable-pipeline. The file must belong to the sampler's user. Magic, version, PID, sizes and offsets must all match. A refusal is not logged.",
+   "refs": [
+    "sampler/pipeline.hpp:798",
+    "sampler/pipeline.hpp:860",
+    "sampler/main.cpp:358"
+   ],
+   "box": [
+    648,
+    200,
+    146,
+    72
+   ],
+   "picture": "A plug that fits only after four checks: owner, magic, PID and sizes. It plugs into the same memory your program writes, so nothing is copied.",
+   "demo": [
+    0,
+    [
+     "attach"
+    ]
+   ]
+  },
+  "ingest": {
+   "name": "Ingest",
+   "owner": "Collector main loop",
+   "why": "Recognises the datagram by its first four bytes, checks it, and passes it on.",
+   "input": "UDP bytes",
+   "output": "Checked packet",
+   "notes": "TargetFleet first picks the target slot by sender and session. Ingest also moves finished rows and spans to storage; when no more datagrams come, the main loop stores the last row about 2 s later. A bad size or version counts as a bad packet and is ignored.",
+   "refs": [
+    "collector/target_fleet.hpp:94",
+    "collector/ingest.hpp:153",
+    "common/pipeline_wire.hpp:211"
+   ],
+   "box": [
+    14,
+    384,
+    144,
+    130
+   ],
+   "picture": "A railway switch. The four letters are read first, then the kind number sets the track.",
+   "demo": [
+    1,
+    [
+     "recv"
+    ]
+   ]
+  },
+  "monitor": {
+   "name": "PipelineMonitor",
+   "owner": "Collector main loop",
+   "why": "Holds the live state of each stage and turns running totals into differences.",
+   "input": "StageHist, TailSpans, Schema",
+   "output": "One pending row per stage and second",
+   "notes": "Interpretation starts here: rates, percentiles and limit breaches. A repeated or late datagram is ignored by its timestamp. A new session clears everything.",
+   "refs": [
+    "collector/pipeline.hpp:369",
+    "collector/pipeline.hpp:463",
+    "collector/pipeline.hpp:90"
+   ],
+   "box": [
+    164,
+    384,
+    230,
+    130
+   ],
+   "picture": "A subtraction, because totals arrive and differences are stored. The column on the right is one second made of five ticks. The needle shows the longest work against the limit.",
+   "demo": [
+    1,
+    [
+     "merge"
+    ]
+   ]
+  },
+  "live": {
+   "name": "Live snapshot",
+   "owner": "Collector main loop",
+   "why": "Publishes the newest state as ready-made JSON about every 500 ms.",
+   "input": "PipelineMonitor",
+   "output": "pipeline_available",
+   "notes": "/api/pipeline/live serves the full snapshot, which is handy with curl. The dashboard never requests it. It only uses the pipeline_available flag in /api/live.",
+   "refs": [
+    "collector/main.cpp:507",
+    "collector/http.hpp:630",
+    "collector/pipeline.hpp:685"
+   ],
+   "box": [
+    164,
+    518,
+    230,
+    86
+   ],
+   "picture": "A lamp and a photo. The lamp is pipeline_available. The photo is the full state, taken again about every 500 ms and thrown away each time.",
+   "demo": [
+    0,
+    [
+     "flag"
+    ]
+   ]
+  },
+  "daydb": {
+   "name": "SQLite day file",
+   "owner": "Collector main loop",
+   "why": "Keeps the rows, so the page can show what happened before you opened it.",
+   "input": "Rows + spans",
+   "output": "pipeline_stage_sample, pipeline_tail_span",
+   "notes": "One file for each UTC day in data_dir. Pending inserts are committed on each 500 ms refresh. Histograms store only the buckets in use.",
+   "refs": [
+    "collector/storage.hpp:66",
+    "collector/storage.hpp:739",
+    "collector/storage.hpp:781",
+    "collector/pipeline.hpp:41"
+   ],
+   "box": [
+    418,
+    490,
+    216,
+    130
+   ],
+   "picture": "A stack that only grows, with a new one for each UTC day. Spans drop in at once; the row of the second follows when that second is over.",
+   "demo": [
+    1,
+    [
+     "store"
+    ]
+   ]
+  },
+  "api": {
+   "name": "Pipeline API",
+   "owner": "HTTP threads",
+   "why": "Reads the day files for a time range and answers with JSON.",
+   "input": "start, end, target",
+   "output": "history + spans",
+   "notes": "history merges the histograms of the range and adds a time series. spans returns the 512 longest messages. trace returns up to 4,096 as a Perfetto file.",
+   "refs": [
+    "collector/http.hpp:881",
+    "collector/http.hpp:924",
+    "collector/storage.hpp:1607",
+    "collector/storage.hpp:1866"
+   ],
+   "box": [
+    418,
+    384,
+    216,
+    100
+   ],
+   "picture": "For spans, the rows are sorted by total time and the longest are taken. For history, the histograms of all seconds are added up into one.",
+   "demo": [
+    1,
+    [
+     "query"
+    ]
+   ]
+  },
+  "hook": {
+   "name": "usePipeline",
+   "owner": "React hook",
+   "why": "Requests both replies for the visible time range and finds the stalls.",
+   "input": "history + spans JSON",
+   "output": "PipelineView",
+   "notes": "It reads again only when the rounded range changes: every 2 s, or slower for a long range (3 s for 5 minutes).",
+   "refs": [
+    "dashboard/src/hooks/usePipeline.ts:57",
+    "dashboard/src/hooks/usePipeline.ts:112",
+    "dashboard/src/lib/pipelineView.ts:100"
+   ],
+   "box": [
+    658,
+    514,
+    288,
+    106
+   ],
+   "picture": "A height bar. Each column is the longest delay of one second in this run. Whatever is over the 300 µs line is a stall.",
+   "demo": [
+    1,
+    [
+     "fetch"
+    ]
+   ]
+  },
+  "section": {
+   "name": "Pipeline section",
+   "owner": "React components",
+   "why": "Draws the headline, the lanes, the chosen moment and the numbers.",
+   "input": "PipelineView",
+   "output": "What you read",
+   "notes": "Shown only while pipeline_available is true. The headline also appears as a finding in the Summary.",
+   "refs": [
+    "dashboard/src/components/Pipeline.tsx:136",
+    "dashboard/src/components/PipelineLanes.tsx:34",
+    "dashboard/src/components/PipelineMoment.tsx:255",
+    "dashboard/src/lib/pipelineText.ts:54"
+   ],
+   "box": [
+    658,
+    384,
+    288,
+    126
+   ],
+   "picture": "The page itself: a tab that appears only when the lamp is on, then one bar per stored message. Gold is waiting and blue is working.",
+   "demo": [
+    1,
+    [
+     "show"
+    ]
+   ]
+  }
+ },
+ "steps": {
+  "init": {
+   "parts": [
+    "init"
+   ],
+   "via": [],
+   "title": "Your program calls Init",
+   "text": "PIPE_INIT creates /dev/shm/pipemon_\u003cpid>, sizes it, and maps it. It also measures how fast the CPU's time counter runs, because events store raw ticks.",
+   "before": "4 stages, 16 rings",
+   "after": "33,561,344-byte file",
+   "ref": "sdk/pipemon.hpp:477-487",
+   "code": "char shm_name[64]{};\nstd::snprintf(shm_name, sizeof(shm_name), \"/dev/shm/pipemon_%u\", pid);\n\nconst auto layout = pipemon_shm::ComputeLayout(\n    pipemon_shm::kMaxStages, p_cfg.max_threads_, p_cfg.ring_capacity_);\ndetail::RemoveDeadSegments();\n// A file with this name is from an earlier process that had the same PID.\n// O_EXCL makes a new one, which the kernel fills with zeros on demand.\n::unlink(shm_name);\n// Not shm_open: older glibc has it in librt, which nothing else needs.\nconst int fd = ::open(shm_name, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);"
+  },
+  "table": {
+   "parts": [
+    "table"
+   ],
+   "via": [
+    [
+     "init",
+     "table"
+    ]
+   ],
+   "title": "The stage table is published",
+   "text": "The names, limits and queue sizes go into the header. The magic value comes last, so a reader never sees a half-written header.",
+   "before": "MakeStage(2, \"risk\", 200us, 1024)",
+   "after": "stages_[1] = {2, sla 200000 ns, cap 1024, \"risk\"}",
+   "ref": "sdk/pipemon.hpp:519-525",
+   "code": "detail::CopyText(hdr->pipeline_name_, sizeof(hdr->pipeline_name_),\n                 p_cfg.pipeline_name_);\nstd::copy(p_cfg.stages_.begin(), p_cfg.stages_.end(), hdr->stages_);\nCalibrateTsc(p_cfg.calib_ms_, hdr->tsc_hz_, hdr->epoch_offset_ns_);\nhdr->mode_.store(static_cast\u003cstd::uint8_t>(p_cfg.initial_mode_),\n                 std::memory_order_relaxed);\nhdr->corr_prefix_seq_.store(1, std::memory_order_relaxed);"
+  },
+  "attach": {
+   "parts": [
+    "attach"
+   ],
+   "via": [
+    [
+     "table",
+     "attach"
+    ]
+   ],
+   "title": "The sampler attaches",
+   "text": "The sampler finds the process by name, maps the same file, and checks it. It then skips everything already in the rings, so data starts at the attach and not at your program's start.",
+   "before": "PID 4106115",
+   "after": "read_idx = write_idx in every ring",
+   "ref": "sampler/pipeline.hpp:860-869",
+   "code": "void DiscardBacklog() noexcept\n{\n  for (std::uint32_t index = 0; index \u003c max_threads_; ++index)\n  {\n    auto* ring = Ring(index);\n    ring->read_idx_.store(ring->write_idx_.load(std::memory_order_acquire),\n                          std::memory_order_release);\n  }\n  drops_at_attach_ = RingDrops();\n}"
+  },
+  "schema": {
+   "parts": [
+    "send"
+   ],
+   "via": [
+    [
+     "attach",
+     "send"
+    ]
+   ],
+   "title": "The table goes out as a Schema",
+   "text": "The stage table is copied into a Schema datagram. It is sent again every 10 s, so a collector that starts later also learns the names.",
+   "before": "4 stage descriptors",
+   "after": "TPIP kind 1, 280 bytes",
+   "ref": "sampler/pipeline.hpp:784-790",
+   "code": "entry = pipeline_wire::StageSchemaEntry{\n    .stage_id_ = source.stage_id_,\n    .parent_id_ = source.parent_id_,\n    .is_substage_ = source.is_substage_,\n    .queue_capacity_ = source.queue_capacity_,\n    .sla_ns_ = source.sla_ns_};\nstd::memcpy(entry.name_.data(), source.name_, entry.name_.size());"
+  },
+  "schemaIn": {
+   "parts": [
+    "ingest"
+   ],
+   "via": [
+    [
+     "send",
+     "ingest"
+    ]
+   ],
+   "title": "The collector recognises it",
+   "text": "The first four bytes are TPIP and the kind is 1, so it goes to AcceptSchema.",
+   "before": "280 bytes over UDP",
+   "after": "SchemaPacket",
+   "ref": "collector/ingest.hpp:172-178",
+   "code": "else if (header->kind_ == pipeline_wire::PartKind::Schema)\n{\n  if (const auto pkt = pipeline_wire::DecodeSchema(p_data))\n  {\n    Pin(p_peer);\n    pipeline_->AcceptSchema(*pkt, p_now);\n  }"
+  },
+  "names": {
+   "parts": [
+    "monitor"
+   ],
+   "via": [
+    [
+     "ingest",
+     "monitor"
+    ]
+   ],
+   "title": "Stage 2 becomes \"risk\"",
+   "text": "Later datagrams carry only stage IDs. From here on, the collector can add the name and the limit.",
+   "before": "stage_id 2",
+   "after": "name risk, limit 200 µs",
+   "ref": "collector/pipeline.hpp:426-434",
+   "code": "auto& st = stages_[entry.stage_id_];\nst.defined_ = true;\nst.stage_id_ = entry.stage_id_;\nst.parent_id_ = entry.parent_id_;\nst.is_substage_ = entry.is_substage_ != 0;\nst.sla_ns_ = entry.sla_ns_;\nst.queue_capacity_ = entry.queue_capacity_;\nst.name_ = FixedText\u003cpipeline_wire::kNameBytes>{\n    pipeline_wire::Text(entry.name_)};"
+  },
+  "flag": {
+   "parts": [
+    "live"
+   ],
+   "via": [
+    [
+     "monitor",
+     "live"
+    ]
+   ],
+   "title": "The target now has pipeline data",
+   "text": "The next refresh sets pipeline_available in /api/live and publishes a full snapshot for /api/pipeline/live.",
+   "before": "HasData()",
+   "after": "\"pipeline_available\": true",
+   "ref": "collector/main.cpp:507-512",
+   "code": "live.Set(\"pipeline_available\", slot.pipeline_.HasData());\nif (slot.pipeline_.HasData())\n{\n  state_view.SetPipeline(std::make_shared\u003cconst std::string>(\n      DumpJson(slot.pipeline_.Snapshot(now))));\n}"
+  },
+  "tab": {
+   "parts": [
+    "section"
+   ],
+   "via": [
+    [
+     "live",
+     "section"
+    ]
+   ],
+   "title": "The Pipeline tab appears",
+   "text": "The page reads /api/live every second. When the flag is true, it adds the tab and turns usePipeline on.",
+   "before": "pipeline_available",
+   "after": "Pipeline tab",
+   "ref": "dashboard/src/App.tsx:203-208",
+   "code": "view?.pipeline_available\n  ? [\n      ...sections.slice(0, 2),\n      { id: \"pipeline\", label: \"Pipeline\" },\n      ...sections.slice(2),\n    ]"
+  },
+  "enq": {
+   "parts": [
+    "hooks"
+   ],
+   "via": [],
+   "title": "The parse thread announces #8000",
+   "text": "Your code calls PIPE_ENQUEUE just before it pushes to the queue. This starts the wait clock. If it came after the push, the other thread could dequeue first, and the pair would be unusable.",
+   "before": "PIPE_ENQUEUE(kRisk, 8000, 0, 0)",
+   "after": "Enqueue, stage 2, message 8000",
+   "ref": "sdk/pipemon.hpp:602-611",
+   "code": "if (__builtin_expect(p_stage_id \u003c detail::g_max_stages, 1))\n{\n  detail::g_counters[p_stage_id].enqueued_.fetch_add(\n      1, std::memory_order_relaxed);\n}\nif (m >= static_cast\u003cstd::uint8_t>(Mode::FullTrace))\n{\n  detail::WriteTraceEvent(p_stage_id, EventKind::Enqueue, p_msg_id, 0,\n                          p_msg_type, p_meta);\n}"
+  },
+  "write": {
+   "parts": [
+    "ring",
+    "counters"
+   ],
+   "via": [
+    [
+     "hooks",
+     "ring"
+    ],
+    [
+     "hooks",
+     "counters"
+    ]
+   ],
+   "title": "One counter, one event",
+   "text": "The hook adds 1 to the stage counter, fills the next slot in the thread's own ring, and then moves write_idx_. The release store makes the slot visible to the sampler only when it is complete.",
+   "before": "write_idx 23999",
+   "after": "slot 23999 filled, write_idx 24000",
+   "ref": "sdk/pipemon.hpp:425-434",
+   "code": "TraceEvent& ev = g_hot_tls.slots_[w & g_hot_tls.mask_];\nev.tsc_ = pipemon_shm::NowTicks();\nev.msg_id_ = p_msg_id;\nev.aux_id_ = p_aux_id;\nev.stage_id_ = p_stage_id;\nev.kind_ = static_cast\u003cstd::uint8_t>(p_kind);\nev.msg_type_ = p_msg_type;\nev.meta_ = p_meta;\ng_hot_tls.cached_write_idx_ = w + 1;\ng_hot_tls.ring_->write_idx_.store(w + 1, std::memory_order_release);"
+  },
+  "guard": {
+   "parts": [
+    "hooks"
+   ],
+   "via": [],
+   "title": "The risk thread takes #8000",
+   "text": "PIPE_STAGE_GUARD records Dequeue when it is created and Exit when its scope ends. This time the work takes 12 ms. Three more messages arrive and wait.",
+   "before": "PIPE_STAGE_GUARD(risk, kRisk, 8000, 0, 0)",
+   "after": "Dequeue at +49 µs, Exit at +12,138 µs",
+   "len": 1.9,
+   "ref": "sdk/pipemon.hpp:697-708",
+   "code": "if (__builtin_expect(stage_id_ \u003c detail::g_max_stages, 1))\n{\n  detail::g_counters[stage_id_].exited_.fetch_add(\n      1, std::memory_order_relaxed);\n}\nconst std::uint8_t m =\n    detail::g_header->mode_.load(std::memory_order_relaxed);\nif (m >= static_cast\u003cstd::uint8_t>(Mode::FullTrace))\n{\n  detail::WriteTraceEvent(stage_id_, EventKind::Exit, msg_id_, 0, msg_type_,\n                          meta_);\n}"
+  },
+  "write2": {
+   "parts": [
+    "ring",
+    "counters"
+   ],
+   "via": [
+    [
+     "hooks",
+     "ring"
+    ],
+    [
+     "hooks",
+     "counters"
+    ]
+   ],
+   "title": "Events in a second ring",
+   "text": "The risk thread has its own ring. The three events of stage 2 now sit in two rings: Enqueue in one, Dequeue and Exit in the other.",
+   "before": "ring \"parse\" slot 23999",
+   "after": "ring \"risk\" slots 31996 and 31999",
+   "ref": "sdk/pipemon.hpp:702-708",
+   "code": "const std::uint8_t m =\n    detail::g_header->mode_.load(std::memory_order_relaxed);\nif (m >= static_cast\u003cstd::uint8_t>(Mode::FullTrace))\n{\n  detail::WriteTraceEvent(stage_id_, EventKind::Exit, msg_id_, 0, msg_type_,\n                          meta_);\n}"
+  },
+  "drain": {
+   "parts": [
+    "replay"
+   ],
+   "via": [
+    [
+     "ring",
+     "replay"
+    ]
+   ],
+   "title": "A tick reads the rings",
+   "text": "Five times a second, the sampler always takes the oldest event over all rings. The order across threads is then right, and each Enqueue comes before its Dequeue. Afterwards it moves read_idx_, which frees the slots.",
+   "before": "2 rings, each in time order",
+   "after": "1 stream in time order",
+   "len": 1.35,
+   "ref": "sampler/pipeline.hpp:511-528",
+   "code": "  do\n  {\n    const auto event = first->slots_[first->next_ & (ring_capacity_ - 1u)];\n    Replay(p_scratch, p_clock, event, first->tid_);\n    ++first->next_;\n    --budget;\n    if (first->next_ != first->end_)\n    {\n      first->head_tsc_ =\n          first->slots_[first->next_ & (ring_capacity_ - 1u)].tsc_;\n    }\n  } while (budget > 0 && first->next_ != first->end_ &&\n           first->head_tsc_ \u003c= limit);\n}\nfor (auto& cursor : cursors)\n{\n  cursor.ring_->read_idx_.store(cursor.next_, std::memory_order_release);\n}"
+  },
+  "pair": {
+   "parts": [
+    "replay"
+   ],
+   "via": [],
+   "title": "Events become two durations",
+   "text": "Dequeue − Enqueue is the wait. Exit − Dequeue is the work. Each duration adds 1 to one of 96 buckets.",
+   "before": "ticks 148,177 and 36,267,164",
+   "after": "wait 49,392 ns → bucket 30\nwork 12,089,075 ns → bucket 61",
+   "len": 1.35,
+   "ref": "sampler/pipeline.hpp:558-571",
+   "code": "else if (kind == EventKind::Dequeue)\n{\n  auto& entry = p_scratch.UpsertInflight(key, p_event.tsc_);\n  entry.dequeue_tsc_ = p_event.tsc_;\n  --accum.depth_;\n  if (entry.enqueue_tsc_ != 0 && p_event.tsc_ >= entry.enqueue_tsc_)\n  {\n    const auto wait_ns =\n        pipemon_shm::TscToNs(p_event.tsc_ - entry.enqueue_tsc_, tsc_hz_);\n    ++accum.wait_buckets_[pipeline_wire::BucketIndex(wait_ns)];\n    accum.wait_sum_ns_ += wait_ns;\n    accum.wait_max_ns_ = std::max(accum.wait_max_ns_, wait_ns);\n  }\n}"
+  },
+  "tail": {
+   "parts": [
+    "replay"
+   ],
+   "via": [],
+   "title": "#8000 is slow enough to keep",
+   "text": "Each stage keeps the 4 longest messages of a tick with their IDs. In stage 2 those are #8000 and the three that waited for it: #8001, #8002 and #8003.",
+   "before": "total 12.14 ms",
+   "after": "TailSpan with message ID, thread and times",
+   "ref": "sampler/pipeline.hpp:135-144",
+   "code": "[[nodiscard]] pipeline_wire::TailSpan* TailPlace(\n    std::uint64_t p_total_ns) noexcept\n{\n  if (tail_count_ \u003c tail_.size())\n  {\n    return &tail_[tail_count_++];\n  }\n  auto& shortest = *std::ranges::min_element(tail_, {}, SpanTotal);\n  return p_total_ns > SpanTotal(shortest) ? &shortest : nullptr;\n}"
+  },
+  "send": {
+   "parts": [
+    "send"
+   ],
+   "via": [
+    [
+     "replay",
+     "send"
+    ],
+    [
+     "counters",
+     "send"
+    ]
+   ],
+   "title": "The tick is sent",
+   "text": "The histogram and the running totals of stage 2 go into one datagram. The kept messages go into another. Raw events never leave the host.",
+   "before": "94 messages of stage 2, and 3 more stages",
+   "after": "4 × 920 bytes + 1 × 880 bytes",
+   "ref": "sampler/pipeline.hpp:689-705",
+   "code": "packet = pipeline_wire::StageHistPacket{\n    .header_ = p_header,\n    .stage_id_ = stage,\n    .enqueued_ = enqueued,\n    .dequeued_ = dequeued,\n    .exited_ = exited,\n    .dropped_ = dropped,\n    .queue_depth_ = depth,\n    .max_queue_depth_ = enqueued == 0 ? 0 : depth + peak_over_end,\n    .in_service_ = dequeued > done ? dequeued - done : 0,\n    .ring_drops_ = new_drops,\n    .wait_max_ns_ = accum.wait_max_ns_,\n    .svc_max_ns_ = accum.svc_max_ns_,\n    .wait_sum_ns_ = accum.wait_sum_ns_,\n    .svc_sum_ns_ = accum.svc_sum_ns_,\n    .wait_buckets_ = accum.wait_buckets_,\n    .svc_buckets_ = accum.svc_buckets_};"
+  },
+  "recv": {
+   "parts": [
+    "ingest"
+   ],
+   "via": [
+    [
+     "send",
+     "ingest"
+    ]
+   ],
+   "title": "The collector checks and routes",
+   "text": "Kind 2 goes to AcceptStageHist and kind 3 to AcceptTailSpans. In this run the datagram arrived 0.15 ms after the tick.",
+   "before": "TPIP, sequence 43",
+   "after": "StageHistPacket, TailSpansPacket",
+   "len": 1.35,
+   "ref": "collector/ingest.hpp:184-190",
+   "code": "else if (header->kind_ == pipeline_wire::PartKind::StageHist)\n{\n  if (const auto pkt = pipeline_wire::DecodeStageHist(p_data))\n  {\n    Pin(p_peer);\n    pipeline_->AcceptStageHist(*pkt, p_now);\n  }"
+  },
+  "merge": {
+   "parts": [
+    "monitor"
+   ],
+   "via": [
+    [
+     "ingest",
+     "monitor"
+    ]
+   ],
+   "title": "Totals become differences",
+   "text": "The packet has totals since the start. The collector subtracts the previous ones, counts breaches of the limit, and adds the tick to the row of this second.",
+   "before": "exited 7990 → 8083",
+   "after": "+93 messages, 1 breach, longest work 12,089,075 ns",
+   "ref": "collector/pipeline.hpp:600-611",
+   "code": "row.enqueued_delta_ += enq_delta;\nrow.dequeued_delta_ += deq_delta;\nrow.exited_delta_ += ex_delta;\nrow.dropped_delta_ += drp_delta;\nrow.ring_drops_delta_ += ring_delta;\nrow.sla_breaches_ += breaches;\nrow.queue_depth_ = p_packet.queue_depth_;\nrow.in_service_ = p_packet.in_service_;\nrow.max_queue_depth_ =\n    std::max(row.max_queue_depth_, p_packet.max_queue_depth_);\nrow.wait_max_ns_ = std::max(row.wait_max_ns_, p_packet.wait_max_ns_);\nrow.svc_max_ns_ = std::max(row.svc_max_ns_, p_packet.svc_max_ns_);"
+  },
+  "store": {
+   "parts": [
+    "ingest",
+    "daydb"
+   ],
+   "via": [
+    [
+     "monitor",
+     "ingest"
+    ],
+    [
+     "ingest",
+     "daydb"
+    ]
+   ],
+   "title": "Span now, row a little later",
+   "text": "A tick stores 4 to 8 of its spans at once; here 6 of 13. The row of the second is stored when a datagram of the next second arrives, so one row never covers two seconds.",
+   "before": "13 spans, 1 pending row",
+   "after": "6 span rows, then 1 stage row",
+   "len": 1.35,
+   "ref": "collector/ingest.hpp:203-210",
+   "code": "for (const auto& span :\n     SelectStoredSpans(std::span{span_rows_}.first(count)))\n{\n  if (auto saved = storage_.PipelineSpan(span); !saved)\n  {\n    return saved;\n  }\n}"
+  },
+  "query": {
+   "parts": [
+    "api"
+   ],
+   "via": [
+    [
+     "daydb",
+     "api"
+    ]
+   ],
+   "title": "The page asks for a range",
+   "text": "Two requests read the day file. history returns the merged histograms and one point per second. spans returns the longest messages.",
+   "before": "GET /api/pipeline/spans?start=…&end=…",
+   "after": "{\"msg_id\":\"8000\", \"wait_ns\":49392, \"svc_ns\":12089075}",
+   "ref": "collector/storage.hpp:1892-1898",
+   "code": "const auto sql =\n    std::string{\n        \"SELECT ts, session, stage_id, stage_name, msg_id, enqueue_ns, \"\n        \"dequeue_ns, exit_ns, wait_ns, svc_ns, drop_reason, tid, flags, \"\n        \"msg_type, meta FROM pipeline_tail_span WHERE ts>=? AND ts\u003c=?\"} +\n    (p_target ? TargetPredicate(mapped) : \"\") +\n    \" ORDER BY wait_ns+svc_ns DESC LIMIT ?\";"
+  },
+  "fetch": {
+   "parts": [
+    "hook"
+   ],
+   "via": [
+    [
+     "api",
+     "hook"
+    ]
+   ],
+   "title": "The browser finds the stall",
+   "text": "The allowance is the sum of the limits of the main stages: parse 100 µs + risk 200 µs. The point with 12.1 ms is over it, so it is a stall.",
+   "before": "svc_max_ns 12,089,075 > 300,000",
+   "after": "Stall in risk at 12:03:10",
+   "ref": "dashboard/src/lib/pipelineView.ts:106-113",
+   "code": "const slow = rows\n  .filter((row) => row.kind === \"main\")\n  .flatMap(({ stage, points }) =>\n    points\n      .filter((point) => delayOf(point) > limitNs)\n      .map((point) => ({ ts: point.ts, peak: peakOf(stage, point) })),\n  )\n  .sort((a, b) => a.ts - b.ts);"
+  },
+  "show": {
+   "parts": [
+    "section"
+   ],
+   "via": [
+    [
+     "hook",
+     "section"
+    ]
+   ],
+   "title": "You see it",
+   "text": "The section lists \"12.1 ms risk 12:03:10 AM\". Click it to see #8000 working and the others waiting behind it.",
+   "before": "PipelineView",
+   "after": "A red bar, a story and one bar per message",
+   "len": 1.35,
+   "ref": "dashboard/src/lib/pipelineView.ts:310-319",
+   "code": "let anchor: Bar | null = null;\nfor (const bar of bars) {\n  if (\n    kinds.get(bar.stage_id)?.kind === \"main\" &&\n    bar.end_ns >= from &&\n    bar.end_ns \u003c= to &&\n    longest(bar) > (anchor ? longest(anchor) : 0)\n  )\n    anchor = bar;\n}"
+  },
+  "enqU": {
+   "parts": [
+    "hooks"
+   ],
+   "via": [],
+   "title": "#7999 enters the queue",
+   "text": "The same hook as for any message. Nothing knows yet whether it will be slow.",
+   "before": "PIPE_ENQUEUE(kRisk, 7999, 0, 0)",
+   "after": "Enqueue, stage 2, message 7999",
+   "ref": "sdk/pipemon.hpp:602-611",
+   "code": "if (__builtin_expect(p_stage_id \u003c detail::g_max_stages, 1))\n{\n  detail::g_counters[p_stage_id].enqueued_.fetch_add(\n      1, std::memory_order_relaxed);\n}\nif (m >= static_cast\u003cstd::uint8_t>(Mode::FullTrace))\n{\n  detail::WriteTraceEvent(p_stage_id, EventKind::Enqueue, p_msg_id, 0,\n                          p_msg_type, p_meta);\n}"
+  },
+  "guardU": {
+   "parts": [
+    "hooks"
+   ],
+   "via": [],
+   "title": "The work takes 75 µs",
+   "text": "The guard opens and closes within its scope.",
+   "before": "PIPE_STAGE_GUARD(risk, kRisk, 7999, 0, 0)",
+   "after": "Dequeue at +40 µs, Exit at +115 µs",
+   "ref": "sdk/pipemon.hpp:697-708",
+   "code": "if (__builtin_expect(stage_id_ \u003c detail::g_max_stages, 1))\n{\n  detail::g_counters[stage_id_].exited_.fetch_add(\n      1, std::memory_order_relaxed);\n}\nconst std::uint8_t m =\n    detail::g_header->mode_.load(std::memory_order_relaxed);\nif (m >= static_cast\u003cstd::uint8_t>(Mode::FullTrace))\n{\n  detail::WriteTraceEvent(stage_id_, EventKind::Exit, msg_id_, 0, msg_type_,\n                          meta_);\n}"
+  },
+  "rest": {
+   "parts": [
+    "ring"
+   ],
+   "via": [],
+   "title": "Wait for the next tick",
+   "text": "The events stay in the rings until the sampler wakes. At 5 ticks a second that is up to 200 ms. A ring holds 65,536 events.",
+   "before": "Written",
+   "after": "Not read yet",
+   "ref": "sdk/pipemon.hpp:412-423",
+   "code": "const std::uint64_t w = g_hot_tls.cached_write_idx_;\nif (__builtin_expect((w - g_hot_tls.cached_read_idx_) >= g_hot_tls.capacity_,\n                     0))\n{\n  g_hot_tls.cached_read_idx_ =\n      g_hot_tls.ring_->read_idx_.load(std::memory_order_acquire);\n  if (__builtin_expect(\n          (w - g_hot_tls.cached_read_idx_) >= g_hot_tls.capacity_, 0))\n  {\n    g_hot_tls.ring_->dropped_events_.fetch_add(1, std::memory_order_relaxed);\n    return;\n  }"
+  },
+  "pairU": {
+   "parts": [
+    "replay"
+   ],
+   "via": [],
+   "title": "Events become two durations",
+   "text": "The same arithmetic, only smaller numbers.",
+   "before": "ticks 119,180 and 225,719",
+   "after": "wait 39,727 ns → bucket 28\nwork 75,240 ns → bucket 32",
+   "len": 1.35,
+   "ref": "sampler/pipeline.hpp:558-571",
+   "code": "else if (kind == EventKind::Dequeue)\n{\n  auto& entry = p_scratch.UpsertInflight(key, p_event.tsc_);\n  entry.dequeue_tsc_ = p_event.tsc_;\n  --accum.depth_;\n  if (entry.enqueue_tsc_ != 0 && p_event.tsc_ >= entry.enqueue_tsc_)\n  {\n    const auto wait_ns =\n        pipemon_shm::TscToNs(p_event.tsc_ - entry.enqueue_tsc_, tsc_hz_);\n    ++accum.wait_buckets_[pipeline_wire::BucketIndex(wait_ns)];\n    accum.wait_sum_ns_ += wait_ns;\n    accum.wait_max_ns_ = std::max(accum.wait_max_ns_, wait_ns);\n  }\n}"
+  },
+  "notail": {
+   "parts": [
+    "replay"
+   ],
+   "via": [],
+   "title": "The ID ends here",
+   "text": "Four messages in stage 2 took longer, so TailPlace returns nullptr. From now on #7999 is only a count of 1 in two buckets.",
+   "before": "message 7999",
+   "after": "+1 in wait[28], +1 in svc[32]",
+   "ref": "sampler/pipeline.hpp:624-628",
+   "code": "auto* const place = accum.TailPlace(wait_ns + svc_ns);\nif (place == nullptr)\n{\n  return;\n}"
+  },
+  "storeU": {
+   "parts": [
+    "ingest",
+    "daydb"
+   ],
+   "via": [
+    [
+     "monitor",
+     "ingest"
+    ],
+    [
+     "ingest",
+     "daydb"
+    ]
+   ],
+   "title": "The row of the second is stored",
+   "text": "#7999 is one of 471 messages in this row. The blob holds pairs of bucket number and count.",
+   "before": "wait[28] = 18 in this tick",
+   "after": "1 row, wait blob 42 bytes",
+   "ref": "collector/ingest.hpp:256-267",
+   "code": "while (pipeline_ != nullptr)\n{\n  const auto row = pipeline_->TakePending(p_before);\n  if (!row)\n  {\n    break;\n  }\n  if (auto stored = storage_.PipelineStage(*row); !stored)\n  {\n    return stored;\n  }\n}"
+  },
+  "queryU": {
+   "parts": [
+    "api"
+   ],
+   "via": [
+    [
+     "daydb",
+     "api"
+    ]
+   ],
+   "title": "Histograms are merged again",
+   "text": "The rows of the range add up bucket by bucket. Percentiles come from the merged buckets, so they are right for any range.",
+   "before": "1 row per second",
+   "after": "p50 wait 36,864 ns",
+   "ref": "collector/storage.hpp:1776-1788",
+   "code": "merge_blob(query, 19, st.wait_buckets_);\nmerge_blob(query, 20, st.svc_buckets_);\n\nconst auto bucket_key =\n    static_cast\u003cstd::int64_t>(std::floor(ts / bucket_s));\nauto& tb = series[{bucket_key, sid}];\ntb.exited_ += ex;\ntb.dropped_ += drp;\ntb.max_qdepth_ = std::max(tb.max_qdepth_, max_qd);\ntb.wait_max_ns_ = std::max(tb.wait_max_ns_, wmax);\ntb.svc_max_ns_ = std::max(tb.svc_max_ns_, smax);\nmerge_blob(query, 19, tb.wait_buckets_);\nmerge_blob(query, 20, tb.svc_buckets_);"
+  },
+  "fetchU": {
+   "parts": [
+    "hook"
+   ],
+   "via": [
+    [
+     "api",
+     "hook"
+    ]
+   ],
+   "title": "The browser gets totals",
+   "text": "Both requests run together, and each reply is checked field by field.",
+   "before": "history JSON",
+   "after": "stage.wait.p50_ns",
+   "ref": "dashboard/src/hooks/usePipeline.ts:84-93",
+   "code": "const query = `start=${String(start)}&end=${String(end)}`;\nconst [history, spans] = await Promise.all([\n  getJson\u003cunknown>(`/api/pipeline/history?${query}`, signal),\n  getJson\u003cunknown>(`/api/pipeline/spans?${query}`, signal),\n]);\nreturn {\n  range: { start, end: Math.min(end, newest.current) },\n  history: parsePipelineHistory(history),\n  spans: parsePipelineSpans(spans),\n};"
+  },
+  "showU": {
+   "parts": [
+    "section"
+   ],
+   "via": [
+    [
+     "hook",
+     "section"
+    ]
+   ],
+   "title": "You see \"Usual wait 36.9 µs\"",
+   "text": "#7999 helped to make this number. A percentile shows the middle of its bucket, so above 512 ns it can be off by about 12%.",
+   "before": "stage.wait.p50_ns",
+   "after": "36.9 µs",
+   "ref": "dashboard/src/components/PipelineLanes.tsx:186-191",
+   "code": "\u003cspan className=\"pl-usual\">\n  {stage.wait.count > 0 && kind !== \"background\"\n    ? formatNs(stage.wait.p50_ns)\n    : \"no queue\"}\n\u003c/span>\n\u003cspan className=\"pl-usual\">{formatNs(stage.svc.p50_ns)}\u003c/span>"
+  },
+  "writeU": {
+   "parts": [
+    "ring",
+    "counters"
+   ],
+   "via": [
+    [
+     "hooks",
+     "ring"
+    ],
+    [
+     "hooks",
+     "counters"
+    ]
+   ],
+   "title": "One counter, one event",
+   "text": "The hook adds 1 to the stage counter, fills the next slot in the thread's own ring, and then moves write_idx_. The release store makes the slot visible to the sampler only when it is complete.",
+   "before": "write_idx 23996",
+   "after": "slot 23996 filled, write_idx 23997",
+   "ref": "sdk/pipemon.hpp:425-434",
+   "code": "TraceEvent& ev = g_hot_tls.slots_[w & g_hot_tls.mask_];\nev.tsc_ = pipemon_shm::NowTicks();\nev.msg_id_ = p_msg_id;\nev.aux_id_ = p_aux_id;\nev.stage_id_ = p_stage_id;\nev.kind_ = static_cast\u003cstd::uint8_t>(p_kind);\nev.msg_type_ = p_msg_type;\nev.meta_ = p_meta;\ng_hot_tls.cached_write_idx_ = w + 1;\ng_hot_tls.ring_->write_idx_.store(w + 1, std::memory_order_release);"
+  },
+  "write2U": {
+   "parts": [
+    "ring",
+    "counters"
+   ],
+   "via": [
+    [
+     "hooks",
+     "ring"
+    ],
+    [
+     "hooks",
+     "counters"
+    ]
+   ],
+   "title": "Events in a second ring",
+   "text": "The risk thread has its own ring. The three events of stage 2 now sit in two rings: Enqueue in one, Dequeue and Exit in the other.",
+   "before": "ring \"parse\" slot 23996",
+   "after": "ring \"risk\" slots 31992 and 31995",
+   "ref": "sdk/pipemon.hpp:702-708",
+   "code": "const std::uint8_t m =\n    detail::g_header->mode_.load(std::memory_order_relaxed);\nif (m >= static_cast\u003cstd::uint8_t>(Mode::FullTrace))\n{\n  detail::WriteTraceEvent(stage_id_, EventKind::Exit, msg_id_, 0, msg_type_,\n                          meta_);\n}"
+  }
+ },
+ "messages": [
+  {
+   "id": "Stage table",
+   "tip": "Setup: how names and limits reach the page",
+   "schedule": [
+    "init",
+    "table",
+    "attach",
+    "schema",
+    "schemaIn",
+    "names",
+    "flag",
+    "tab"
+   ]
+  },
+  {
+   "id": "Slow #8000",
+   "tip": "A 12 ms message",
+   "schedule": [
+    null,
+    null,
+    null,
+    null,
+    "enq",
+    "write",
+    "guard",
+    "write2",
+    "drain",
+    "pair",
+    "tail",
+    "send",
+    "recv",
+    "merge",
+    "store",
+    "query",
+    "fetch",
+    "show"
+   ]
+  },
+  {
+   "id": "Usual #7999",
+   "tip": "A message that becomes a statistic",
+   "schedule": [
+    null,
+    null,
+    null,
+    "enqU",
+    "writeU",
+    "guardU",
+    "write2U",
+    "rest",
+    "drain",
+    "pairU",
+    "notail",
+    "send",
+    "recv",
+    "merge",
+    "storeU",
+    "queryU",
+    "fetchU",
+    "showU"
+   ]
+  }
+ ]
+}
+</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const model = JSON.parse($('model').textContent);
+const {parts, steps, messages} = model;
+const keys = Object.keys(parts);
+const colors = ['var(--teal)', 'var(--rose)', 'var(--violet)'];
+const escapeText = value => String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const edges = new Map();
+for (const [name, step] of Object.entries(steps)) {
+  if (!step.parts.length || step.parts.some(id => !Object.hasOwn(parts,id))) throw Error('Unknown part in '+name);
+  for (const [from,to] of step.via) {
+    if (!Object.hasOwn(parts,from) || !step.parts.includes(to)) throw Error('Invalid edge in '+name);
+    edges.set(JSON.stringify([from,to]),[from,to]);
+  }
+}
+if (!messages.length || messages.length>colors.length) throw Error('Use one to three messages');
+for (const {id,schedule} of messages) {
+  const first = schedule.findIndex(s => s!==null);
+  if (first<0 || schedule.slice(first).some(s => !Object.hasOwn(steps,s))) throw Error('Invalid schedule for '+id);
+}
+const endOf = i => messages[i].schedule.length-1;
+const startOf = i => messages[i].schedule.findIndex(s => s!==null);
+let tick=0, selected=0, solo=0, view='map', inspect=null, timer=null;
+const indices = () => solo===null?messages.map((_,i)=>i):[solo];
+const begin = () => Math.min(...indices().map(startOf));
+const end = () => Math.max(...indices().map(endOf));
+const eventAt = (i,t=tick) => steps[messages[i].schedule[t]];
+const present = (key,t=tick) => indices().filter(i=>eventAt(i,t)?.parts.includes(key));
+const rect = (x,y,w,h,fill,r=4) => '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="'+r+'" fill="'+fill+'"/>';
+const text = (x,y,v,cls='') => '<text x="'+x+'" y="'+y+'" text-anchor="middle" font-size="13" class="'+cls+'">'+escapeText(v)+'</text>';
+const partGroup = (key,svg) => '<g tabindex="0" role="button" data-part="'+keys.indexOf(key)+'"><title>Inspect '+escapeText(parts[key].name)+'</title>'+svg+'</g>';
+function scene(w,h,content) {
+  $('scene').className=view;
+  $('scene').innerHTML='<svg viewBox="0 0 '+w+' '+h+'" style="min-width:'+Math.round(w*.84)+'px">'+content+'</svg>';
+}
+// ---- The picture. Every part is a function of (step, progress), so pause, rewind and replay always agree.
+const W=960,H=640,MSG=['','#8000','#7999'],E='var(--gold)',D='var(--blue)',X='var(--ink)',DIM='var(--dim)',PANE='var(--pane)',LINE='var(--line)';
+const calm=matchMedia('(prefers-reduced-motion: reduce)');
+let P=1,RT=0,RI=[0],t0=0,span=1,raf=0,loop=null,follow=true,touched=false,cam=[0,0,W,H],camA=cam,camB=cam,c0=0;
+const clamp=x=>Math.max(0,Math.min(1,x)),seg=(x,a,b)=>clamp((x-a)/(b-a)),ease=x=>x*x*(3-2*x),mix=(a,b,t)=>a+(b-a)*t;
+const f1=n=>Math.round(n*10)/10;
+// 0 before a step, 1 after it, and the progress in between. The set-up is done when only a message is shown.
+const v=(m,name)=>{
+  if (!RI.includes(m)) return m===0?1:0;
+  const i=messages[m].schedule.indexOf(name);
+  return i<0?0:RT>i?1:RT===i?P:0;
+};
+const own={enq:'enqU',write:'writeU',guard:'guardU',write2:'write2U',pair:'pairU',tail:'notail',store:'storeU',query:'queryU',fetch:'fetchU',show:'showU'};
+const s=(m,name)=>v(m,m===2?own[name]||name:name);
+const top_=name=>Math.max(s(1,name),s(2,name));
+const live2=()=>[2,1].filter(m=>RI.includes(m));
+const box=(x,y,w,h,fill,q=4,more='')=>`<rect x="${f1(x)}" y="${f1(y)}" width="${f1(Math.max(0,w))}" height="${f1(Math.max(0,h))}" rx="${q}" fill="${fill}" ${more}/>`;
+const say=(x,y,t,{z=11,a='middle',c='var(--ink)',w=600,m=0,o=1}={})=>`<text x="${f1(x)}" y="${f1(y)}" text-anchor="${a}" opacity="${o}" style="font-size:${z}px;fill:${c};font-weight:${w}${m?';font-family:var(--mono)':''}">${escapeText(t)}</text>`;
+const dot=(x,y,q,fill,more='')=>`<circle cx="${f1(x)}" cy="${f1(y)}" r="${f1(Math.max(0,q))}" fill="${fill}" ${more}/>`;
+const line=(d,c=LINE,w=1.5,more='')=>`<path d="${d}" fill="none" stroke="${c}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" ${more}/>`;
+const fade=(o,t)=>o<=0?'':`<g opacity="${f1(o*10)/10}">${t}</g>`;
+const pill=(x,y,t,c,o=1,w=42)=>fade(o,box(x-w/2,y-9,w,18,c,9)+say(x,y+4,t,{c:'var(--paper)',m:1}));
+const along=(pts,t)=>{
+  const len=pts.slice(1).map((p,i)=>Math.hypot(p[0]-pts[i][0],p[1]-pts[i][1]));
+  let left=clamp(t)*len.reduce((a,b)=>a+b,0);
+  for (let i=0;i<len.length;i++) {
+    if (left<=len[i] || i===len.length-1) {const k=len[i]?left/len[i]:0;return [mix(pts[i][0],pts[i+1][0],k),mix(pts[i][1],pts[i+1][1],k)]}
+    left-=len[i];
+  }
+};
+const cable=[[872,270],[872,322],[86,322],[86,392]];
+const pipes={
+ 'hooks>ring':[[296,62],[334,62]],'hooks>counters':[[296,118],[318,118],[318,190],[336,190]],'init>table':[[296,246],[334,246]],
+ 'ring>replay':[[620,62],[656,62]],'counters>send':[[620,197],[872,197],[872,214]],'replay>send':[[908,190],[908,214]],
+ 'table>attach':[[620,246],[652,246]],'attach>send':[[788,250],[808,250]],'send>ingest':cable,
+ 'ingest>monitor':[[152,420],[172,420]],'monitor>ingest':[[172,500],[152,500]],'monitor>live':[[290,508],[290,526]],
+ 'ingest>daydb':[[86,508],[86,613],[428,613]],'daydb>api':[[480,500],[480,476]],'api>hook':[[628,440],[646,440],[646,566],[666,566]],
+ 'hook>section':[[926,528],[926,498]],'live>section':[[388,560],[406,560],[406,346],[800,346],[800,388]]};
+const art={
+hooks(){
+  const on=v(0,'init')>.5;
+  let g=say(24,48,'parse thread',{a:'start',c:DIM})+say(296,180,'risk thread',{a:'end',c:DIM})+dot(112,44,4,on?'var(--teal)':LINE)+say(120,48,on?'hooks on':'hooks off',{a:'start',c:DIM});
+  g+=line('M24 72H262Q280 72 280 94Q280 113 262 113H48Q30 113 30 132Q30 151 48 151H292',LINE,20)+line('M24 72H262Q280 72 280 94Q280 113 262 113H48Q30 113 30 132Q30 151 48 151H292',PANE,16);
+  g+=say(150,98,'queue',{z:10,c:DIM});
+  // The stamp that records Enqueue.
+  const press=Math.max(...[1,2].map(m=>{const q=s(m,'enq');return seg(q,.5,.6)-seg(q,.66,.8)}));
+  g+=`<g transform="translate(0 ${f1(press*9)})">`+box(205,38,34,12,E,3)+box(219,50,6,8,E,1)+'</g>'+say(244,57,'ENQUEUE',{a:'start',z:9,c:E});
+  // Guard braces: they light up when their event is written.
+  const inside=Math.max(...[1,2].map(m=>{const q=s(m,'guard');return q>.18&&q<(m===1?.86:.6)?1:0}));
+  const left=Math.max(...[1,2].map(m=>{const q=s(m,'guard');return q>=(m===1?.86:.6)&&q<1?1:0}));
+  g+=box(82,139,120,24,inside?'color-mix(in srgb,var(--blue) 24%,var(--pane))':'transparent',4)+say(76,160,'{',{z:30,w:400,c:inside||left?D:DIM})+say(208,160,'}',{z:30,w:400,c:left?X:DIM});
+  g+=say(76,184,'Dequeue',{z:9,c:D})+say(206,184,'Exit',{z:9});
+  const drop=[[48,72],[222,72],[262,72],[280,94],[262,113],[60,113]];
+  for (const m of live2()) {
+    const a=s(m,'enq'),b=s(m,'guard'),slow=m===1,out=slow?.86:.6;
+    let at=along(drop,seg(a,0,.5)*.42+seg(a,.68,1)*.58),o=1;
+    if (b>0) {at=along([[60,113],[30,132],[48,151],[142,151]],seg(b,0,.18));if (b>out) {at=[mix(142,300,seg(b,out,out+.14)),151];o=1-seg(b,out+.06,out+.14)}}
+    if (slow && a===0 && RI.length>1) o=0;
+    if (slow && b>.18 && b<out) {
+      const k=seg(b,.2,out);
+      g+=box(84,164,116,4,LINE,2)+box(84,164,116*k,4,D,2)+say(142,136,(12.09*k).toFixed(2)+' ms',{m:1,c:D});
+    }
+    if (!slow && b>.18 && b<.95) g+=say(142,136,'0.08 ms',{m:1,c:D});
+    if (slow && b>.2 && b<1) ['#8001','#8002','#8003'].forEach((name,i)=>{
+      const k=seg(b,.28+i*.16,.44+i*.16);
+      if (k>0) {const p=along([[222,72],[262,72],[280,94],[262,113],[56+i*46,113]],k);g+=pill(p[0],p[1],name,E)}
+    });
+    g+=pill(at[0],at[1],MSG[m],colors[m],o);
+  }
+  return g;
+},
+init(){
+  const k=v(0,'init'),on=ease(seg(k,.1,.35)),size=ease(seg(k,.35,.9));
+  return box(28,220,58,28,on>.5?'var(--teal)':'var(--rail)',14)+dot(mix(42,72,on),234,11,PANE)+say(57,264,'PIPE_INIT',{m:1,z:10})
+   +say(104,226,on>.5?'mode 2: each hook records':'mode 0: each hook returns',{a:'start',c:DIM})
+   +box(104,236,180,14,LINE,3)+box(104,236,180*size,14,'var(--teal)',3)+say(104,265,'shared file: '+(33.6*size).toFixed(1)+' MB',{a:'start',m:1,z:10});
+},
+ring(){
+  const has=live2(),dr=v(0,'attach')&&has.length?Math.max(...has.map(m=>v(m,'drain'))):0;
+  const wheel=(cx,name,first,sets)=>{
+    const cy=100,arc=(i,a,b,fill,o)=>{const at=t=>[Math.cos(t),Math.sin(t)],q=Math.PI/8,p=at(i*q-Math.PI/2+.03),n=at((i+1)*q-Math.PI/2-.03);
+      return `<path d="M${f1(cx+p[0]*a)} ${f1(cy+p[1]*a)}L${f1(cx+p[0]*b)} ${f1(cy+p[1]*b)}A${b} ${b} 0 0 1 ${f1(cx+n[0]*b)} ${f1(cy+n[1]*b)}L${f1(cx+n[0]*a)} ${f1(cy+n[1]*a)}A${a} ${a} 0 0 0 ${f1(cx+p[0]*a)} ${f1(cy+p[1]*a)}Z" fill="${fill}" opacity="${o}"/>`};
+    let g='',w=0,n=sets.reduce((a,b)=>a+b.length,0),r=n*ease(seg(dr,.05,.6));
+    for (let i=0;i<16;i++) g+=arc(i,29,46,LINE,.75);
+    sets.flat().forEach(([fill,k],i)=>{w+=k;if (k>0) g+=arc((first+i)%16,29,46,fill,k*(i<r-.5?.22:1))});
+    const hand=(i,q,fill,out)=>`<g transform="rotate(${f1((first%16+i)*22.5)} ${cx} ${cy})"><path d="${out?`M${cx} ${cy-q}l-5 -9h10z`:`M${cx} ${cy-q}l-5 9h10z`}" fill="${fill}"/></g>`;
+    g+=hand(w,47,'var(--rose)',1)+hand(Math.min(r,w),28,'var(--teal)',0);
+    return g+say(cx,98,name,{z:12})+say(cx,111,Math.round(w-Math.min(r,w))+' new',{z:9,c:DIM});
+  };
+  const a=m=>{const q=s(m,'write');return [['var(--rail)',seg(q,.3,.42)],['var(--rail)',seg(q,.45,.57)],[E,seg(q,.6,.78)]]};
+  const b=m=>{const q=s(m,'write2');return [[D,seg(q,.3,.42)],['var(--rail)',seg(q,.45,.55)],['var(--rail)',seg(q,.58,.68)],[X,seg(q,.72,.86)]]};
+  const two=RI.includes(2);
+  return wheel(400,'parse',has.length?(two?23994:23997):0,has.map(a))+wheel(528,'risk',has.length?(two?31992:31996):0,has.map(b))
+   +say(616,150,'▼ write',{z:9,a:'end',c:'var(--rose)'})+say(616,161,'▲ read',{z:9,a:'end',c:'var(--teal)'});
+},
+counters(){
+  const has=live2(),base=has.length?(has.includes(2)?7998:7999):0,sum=(name,a,b)=>base+has.reduce((t,m)=>t+ease(seg(s(m,name),a,b)),0);
+  const meter=(x,name,n,c)=>{
+    let g='';const whole=Math.floor(n+1e-9),part=n-whole;
+    for (let k=4;k>=0;k--) {
+      const unit=10**k,d=Math.floor(whole/unit)%10,turn=whole%unit===unit-1?part:0,cx=x+(4-k)*12;
+      g+=box(cx,176,11,19,'var(--ink)',2)+`<svg x="${cx}" y="176" width="11" height="19">`+say(5.5,14-19*turn,d,{z:13,m:1,c:'var(--paper)'})+(turn?say(5.5,33-19*turn,(d+1)%10,{z:13,m:1,c:'var(--paper)'}):'')+'</svg>';
+    }
+    return g+say(x+30,209,name,{z:10,c});
+  };
+  return meter(340,'enqueued',sum('write',.35,.6),E)+meter(412,'dequeued',sum('write2',.25,.45),D)+meter(484,'exited',sum('write2',.68,.88),X)+meter(556,'dropped',0,DIM);
+},
+table(){
+  const k=v(0,'table'),tags=[['parse','100 µs'],['risk','200 µs'],['rules','in risk'],['sync','background']];
+  let g='';
+  tags.forEach(([name,sub],i)=>{const q=ease(seg(k,.2+i*.13,.38+i*.13)),x=336+i*65;
+    g+=box(x,228,61,38,'transparent',5,`stroke="${LINE}" stroke-dasharray="3 3"`)+fade(q,`<g transform="translate(0 ${f1((1-q)*-10)})">`+box(x,228,61,38,PANE,5,'stroke="var(--teal)"')+dot(x+30.5,232,2,'var(--teal)')+say(x+30.5,247,name,{z:12})+say(x+30.5,260,sub,{z:9,c:DIM})+'</g>')});
+  const q=ease(seg(k,.8,.95));
+  return g+fade(q,`<g transform="translate(609 247) scale(${f1((2.4-1.4*q)*10)/10})">`+dot(0,0,11,'var(--rose)')+say(0,4,'✓',{z:12,c:'var(--paper)'})+'</g>');
+},
+replay(){
+  const has=live2(),spot={2:[694,730,768],1:[802,842,928]};
+  let g=line('M652 48Q672 48 680 57H940M652 66Q672 66 680 57',LINE,2);
+  g+=say(918,45,'time →',{a:'end',z:9,c:DIM});
+  const all=has.flatMap(m=>spot[m].map((x,i)=>[m,x,i]));
+  all.forEach(([m,x,i],n)=>{const k=ease(seg(v(m,'drain'),.3+n*.5/all.length,.45+n*.5/all.length));
+    if (k>0) {const p=along([[652,i?66:48],[680,57],[x,57]],k);g+=box(p[0]-8,p[1]-8,16,16,[E,D,X][i],4)+say(p[0],p[1]+4,'EDX'[i],{c:'var(--paper)',z:10})}});
+  for (const m of has) {
+    const q=s(m,'pair'),[a,b,c]=spot[m],w=ease(seg(q,.05,.25)),z=ease(seg(q,.2,.45)),jaw=(x,y,to,k,col)=>line(`M${x} ${y}V${y+8}H${f1(mix(x,to,k))}V${y}`,col,2);
+    if (w>0) g+=jaw(a,69,b-1,w,E)+fade(w,say((a+b)/2,89,m===1?'49 µs':'40 µs',{z:10,c:E}));
+    if (z>0) g+=jaw(b+1,69,c,z,D)+fade(z,say((b+c)/2,89,m===1?'12.09 ms':'75 µs',{z:10,c:D}));
+  }
+  const wait={22:1,26:1,27:2,28:18,29:56,30:7,31:3,32:1,50:1,55:1,57:1,59:1,60:1},work={30:3,31:1,32:87,33:2,61:1},up=ease(seg(top_('pair'),.55,.95)),tall=c=>40*Math.log2(1+c)/Math.log2(88)*up;
+  g+=line('M654 150H942',LINE,1);
+  for (const [set,c,off] of [[wait,E,0],[work,D,1.2]]) for (const [i,n] of Object.entries(set)) g+=box(654+3*i+off,150-tall(n),2.6,tall(n),c,1);
+  for (const m of has) {
+    const q=seg(s(m,'pair'),.4,.72),[a,b,c]=spot[m],bin=m===1?[30,61]:[28,32];
+    if (q>0&&q<1) g+=[[(a+b)/2,bin[0],E],[(b+c)/2,bin[1],D]].map(([x,i,col])=>dot(mix(x,655+3*i,ease(q)),mix(92,148,q*q),4,col,'stroke="var(--pane)"')).join('');
+  }
+  g+=say(666,161,'0.5 µs',{z:9,c:DIM})+say(748,161,'50 µs',{z:9,c:DIM})+say(838,161,'10 ms',{z:9,c:DIM})+say(930,161,'4 s',{z:9,c:DIM});
+  const t=top_('tail');
+  g+=say(654,184,'4 longest',{a:'start',z:10,c:DIM});
+  ['#8000','#8001','#8002','#8003'].forEach((name,i)=>{const x=728+i*50,full=RI.includes(1)?ease(seg(s(1,'tail'),.08+i*.14,.28+i*.14)):has.length&&s(2,'pair')===1?1:0;
+    g+=box(x-23,170,46,20,'transparent',10,`stroke="${LINE}" stroke-dasharray="3 3"`)+pill(x,mix(150,180,full),name,i?E:colors[1],full)});
+  const no=s(2,'tail');
+  if (no>0&&no<1) {const hit=seg(no,.35,.65),back=seg(no,.65,.95);g+=pill(mix(740,790,hit)-back*70,mix(120,162,hit)-Math.sin(back*Math.PI)*22,'#7999',colors[2],1-seg(no,.85,1))}
+  return g;
+},
+send(){
+  const k=Math.max(v(1,'send'),v(2,'send')),first=RI.includes(0)?v(0,'schema'):0,gone=Math.max(v(1,'recv'),v(2,'recv')),gone0=v(0,'schemaIn');
+  let g=say(808,264,first>0&&first<1||RI.length===1&&RI[0]===0?'280 bytes':'4 × 920 + 880 bytes',{a:'start',z:10,c:DIM});
+  if (first>0&&gone0===0) g+=fade(seg(first,.35,.5),mail(872,mix(222,246,seg(first,.6,.9)),14,'1',colors[0]));
+  if (k>0&&gone===0) for (let i=0;i<5;i++) g+=fade(seg(k,.3+i*.08,.42+i*.08),mail(mix(836+i*18,872,ease(seg(k,.75,1))),mix(214+i*4,238,ease(seg(k,.75,1))),i<4?46:44,i<4?'2':'3',i<4?D:colors[1]));
+  return g+line('M806 232V270H940V232',LINE,2);
+},
+attach(){
+  const k=v(0,'attach'),ok=(i,name)=>{const q=k>.12+i*.12;return say(664+i%2*66,246+(i>>1)*17,(q?'✓ ':'· ')+name,{a:'start',z:11,c:q?'var(--teal)':DIM})},x=mix(712,664,ease(seg(k,.62,.82)));
+  return box(642,208,12,24,'var(--ink)',2)+line(`M${x+24} 220H760Q784 220 784 240V262`,'var(--rail)',4)+box(x,209,26,22,k>.82?'var(--teal)':'var(--rail)',4)+box(x-9,213,9,4,'var(--rail)',1)+box(x-9,223,9,4,'var(--rail)',1)
+   +ok(0,'owner')+ok(1,'magic')+ok(2,'PID')+ok(3,'sizes');
+},
+ingest(){
+  const a=v(0,'schemaIn'),b=Math.max(v(1,'recv'),v(2,'recv')),now=RI.includes(1)||RI.includes(2)?b:0,q=now||(RI.includes(0)?a:0);
+  let g='';
+  [...'TPIP'].forEach((c,i)=>{const on=q>.6+i*.04;g+=box(38+i*25,396,22,22,on?'var(--ink)':'transparent',4,`stroke="${LINE}"`)+say(49+i*25,412,c,{m:1,z:13,c:on?'var(--paper)':DIM})});
+  const kind=now?(now<.78?0:now<.9?2:3):q>.78?1:0,to={1:44,2:86,3:128};
+  for (const n of [1,2,3]) {const on=now?n>1&&now>=(n===2?.78:.9):n===1&&q>.78;g+=line(`M86 440Q86 456 ${to[n]} 482`,on?(n===1?colors[0]:n===2?D:colors[1]):LINE,on?5:3)+box(to[n]-10,480,20,17,on?'var(--ink)':PANE,4,`stroke="${LINE}"`)+say(to[n],493,n,{m:1,c:on?'var(--paper)':'var(--ink)'})}
+  g+=line('M86 418V440',LINE,3)+(kind?line(`M86 440L${mix(86,to[kind],.45)} 460`,'var(--ink)',3)+dot(86,440,4,'var(--ink)'):dot(86,440,4,DIM));
+  return g+say(44,509,'names',{z:9,c:DIM})+say(86,509,'counts',{z:9,c:DIM})+say(128,509,'slowest',{z:9,c:DIM});
+},
+monitor(){
+  const n=v(0,'names'),flip=Math.abs(Math.cos(seg(n,.4,.8)*Math.PI)),named=n>.6,has=live2().length,k=has?Math.max(v(1,'merge'),v(2,'merge')):0,gone=has?top_('store'):0;
+  let g=`<g transform="translate(222 403) scale(1 ${f1(flip*10)/10})">`+box(-46,-11,92,22,named?'var(--teal)':PANE,5,`stroke="${LINE}"`)+say(0,4,named?'risk ≤ 200 µs':'stage 2 = ?',{c:named?'var(--paper)':'var(--ink)'})+'</g>';
+  const roll=ease(seg(k,.35,.6));
+  g+=say(172,436,has&&k>.3?`${Math.round(mix(7990,8083,roll))} − 7990`:'total − last total',{a:'start',m:1,z:12})+say(272,436,has&&k>.35?'= '+Math.round(93*roll):'',{a:'start',m:1,z:14,c:D});
+  const work=ease(seg(k,.55,.85)),ang=mix(-80,58,work),far=(a,q)=>[222+Math.sin(a*Math.PI/180)*q,502-Math.cos(a*Math.PI/180)*q],p=far(ang,36),l1=far(-22,42),r1=far(80,42),l0=far(-80,42);
+  g+=line(`M${l0.map(f1)}A42 42 0 0 1 ${l1.map(f1)}`,'var(--teal)',5)+line(`M${l1.map(f1)}A42 42 0 0 1 ${r1.map(f1)}`,'var(--rose)',5)+line(`M222 502L${p.map(f1)}`,'var(--ink)',2.5)+dot(222,502,4,'var(--ink)')
+   +say(208,456,'200 µs',{z:9,a:'end',c:DIM})+(work>.7?say(272,476,'12.09 ms',{a:'start',c:'var(--rose)',m:1})+say(272,490,'1 breach',{a:'start',z:10,c:DIM}):'');
+  g+=say(354,398,'1 second',{z:10,c:DIM});
+  for (let i=0;i<5;i++) {const full=has?(i<4?1:ease(seg(k,.7,.9))):0;g+=box(344,484-i*19,36,16,'transparent',3,`stroke="${LINE}"`)+box(344,484-i*19,36*full,16,i<4?'color-mix(in srgb,var(--blue) 45%,var(--pane))':D,3,`opacity="${gone>.55?.15:1}"`)}
+  return g;
+},
+live(){
+  const k=v(0,'flag'),on=k>.6,flash=seg(k,.4,.5)-seg(k,.5,.65);
+  let g=(on?dot(196,556,24,'color-mix(in srgb,var(--teal) 25%,transparent)'):'')+dot(196,556,13,on?'var(--teal)':LINE)+box(190,569,12,7,'var(--rail)',2)+say(172,594,'pipeline_available',{a:'start',m:1,z:10});
+  g+=box(312,530,64,52,PANE,3,`stroke="${LINE}" transform="rotate(-5 344 556)"`)+box(308,528,64,52,PANE,3,`stroke="${LINE}"`);
+  if (k>.5) g+=[14,26,20,8].map((h,i)=>box(317+i*13,566-h,9,h,'var(--teal)',1)).join('');
+  if (flash>0) g+=box(308,528,64,52,'var(--gold)',3,`opacity="${f1(flash*10)/10}"`);
+  return g+say(340,594,'every 500 ms',{z:9,c:DIM});
+},
+daydb(){
+  const a=s(1,'store'),b=s(2,'store'),k=Math.max(a,b),row=ease(seg(k,.68,.88)),x=488,h=9*(RI.includes(1)||RI.includes(2)?4+row:0);
+  const can=(y,fill)=>`<ellipse cx="${x}" cy="${f1(y)}" rx="52" ry="10" fill="${fill}" stroke="var(--rail)"/>`;
+  let g=line(`M${x-52} 522V600A52 10 0 0 0 ${x+52} 600V522`,'var(--rail)',1.5);
+  for (let i=0;i*9<h-1;i++) g+=can(599-i*9,i<4?'color-mix(in srgb,var(--blue) 22%,var(--pane))':D);
+  if (a>0) for (let i=0;i<6;i++) {const q=seg(a,.36+i*.05,.5+i*.05);if (q>0&&q<1) g+=box(x-38+i*13,mix(508,566,q*q),10,6,i?E:colors[1],2)}
+  const q=seg(k,.55,.74);if (q>0&&q<1) g+=box(x-40,mix(506,560,q*q),80,8,D,3);
+  g+=can(522,'transparent')+box(560,512,56,48,PANE,5,`stroke="${LINE}"`)+box(560,512,56,14,'var(--rose)',5)+say(588,523,'DEC',{z:9,c:'var(--paper)'})+say(588,550,'28',{z:20})+say(552,580,'spans '+(a>0?'+'+Math.round(6*seg(a,.4,.75)):'+0'),{a:'start',m:1,z:10})+say(552,595,'rows  +'+(k>.85?1:0),{a:'start',m:1,z:10});
+  return g;
+},
+api(){
+  const a=s(1,'query'),b=s(2,'query'),k=Math.max(a,b),len=[30,64,18,50,24,72,38],rank=[4,1,6,2,5,0,3];
+  let g=say(430,398,a>0||!RI.includes(2)?'longest first':'one per second',{a:'start',z:10,c:DIM});
+  if (RI.includes(1)||!RI.includes(2)) len.forEach((w,i)=>{const y=mix(404+i*10.5,404+rank[i]*10.5,ease(seg(a,.3,.6)));g+=box(430,y,w,7,a>.62&&rank[i]<4?colors[1]:'var(--rail)',2)});
+  else for (let i=0;i<4;i++) {const q=ease(seg(b,.3,.6)),y=mix(418+i*20,478,q);[5,12,8,3].forEach((h,j)=>{g+=box(434+j*12,y-h*(1+q*(i?0:1.6))/1.2,9,h*(1+q*(i?0:1.6))/1.2,E,1,`opacity="${i?1-q:1}"`)})}
+  const out=ease(seg(k,.62,.85));
+  g+=line('M516 440H548',LINE,2,'marker-end="url(#arrow)"')+box(558,400,66,76,'transparent',5,`stroke="${LINE}" stroke-dasharray="3 3"`)
+   +fade(out,`<g transform="translate(${f1((1-out)*-26)} 0)">`+box(558,400,66,76,PANE,5,'stroke="var(--rail)"')+say(566,418,'{',{m:1,z:14,a:'start'})+box(576,424,38,4,colors[1],2)+box(576,433,28,4,E,2)+box(576,442,34,4,D,2)+box(576,451,20,4,'var(--rail)',2)+say(616,470,'}',{m:1,z:14,a:'end'})+'</g>');
+  return g+say(591,396,'JSON',{z:9,c:DIM});
+},
+hook(){
+  const k=top_('fetch'),sec=[110861,1301874,646737,3038619,12158275,455007,519675,114918,12089075,111771,183242,152309],hi=n=>(Math.log10(n)-4)/4*78,y0=606,bar=y0-hi(300000);
+  let g=line(`M668 ${y0}H936`,LINE,1);
+  sec.forEach((n,i)=>{const q=ease(seg(k,.3+i*.025,.42+i*.025)),over=n>3e5&&k>.72;g+=box(674+i*22,y0-hi(n)*q,15,hi(n)*q,over?'var(--rose)':'var(--rail)',2)});
+  if (k>.55) g+=line(`M668 ${f1(bar)}H${f1(mix(668,936,ease(seg(k,.55,.75))))}`,E,2,'stroke-dasharray="5 4"')+say(674,528,'allowance 100 + 200 = 300 µs',{a:'start',z:10,c:E});
+  if (k>.8) g+=say(674+8*22+7,541,'▼ 12:03:10',{z:10,c:'var(--rose)'});
+  return g;
+},
+section(){
+  const t=ease(seg(v(0,'tab'),.35,.7)),a=s(1,'show'),b=s(2,'show');
+  let g='',x=668;
+  for (const [name,w,on] of [['Summary',54,0],['Timeline',54,0],['Pipeline',58*t,1],['Threads',54,0]]) {if (w>2) g+=on?fade(t,box(x,388,w-4,18,'var(--teal)',5)+(t>.6?say(x+w/2-2,401,name,{z:10,c:'var(--paper)'}):'')):say(x+w/2-2,401,name,{z:10,c:DIM});x+=w}
+  g+=line('M664 410H940',LINE,1);
+  if (a>0) {
+    const at=ms=>716+ms*16.4;
+    g+=fade(seg(a,.3,.45),say(668,425,'12.1 ms  risk  12:03:10 AM',{a:'start',z:12,c:'var(--rose)'}));
+    [['#8000',0,.049,12.089],['#8001',2.143,9.995,.074],['#8002',4.211,8.002,.073],['#8003',6.28,6.008,.073]].forEach(([id,from,wait,work],i)=>{const q=ease(seg(a,.42+i*.08,.7+i*.08)),y=432+i*14;
+      g+=fade(seg(a,.4+i*.08,.45+i*.08),say(710,y+9,id,{a:'end',z:10,m:1})+box(at(from),y,wait*16.4*q,10,E,1)+box(at(from+wait),y,Math.max(3,work*16.4)*q*(q>.5||!i?1:0),10,D,1))});
+  }
+  if (b>0) g+=fade(seg(b,.3,.5),say(668,a>0||RI.includes(1)?503:452,'Usual wait',{a:'start',z:11,c:DIM})+say(738,a>0||RI.includes(1)?503:454,(36.9*ease(seg(b,.35,.8))).toFixed(1)+' µs',{a:'start',z:a>0||RI.includes(1)?13:24}));
+  if (!a&&!b) g+=say(802,452,t>.5?'Pipeline section is open':'no pipeline data yet',{c:DIM});
+  return g;
+}};
+const mail=(x,y,w,kind,c)=>box(x-w/2,y-9,w,18,c,3,'stroke="var(--pane)"')+line(`M${f1(x-w/2+1)} ${f1(y-8)}L${f1(x)} ${f1(y+1)}L${f1(x+w/2-1)} ${f1(y-8)}`,'var(--paper)',1.2)+(w>20?say(x,y+8,kind,{z:9,c:'var(--paper)'}):'');
+const zones=[[8,4,304,274,'Your process'],[324,4,306,274,'/dev/shm/pipemon_4106115'],[642,4,310,274,'Sampler'],[8,356,392,276,'Collector · main loop'],[412,356,228,276,'Disk + HTTP threads'],[652,356,300,276,'Browser']];
+function paint() {
+  let g='<defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto"><path fill="var(--rail)" d="M0 0L6 3L0 6Z"/></marker><pattern id="cells" width="12" height="12" patternUnits="userSpaceOnUse"><path d="M12 0H0V12" fill="none" stroke="var(--grid)"/></pattern></defs>';
+  zones.forEach(([x,y,w,h,name],i)=>{g+=box(x,y,w,h,'color-mix(in srgb,var(--ink) 5%,var(--paper))',12,`stroke="${LINE}"`)+(i===1?box(x,y,w,h,'url(#cells)',12):'')+say(x+(i===3?92:12),y+18,name,{a:'start',z:12,c:DIM})});
+  // Both processes map the same memory: tabs over the two borders.
+  g+=box(306,8,24,14,'var(--ink)',4)+box(624,8,24,14,'var(--ink)',4)+say(318,18,'map',{z:9,c:'var(--paper)'})+say(636,18,'map',{z:9,c:'var(--paper)'});
+  const beat=RI.some(m=>m)?top_('drain'):0;
+  g+=dot(908,17,8,PANE,'stroke="var(--rail)"')+`<g transform="rotate(${f1(beat*360)} 908 17)">`+line('M908 17V11','var(--ink)',1.8)+'</g>'+say(895,21,'every 200 ms',{a:'end',z:10,c:DIM});
+  g+=line('M'+cable.map(p=>p.join(' ')).join('L'),'var(--rail)',2,'stroke-dasharray="2 6"')+say(480,303,'UDP: sent once, no reply. Envelope width = bytes.',{c:DIM});
+  const e=RI.map(m=>steps[messages[m].schedule[RT]]).filter(Boolean),lit=new Set(loop?[inspect]:e.flatMap(q=>q.parts)),from=new Set(e.flatMap(q=>q.via.map(p=>p[0])));
+  for (const [id,pts] of Object.entries(pipes)) if (id!=='send>ingest') g+=line('M'+pts.map(p=>p.join(' ')).join('L'),'var(--rail)',1.5,'marker-end="url(#arrow)"');
+  for (const key of keys) g+=`<g opacity="${lit.has(key)?1:from.has(key)?.9:.68}">${art[key]()}</g>`;
+  if (!loop) for (const m of RI) {
+    const q=steps[messages[m].schedule[RT]];
+    if (!q) continue;
+    q.parts.forEach(key=>{const [x,y,w,h]=parts[key].box,n=RI.filter(o=>o<m&&steps[messages[o].schedule[RT]]?.parts.includes(key)).length;
+      g+=box(x-n*2,y-n*2,w+n*4,h+n*4,'none',10,`stroke="${colors[m]}" stroke-width="2"`)+dot(x+w-6-n*20,y,9,colors[m])+say(x+w-6-n*20,y+4,m+1,{c:'var(--paper)'})});
+    for (const [a,b] of q.via) if (a!=='send'&&P<.36) {const p=along(pipes[a+'>'+b],ease(seg(P,b==='daydb'?.12:0,b==='daydb'?.36:.3)));if (P>0) g+=dot(p[0]+(m===2?-4:0),p[1],6,colors[m],'stroke="var(--pane)" stroke-width="2"')}
+  }
+  // Datagrams on the wire.
+  const fly=[[v(0,'schemaIn'),[[14,'1',colors[0]]]],[Math.max(v(1,'recv'),v(2,'recv')),[[46,'2',D],[46,'2',D],[46,'2',D],[46,'2',D],[44,'3',colors[1]]]]];
+  fly.forEach(([k,list],n)=>{if (k>0&&k<.75&&(n||RI.includes(0))) list.forEach(([w,kind,c],i)=>{const q=seg(k,i*.03,.5+i*.05);if (q<1) {const p=along(cable,ease(q));g+=mail(p[0],p[1],w,kind,c)}})});
+  $('art').innerHTML=g;
+  $('pic').setAttribute('viewBox',cam.map(f1).join(' '));
+}
+function aim(animate) {
+  let to=[0,0,W,H];
+  const e=eventAt(selected),want=inspect?[inspect]:follow&&touched&&e?[...e.parts,...e.via.map(p=>p[0])]:[];
+  if (want.length) {
+    const b=want.map(k=>parts[k].box),x=Math.min(...b.map(q=>q[0]))-16,y=Math.min(...b.map(q=>q[1]))-26,r=Math.max(...b.map(q=>q[0]+q[2]))+16,d=Math.max(...b.map(q=>q[1]+q[3]))+14;
+    const least=$('scene').clientWidth<600?340:inspect?420:600,w=Math.min(W,Math.max(least,r-x,(d-y)*W/H)),h=w*H/W;
+    to=[Math.max(0,Math.min(W-w,(x+r-w)/2)),Math.max(0,Math.min(H-h,(y+d-h)/2)),w,h];
+  }
+  camA=cam; camB=to; c0=performance.now();
+  if (!animate || calm.matches) cam=camA=to;
+}
+const speed=()=>Number($('speed').value);
+const longest=t=>Math.max(...RI.map(m=>steps[messages[m].schedule[t]]?.len||1));
+function frame(now) {
+  raf=0;
+  P=span?clamp((now-t0)/span):P;
+  if (loop && P===1) {
+    const next=loop.at+1<loop.ticks.length?loop.at+1:(loop.left--,0);
+    if (next || loop.left>0) {loop.at=next;RT=loop.ticks[next];begin_(true)}
+  }
+  const q=ease(clamp((now-c0)/550));
+  cam=camB.map((b,i)=>mix(camA[i],b,q));
+  paint();
+  if ((span&&P<1) || q<1) raf=requestAnimationFrame(frame);
+}
+function begin_(animate) {
+  t0=performance.now();
+  span=animate&&!calm.matches?2600*longest(RT)/speed():0;
+  P=span?0:1;
+}
+// animate: true plays the step, false shows its result, 'keep' freezes it where it is.
+function map(animate) {
+  if (!$('pic')) {
+    $('scene').className='map';
+    $('scene').innerHTML='<svg id="pic" viewBox="0 0 '+W+' '+H+'"><g id="art" aria-hidden="true"></g><g id="hits">'+keys.map((k,i)=>{const [x,y,w,h]=parts[k].box;return '<g tabindex="0" role="button" data-part="'+i+'" aria-label="Inspect '+escapeText(parts[k].name)+'"><title>'+escapeText(parts[k].name)+'</title><rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="10" fill="transparent"/></g>'}).join('')+'</g></svg>';
+  }
+  if (animate==='keep') {span=0;aim(true)}
+  else {
+    loop=null;
+    if (inspect) {
+      const [m,names]=parts[inspect].demo;
+      RI=m===null?[0,1,2]:[m];
+      loop={ticks:names.map(n=>messages[m??1].schedule.indexOf(n)),at:0,left:3};
+      RT=loop.ticks[calm.matches?loop.ticks.length-1:0];
+      begin_(true);
+    } else {RI=indices();RT=tick;begin_(animate)}
+    aim(true);
+  }
+  if (!raf) raf=requestAnimationFrame(frame);
+}
+function timeline() {
+  const width=140+34*(end()-begin()+1),height=36+34*keys.length;
+  let svg='';
+  keys.forEach((key,r)=>{
+    const y=34+r*34;
+    svg+=partGroup(key,rect(4,y,126,30,key===inspect?'var(--grid)':'var(--pane)')+text(67,y+20,parts[key].name));
+  });
+  for (let t=begin();t<=end();t++) {
+    const x=136+34*(t-begin());
+    svg+='<g data-tick="'+t+'"><g class="column">'+rect(x,2,32,height-4,t===tick?'var(--grid)':'transparent')+'</g>'+text(x+16,23,t-begin()+1);
+    keys.forEach((key,r)=>{
+      const here=present(key,t);
+      here.forEach((i,n)=>{
+        const y=34+r*34, w=30/here.length;
+        svg+='<g data-id="'+i+'" opacity="'+(t>tick?.42:1)+'">'+rect(x+1+n*w,y,w-1,30,colors[i],3)+
+          '<text x="'+(x+1+(n+.5)*w)+'" y="'+(y+19)+'" text-anchor="middle" style="fill:var(--paper);font-size:11px">'+(i+1)+'</text></g>';
+      });
+    });
+    svg+='</g>';
+  }
+  scene(width,height,svg);
+}
+function describe() {
+  const e=eventAt(selected), p=parts[inspect];
+  $('back').style.display=inspect?'inline-block':'none';
+  $('picture').hidden=!inspect;
+  if (p) $('picture').textContent='In the picture: '+p.picture;
+  const idle=!e && !inspect;
+  $('change').style.display=idle?'none':'';
+  $('more').hidden=idle;
+  $('codebox').replaceChildren();
+  if (idle) {
+    $('context').textContent='Idle';
+    $('title').textContent='No active messages';
+    $('desc').textContent='The next message has yet to arrive.';
+    return;
+  }
+  const ids=inspect?[inspect]:e.parts;
+  $('context').textContent=inspect?p.owner:messages[selected].id+' / '+ids.map(k=>parts[k].name).join(' + ');
+  $('title').textContent=p?p.name:e.title;
+  $('desc').textContent=p?p.why:e.text;
+  const field=(label,value)=>'<div><span class="tag">'+label+'</span><code>'+escapeText(value)+'</code></div>';
+  $('change').innerHTML=field('Input',p?p.input:e.before)+'<b>→</b>'+field('Output',p?p.output:e.after);
+  if (e && !inspect) {
+    const a=document.createElement('a'),pre=document.createElement('pre');
+    a.textContent=e.ref; a.href=model.sourceRoot+e.ref.replace(/:(\d+)-(\d+)$/,'#L$1-L$2'); a.target='_blank'; a.rel='noopener noreferrer';
+    pre.textContent=e.code; pre.tabIndex=0; $('codebox').append(a,pre);
+  }
+  $('detail').textContent=ids.map(k=>parts[k].notes).join(' ');
+  $('refs').replaceChildren();
+  for (const ref of new Set(ids.flatMap(k=>parts[k].refs))) {
+    const link=model.sourceRoot.startsWith('https://');
+    const el=document.createElement(link?'a':'code');
+    el.textContent=ref;
+    if (link) {
+      el.href=model.sourceRoot+ref.replace(/:(\d+)$/,'#L$1');
+      el.target='_blank'; el.rel='noopener noreferrer';
+    }
+    $('refs').append(el);
+  }
+}
+function draw(animate=false) {
+  if (!eventAt(selected)) selected=indices().find(i=>eventAt(i)) ?? 0;
+  const current=eventAt(selected);
+  for (const key of ['map','lanes']) $(key).setAttribute('aria-pressed',String(key===view));
+  $('many').innerHTML=[...messages.map((m,i)=>[i,m.id,m.tip]),[null,'All together','All three at once']].map(([i,name,tip])=>'<button data-solo="'+i+'" title="'+escapeText(tip)+'" aria-pressed="'+(solo===i)+'">'+escapeText(name)+'</button>').join('');
+  $('messages').innerHTML=indices().map(i=>'<button data-id="'+i+'" style="--c:'+colors[i]+'" aria-pressed="'+(!!current && i===selected)+'">'+(i+1)+' · '+escapeText(messages[i].id)+'</button>').join('');
+  $('state').textContent=inspect?'Inspecting':current?.title ?? 'Idle';
+  $('step').textContent=(tick-begin()+1)+' / '+(end()-begin()+1);
+  $('scrub').min=begin(); $('scrub').max=end(); $('scrub').value=tick;
+  $('prev').disabled=tick===begin(); $('next').disabled=tick===end();
+  $('hint').textContent=view==='map'?'Gold: Enqueue and waiting. Blue: Dequeue and work. Dark: Exit. Select a part to see it up close.':'Select a step. Faint cells show future steps.';
+  $('counts').textContent=indices().filter(i=>eventAt(i)).length+' active';
+  if (view==='map') map(animate); else {cancelAnimationFrame(raf);raf=0;timeline()}
+  $('again').hidden=$('camera').hidden=view!=='map';
+  const canvas=$('scene');
+  const target=view==='map'?null:canvas.querySelector('[data-tick="'+tick+'"]');
+  if (target) {
+    const bounds=target.getBoundingClientRect(), box=canvas.getBoundingClientRect();
+    if(bounds.right>box.right || bounds.left<box.left) canvas.scrollLeft+=bounds.left-box.left+(bounds.width-box.width)/2;
+  }
+  describe();
+  $('play').textContent=timer?'Ⅱ Pause':tick===end()?'↻ Replay':'▶ Play';
+}
+function stop() {
+  touched=true;
+  clearTimeout(timer);
+  timer=null;
+}
+function go(t,i=selected) {
+  stop();
+  inspect=null;
+  tick=Math.max(begin(),Math.min(t,end()));
+  selected=i;
+  draw(true);
+}
+function play() {
+  stop();
+  inspect=null;
+  if (tick<end()) timer=setTimeout(()=>{tick++;play()},(2600*Math.max(...indices().map(i=>eventAt(i)?.len||1))+700)/Number($('speed').value));
+  draw(true);
+}
+$('play').onclick=()=>{
+  if (timer) {stop();draw('keep');return}
+  if (tick===end()) {tick=begin();selected=indices().find(i=>startOf(i)===tick)}
+  play();
+};
+$('speed').onchange=()=>{if(timer)play()};
+$('prev').onclick=()=>go(tick-1);
+$('next').onclick=()=>go(tick+1);
+$('scrub').oninput=e=>{stop();inspect=null;tick=+e.target.value;draw()};
+$('again').onclick=()=>{stop();draw(true)};
+$('camera').onclick=()=>{follow=!follow;touched=true;$('camera').setAttribute('aria-pressed',String(follow));if (view==='map') {aim(true);if (!raf) raf=requestAnimationFrame(frame)}};
+$('many').onclick=e=>{
+  const b=e.target.closest('[data-solo]');
+  if (!b) return;
+  const next=b.dataset.solo==='null'?null:+b.dataset.solo;
+  if (next===solo) return;
+  // The same message keeps its step when the view of the others changes.
+  const keep=next===null || (solo===null && next===selected);
+  solo=next;
+  go(keep?tick:begin(),next??selected);
+  $('many').querySelector('[aria-pressed=true]').focus();
+};
+for (const b of document.querySelectorAll('.copy')) b.onclick=async()=>{
+  try { await navigator.clipboard.writeText($(b.dataset.copy).textContent); b.textContent='Copied'; }
+  catch { getSelection().selectAllChildren($(b.dataset.copy)); b.textContent='Selected. Press Ctrl+C'; }
+};
+for (const key of ['map','lanes']) $(key).onclick=()=>{view=key;draw()};
+$('messages').onclick=e=>{
+  const b=e.target.closest('[data-id]');
+  if (!b) return;
+  const i=+b.dataset.id;
+  go(Math.max(startOf(i),Math.min(endOf(i),tick)),i);
+};
+$('back').onclick=()=>{inspect=null;draw()};
+$('scene').onclick=e=>{
+  const part=e.target.closest('[data-part]'), col=e.target.closest('[data-tick]');
+  if (part) {stop();inspect=keys[+part.dataset.part];draw()}
+  if (col) go(+col.dataset.tick,+(e.target.closest('[data-id]')?.dataset.id??selected));
+};
+$('scene').onkeydown=e=>{
+  if (e.target.hasAttribute('data-part') && [' ','Enter'].includes(e.key)) {
+    e.preventDefault();
+    e.target.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+    $('back').focus();
+  }
+};
+$('many').hidden=messages.length===1;
+$('heading').textContent=document.title=model.title;
+$('intro').textContent=model.intro;
+$('revision').textContent=model.revision;
+draw();
+</script>
+</body>
+</html>
