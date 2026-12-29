@@ -23,6 +23,7 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -93,27 +94,7 @@ struct PipelineScratch final
 {
   // At 5 Hz this is 327,680 events/s for one target, about 3 ms per full tick.
   static constexpr std::size_t kMaxEventsPerTick = 65536;
-  static constexpr std::size_t kInflightCap = 8192;  // power of 2
-  static constexpr std::size_t kAliasCap = 4096;     // power of 2
-  static constexpr std::size_t kProbeLimit = 16;
   static constexpr std::size_t kTailPerStage = 4;
-
-  struct InflightEntry
-  {
-    std::uint64_t key_ = 0;
-    std::uint64_t enqueue_tsc_ = 0;
-    std::uint64_t dequeue_tsc_ = 0;
-    std::uint64_t last_tsc_ = 0;
-    bool used_ = false;
-  };
-
-  struct AliasEntry
-  {
-    std::uint64_t raw_id_ = 0;
-    std::uint64_t canon_id_ = 0;
-    std::uint32_t pid_ = 0;
-    bool used_ = false;
-  };
 
   struct StageAccum
   {
@@ -155,8 +136,6 @@ struct PipelineScratch final
     std::uint32_t tid_ = 0;
   };
 
-  std::array<InflightEntry, kInflightCap> inflight_{};
-  std::array<AliasEntry, kAliasCap> aliases_{};
   std::array<StageAccum, pipemon_shm::kMaxStages> stages_{};
   // A copy of the stage table: the producer can write the shared one while
   // the sampler uses it.
@@ -170,12 +149,36 @@ struct PipelineScratch final
   pipeline_wire::StageHistPacket hist_packet_{};
   pipeline_wire::TailSpansPacket tail_packet_{};
 
-  [[nodiscard]] static std::uint64_t MixKey(std::uint32_t p_pid,
-                                            std::uint16_t p_stage,
+  [[nodiscard]] static std::uint64_t SpanTotal(
+      const pipeline_wire::TailSpan& p_span) noexcept
+  {
+    return p_span.wait_ns_ + p_span.svc_ns_;
+  }
+};
+
+// A single producer session owns these tables. Aliases apply across stages,
+// while each stage can have a separate open span for the same message.
+class PipelineCorrelation final
+{
+ public:
+  static constexpr std::size_t kInflightCap = 8192;  // power of 2
+  static constexpr std::size_t kAliasCap = 4096;     // power of 2
+  static constexpr std::size_t kProbeLimit = 16;
+
+  struct InflightEntry
+  {
+    std::uint64_t msg_id_ = 0;
+    std::uint64_t enqueue_tsc_ = 0;
+    std::uint64_t dequeue_tsc_ = 0;
+    std::uint64_t last_tsc_ = 0;
+    std::uint16_t stage_id_ = 0;
+    bool used_ = false;
+  };
+
+  [[nodiscard]] static std::uint64_t MixKey(std::uint16_t p_stage,
                                             std::uint64_t p_msg_id) noexcept
   {
-    std::uint64_t hash = (static_cast<std::uint64_t>(p_pid) << 32) ^
-                         (static_cast<std::uint64_t>(p_stage) << 16) ^ p_msg_id;
+    std::uint64_t hash = (static_cast<std::uint64_t>(p_stage) << 16) ^ p_msg_id;
     hash ^= hash >> 33;
     hash *= 0xFF51AFD7ED558CCDULL;
     hash ^= hash >> 33;
@@ -186,12 +189,14 @@ struct PipelineScratch final
 
   // Looks at the whole probe window. An erased slot in the middle does not end
   // the search, so an erase needs no tombstone.
-  [[nodiscard]] InflightEntry* FindInflight(std::uint64_t p_key) noexcept
+  [[nodiscard]] InflightEntry* FindInflight(std::uint16_t p_stage,
+                                            std::uint64_t p_msg_id) noexcept
   {
+    const auto hash = MixKey(p_stage, p_msg_id);
     for (std::size_t step = 0; step < kProbeLimit; ++step)
     {
-      auto& slot = inflight_[(p_key + step) & (kInflightCap - 1u)];
-      if (slot.used_ && slot.key_ == p_key)
+      auto& slot = inflight_[(hash + step) & (kInflightCap - 1u)];
+      if (slot.used_ && slot.stage_id_ == p_stage && slot.msg_id_ == p_msg_id)
       {
         return &slot;
       }
@@ -199,20 +204,22 @@ struct PipelineScratch final
     return nullptr;
   }
 
-  [[nodiscard]] InflightEntry& UpsertInflight(std::uint64_t p_key,
+  [[nodiscard]] InflightEntry& UpsertInflight(std::uint16_t p_stage,
+                                              std::uint64_t p_msg_id,
                                               std::uint64_t p_tsc) noexcept
   {
-    if (auto* found = FindInflight(p_key))
+    if (auto* found = FindInflight(p_stage, p_msg_id))
     {
       found->last_tsc_ = p_tsc;
       return *found;
     }
     // Takes a free slot, or the oldest one: a message that never finished must
     // not hold its slot for ever.
+    const auto hash = MixKey(p_stage, p_msg_id);
     InflightEntry* target = nullptr;
     for (std::size_t step = 0; step < kProbeLimit; ++step)
     {
-      auto& slot = inflight_[(p_key + step) & (kInflightCap - 1u)];
+      auto& slot = inflight_[(hash + step) & (kInflightCap - 1u)];
       if (!slot.used_)
       {
         target = &slot;
@@ -223,14 +230,16 @@ struct PipelineScratch final
         target = &slot;
       }
     }
-    *target = InflightEntry{.key_ = p_key, .last_tsc_ = p_tsc, .used_ = true};
+    *target = InflightEntry{.msg_id_ = p_msg_id,
+                            .last_tsc_ = p_tsc,
+                            .stage_id_ = p_stage,
+                            .used_ = true};
     return *target;
   }
 
-  void PutAlias(std::uint32_t p_pid, std::uint64_t p_raw_id,
-                std::uint64_t p_canon_id) noexcept
+  void PutAlias(std::uint64_t p_raw_id, std::uint64_t p_canon_id) noexcept
   {
-    const std::uint64_t key = MixKey(p_pid, 0, p_raw_id);
+    const std::uint64_t key = MixKey(0, p_raw_id);
     // With a full window, raw IDs that follow each other replace different
     // slots.
     std::size_t index = (key + p_raw_id % kProbeLimit) & (kAliasCap - 1u);
@@ -238,22 +247,20 @@ struct PipelineScratch final
     {
       const std::size_t probe = (key + step) & (kAliasCap - 1u);
       const auto& slot = aliases_[probe];
-      if (!slot.used_ || (slot.pid_ == p_pid && slot.raw_id_ == p_raw_id))
+      if (!slot.used_ || slot.raw_id_ == p_raw_id)
       {
         index = probe;
         break;
       }
     }
-    aliases_[index] = AliasEntry{.raw_id_ = p_raw_id,
-                                 .canon_id_ = p_canon_id,
-                                 .pid_ = p_pid,
-                                 .used_ = true};
+    aliases_[index] =
+        AliasEntry{.raw_id_ = p_raw_id, .canon_id_ = p_canon_id, .used_ = true};
   }
 
   [[nodiscard]] std::uint64_t ResolveAlias(
-      std::uint32_t p_pid, std::uint64_t p_raw_id) const noexcept
+      std::uint64_t p_raw_id) const noexcept
   {
-    const std::uint64_t key = MixKey(p_pid, 0, p_raw_id);
+    const std::uint64_t key = MixKey(0, p_raw_id);
     for (std::size_t step = 0; step < kProbeLimit; ++step)
     {
       const auto& slot = aliases_[(key + step) & (kAliasCap - 1u)];
@@ -261,7 +268,7 @@ struct PipelineScratch final
       {
         return p_raw_id;  // Aliases are never erased, so the chain ends here.
       }
-      if (slot.pid_ == p_pid && slot.raw_id_ == p_raw_id)
+      if (slot.raw_id_ == p_raw_id)
       {
         return slot.canon_id_;
       }
@@ -269,15 +276,20 @@ struct PipelineScratch final
     return p_raw_id;
   }
 
-  [[nodiscard]] static std::uint64_t SpanTotal(
-      const pipeline_wire::TailSpan& p_span) noexcept
+ private:
+  struct AliasEntry
   {
-    return p_span.wait_ns_ + p_span.svc_ns_;
-  }
+    std::uint64_t raw_id_ = 0;
+    std::uint64_t canon_id_ = 0;
+    bool used_ = false;
+  };
+
+  std::array<InflightEntry, kInflightCap> inflight_{};
+  std::array<AliasEntry, kAliasCap> aliases_{};
 };
 
-// The attachment of one target to its shared-memory segment. All buffers are
-// in the shared PipelineScratch.
+// The attachment of one target to its shared-memory segment. Only temporary
+// per-tick storage is shared between targets.
 //
 // Trust: the producer can write the whole segment at any time. The layout is
 // checked once at attach and kept here, and each index into the segment uses
@@ -296,7 +308,13 @@ class PipelineTarget final
 
   void Reset() noexcept
   {
-    *this = PipelineTarget{};
+    mapping_.Reset();
+    correlation_.reset();
+    attached_pid_ = 0;
+    session_ = 0;
+    sequence_ = 0;
+    next_attach_try_ = {};
+    next_schema_send_ = {};
   }
 
   // Drains the segment of p_pid and sends TPIP datagrams through p_send. With
@@ -309,13 +327,13 @@ class PipelineTarget final
             TSend&& p_send) noexcept
   {
     const bool ended = p_pid == 0;
+    if (session_ != p_session || (!ended && attached_pid_ != p_pid))
+    {
+      Reset();
+    }
     if (ended && !mapping_.Valid())
     {
       return;
-    }
-    if (!ended && attached_pid_ != p_pid)
-    {
-      Reset();
     }
     if (!mapping_.Valid())
     {
@@ -328,6 +346,8 @@ class PipelineTarget final
       {
         return;
       }
+      session_ = p_session;
+      correlation_.emplace();
     }
 
     pipeline_wire::Header header{
@@ -541,23 +561,23 @@ class PipelineTarget final
     const auto kind = static_cast<EventKind>(p_event.kind_);
     if (kind == EventKind::Alias)
     {
-      Rename(p_scratch, p_event);
+      Rename(p_event);
       return;
     }
     auto& accum = p_scratch.stages_[p_event.stage_id_];
-    const auto msg_id = p_scratch.ResolveAlias(attached_pid_, p_event.msg_id_);
-    const auto key =
-        PipelineScratch::MixKey(attached_pid_, p_event.stage_id_, msg_id);
+    const auto msg_id = correlation_->ResolveAlias(p_event.msg_id_);
     if (kind == EventKind::Enqueue)
     {
-      auto& entry = p_scratch.UpsertInflight(key, p_event.tsc_);
+      auto& entry =
+          correlation_->UpsertInflight(p_event.stage_id_, msg_id, p_event.tsc_);
       entry.enqueue_tsc_ = p_event.tsc_;
       entry.dequeue_tsc_ = 0;
       accum.depth_peak_ = std::max(accum.depth_peak_, ++accum.depth_);
     }
     else if (kind == EventKind::Dequeue)
     {
-      auto& entry = p_scratch.UpsertInflight(key, p_event.tsc_);
+      auto& entry =
+          correlation_->UpsertInflight(p_event.stage_id_, msg_id, p_event.tsc_);
       entry.dequeue_tsc_ = p_event.tsc_;
       --accum.depth_;
       if (entry.enqueue_tsc_ != 0 && p_event.tsc_ >= entry.enqueue_tsc_)
@@ -571,7 +591,7 @@ class PipelineTarget final
     }
     else if (kind == EventKind::Exit || kind == EventKind::Drop)
     {
-      if (auto* entry = p_scratch.FindInflight(key))
+      if (auto* entry = correlation_->FindInflight(p_event.stage_id_, msg_id))
       {
         Finish(p_scratch, p_clock, p_event, *entry, msg_id, p_tid);
         entry->used_ = false;
@@ -580,29 +600,25 @@ class PipelineTarget final
   }
 
   // Moves an open message to its new ID.
-  void Rename(PipelineScratch& p_scratch,
-              const pipemon_shm::TraceEvent& p_event) noexcept
+  void Rename(const pipemon_shm::TraceEvent& p_event) noexcept
   {
-    p_scratch.PutAlias(attached_pid_, p_event.msg_id_, p_event.aux_id_);
-    auto* open = p_scratch.FindInflight(PipelineScratch::MixKey(
-        attached_pid_, p_event.stage_id_, p_event.msg_id_));
+    correlation_->PutAlias(p_event.msg_id_, p_event.aux_id_);
+    auto* open = correlation_->FindInflight(p_event.stage_id_, p_event.msg_id_);
     if (open == nullptr)
     {
       return;
     }
     const auto copy = *open;
     open->used_ = false;
-    auto& renamed = p_scratch.UpsertInflight(
-        PipelineScratch::MixKey(attached_pid_, p_event.stage_id_,
-                                p_event.aux_id_),
-        p_event.tsc_);
+    auto& renamed = correlation_->UpsertInflight(p_event.stage_id_,
+                                                 p_event.aux_id_, p_event.tsc_);
     renamed.enqueue_tsc_ = copy.enqueue_tsc_;
     renamed.dequeue_tsc_ = copy.dequeue_tsc_;
   }
 
   void Finish(PipelineScratch& p_scratch, const Clock& p_clock,
               const pipemon_shm::TraceEvent& p_event,
-              const PipelineScratch::InflightEntry& p_entry,
+              const PipelineCorrelation::InflightEntry& p_entry,
               std::uint64_t p_msg_id, std::uint32_t p_tid) noexcept
   {
     if (p_entry.dequeue_tsc_ == 0 || p_event.tsc_ < p_entry.dequeue_tsc_)
@@ -868,6 +884,9 @@ class PipelineTarget final
     drops_at_attach_ = RingDrops();
   }
 
+  // Reserve space at startup, but touch the table pages only on attachment.
+  std::optional<PipelineCorrelation> correlation_;
+  std::uint64_t session_ = 0;
   ShmMapping mapping_;
   pipemon_shm::ShmLayout layout_{};
   std::uint64_t tsc_hz_ = 0;
