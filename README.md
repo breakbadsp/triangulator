@@ -7,6 +7,7 @@
   <a href="#two-host-setup">Two hosts</a> ·
   <a href="#dashboard-tour">Tour</a> ·
   <a href="#how-it-works">Architecture</a> ·
+  <a href="#pipeline-monitoring">Pipeline</a> ·
   <a href="#time-travel">Replay</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#documentation">Docs</a> ·
@@ -260,6 +261,21 @@ tunnel, and a firewall rule for UDP port 9400.
 
 </details>
 
+## Pipeline monitoring
+
+<p align="center">
+  <a href="docs/pipeline-events.html">
+    <img src="docs/assets/pipeline-events.gif" alt="Animated walkthrough of pipemon.hpp events: target process queues and rings in /dev/shm, 200 ms sampler compaction, TPIP UDP envelopes, collector deltas and SQLite storage, and the dashboard Pipeline stall view." width="880">
+  </a>
+</p>
+
+Instrument a C++17/20/23 process with [`sdk/pipemon.hpp`](sdk/pipemon.hpp) and
+start the sampler with `--enable-pipeline` to trace per-stage queue waits, work
+durations, stalls, and tail spans. Open the
+[**interactive pipeline guide**](docs/pipeline-events.html) locally in any
+browser to step through the stage table, a stalled message, and a normal message
+with source excerpts, captured values, and a runnable demo.
+
 ## Time travel
 
 <p align="center">
@@ -485,7 +501,7 @@ recorded execution result.
 - [Measurement limits](docs/measurement-limits.md), [C++ standards](docs/cpp-coding-standards.md), [mutation testing](docs/mutation-testing.md), and [self-hosted CI runner](docs/self-hosted-runner.md).
 - [Sampler](sampler/README.md), [collector](collector/README.md), [pipeline SDK](sdk/README.md), [alerting](alerting/README.md), and [configuration](config/).
 - [Sampler performance optimisations](docs/sampler-performance-optimisations.md), [target impact](docs/target-impact.md), and [sampler capacity](docs/sampler-capacity.md).
-- [HTTP server animation](docs/dashboard-http-animation.html) and [wire format animation](docs/wire-format-overview.html).
+- [Pipeline events animation](docs/pipeline-events.html), [HTTP server animation](docs/dashboard-http-animation.html), and [wire format animation](docs/wire-format-overview.html).
 - [Bug lab](bug-lab/README.md), [long-running soak tests](scripts/soak/README.md), [manual QA](docs/manual-qa.md), [test cases](docs/qa/test-cases.md), and [planned work](TODO.md).
 
 [MIT license](LICENSE)
