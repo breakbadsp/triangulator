@@ -369,7 +369,10 @@ template <typename TCount>
 class PipelineMonitor final
 {
  public:
-  static constexpr std::size_t kPeakSlots = 15;  // 3 s at 5 Hz
+  static constexpr std::size_t kTickSlots = 15;       // 3 s at 5 Hz
+  static constexpr std::size_t kRateWindowSlots = 5;  // 1 s at 5 Hz
+  static constexpr std::size_t kMaxSeenThreads = 32;
+  static constexpr double kThreadActiveWindowSecs = 10.0;
   static constexpr std::size_t kLiveTailCap = 128;
 
   std::uint64_t bad_packets_ = 0;
@@ -380,6 +383,7 @@ class PipelineMonitor final
     session_ = 0;
     pid_ = 0;
     tsc_hz_ = 0;
+    session_start_s_ = 0.0;
     last_seen_ = 0;
     ring_drops_ = 0;
     pipeline_name_.Clear();
@@ -409,6 +413,10 @@ class PipelineMonitor final
     if (IsNewSession(p_packet.header_.session_))
     {
       Clear();
+    }
+    if (!has_data_)
+    {
+      session_start_s_ = p_now;
     }
     session_ = p_packet.header_.session_;
     pid_ = p_packet.header_.pid_;
@@ -477,6 +485,10 @@ class PipelineMonitor final
         p_packet.header_.monotonic_ns_ <= st.prev_monotonic_ns_)
     {
       return;  // A repeated or late datagram. Its counts would go in twice.
+    }
+    if (!has_data_)
+    {
+      session_start_s_ = p_now;
     }
     session_ = p_packet.header_.session_;
     pid_ = p_packet.header_.pid_;
@@ -559,18 +571,47 @@ class PipelineMonitor final
     st.little_l_ = st.rate_hz_ * (mean_wait_s + mean_svc_s);
     st.util_rho_ = st.rate_hz_ * mean_svc_s;
 
-    // 3-second sticky peak-hold ring.
+    // 3-second tick ring (drives sticky peaks, 1 s rolling rates, and 5 Hz
+    // live sparklines even when the browser polls at 1 Hz).
+    const double tick_ts =
+        p_packet.header_.wall_ns_ > 0
+            ? static_cast<double>(p_packet.header_.wall_ns_) / 1e9
+            : p_now;
+    const auto wait_p50 = pipeline_wire::PercentileFromBuckets(
+        p_packet.wait_buckets_, p_packet.wait_max_ns_, 50.0);
+    const auto wait_p99 = pipeline_wire::PercentileFromBuckets(
+        p_packet.wait_buckets_, p_packet.wait_max_ns_, 99.0);
     const auto wait_p999 = pipeline_wire::PercentileFromBuckets(
         p_packet.wait_buckets_, p_packet.wait_max_ns_, 99.9);
+    const auto svc_p50 = pipeline_wire::PercentileFromBuckets(
+        p_packet.svc_buckets_, p_packet.svc_max_ns_, 50.0);
+    const auto svc_p99 = pipeline_wire::PercentileFromBuckets(
+        p_packet.svc_buckets_, p_packet.svc_max_ns_, 99.0);
     const auto svc_p999 = pipeline_wire::PercentileFromBuckets(
         p_packet.svc_buckets_, p_packet.svc_max_ns_, 99.9);
-    st.peaks_[st.peak_cursor_] =
-        PeakSlot{.max_qdepth_ = p_packet.max_queue_depth_,
+    st.ticks_[st.tick_cursor_] =
+        TickSlot{.ts_ = tick_ts,
+                 .dt_s_ = dt_s,
+                 .rate_hz_ = st.rate_hz_,
+                 .queue_depth_ = p_packet.queue_depth_,
+                 .max_qdepth_ = p_packet.max_queue_depth_,
+                 .in_service_ = p_packet.in_service_,
+                 .exited_delta_ = ex_delta,
+                 .dropped_delta_ = drp_delta,
+                 .timed_ = tick_svc_count,
+                 .wait_p50_ns_ = wait_p50,
+                 .wait_p99_ns_ = wait_p99,
                  .wait_p999_ns_ = wait_p999,
+                 .svc_p50_ns_ = svc_p50,
+                 .svc_p99_ns_ = svc_p99,
                  .svc_p999_ns_ = svc_p999,
                  .max_svc_ns_ = p_packet.svc_max_ns_,
                  .breach_ = breaches > 0};
-    st.peak_cursor_ = (st.peak_cursor_ + 1u) % kPeakSlots;
+    st.tick_cursor_ = (st.tick_cursor_ + 1u) % kTickSlots;
+    if (st.tick_count_ < kTickSlots)
+    {
+      ++st.tick_count_;
+    }
 
     // An idle stage needs no row. A stage that holds a message and does not
     // move is not idle.
@@ -628,6 +669,12 @@ class PipelineMonitor final
     {
       Clear();
     }
+    if (!has_data_)
+    {
+      session_start_s_ = p_now;
+    }
+    const float rel_s =
+        static_cast<float>(std::max(0.0, p_now - session_start_s_));
     session_ = p_packet.header_.session_;
     pid_ = p_packet.header_.pid_;
     last_seen_ = p_now;
@@ -650,11 +697,19 @@ class PipelineMonitor final
       row.flags_ = span.flags_;
       if (span.stage_id_ < pipeline_wire::kMaxStages)
       {
-        const auto& st = stages_[span.stage_id_];
+        auto& st = stages_[span.stage_id_];
         row.stage_name_ = st.name_;
         if (st.sla_ns_ > 0 && span.svc_ns_ > st.sla_ns_)
         {
           row.flags_ |= kSpanOverSla;
+        }
+        // Skip tid 0: the SDK zeroes a ring's tid when a thread exits.
+        if (span.tid_ != 0)
+        {
+          const bool dropped =
+              (span.flags_ & static_cast<std::uint8_t>(
+                                 pipeline_wire::SpanFlags::Dropped)) != 0;
+          RecordStageThread(st, span.tid_, dropped, rel_s);
         }
       }
       row.msg_id_ = span.msg_id_;
@@ -688,6 +743,7 @@ class PipelineMonitor final
     {
       return JsonObject{{"available", false}};
     }
+    const double rel_now = std::max(0.0, p_now - session_start_s_);
     JsonArray stages_json;
     for (const auto& st : stages_)
     {
@@ -695,15 +751,137 @@ class PipelineMonitor final
       {
         continue;
       }
-      PeakSlot sticky{};
-      for (const auto& pk : st.peaks_)
+      TickSlot sticky{};
+      const std::size_t tick_start =
+          st.tick_count_ == kTickSlots ? st.tick_cursor_ : 0u;
+      const std::size_t rate_window_start =
+          st.tick_count_ > kRateWindowSlots ? st.tick_count_ - kRateWindowSlots
+                                            : 0u;
+      double sum_dt_s = 0.0;
+      std::uint64_t sum_exited = 0;
+      std::uint64_t sum_dropped = 0;
+      std::uint64_t sum_timed = 0;
+
+      JsonArray recent_ts;
+      JsonArray recent_rate;
+      JsonArray recent_qdepth;
+      JsonArray recent_max_qdepth;
+      JsonArray recent_in_service;
+      JsonArray recent_exited;
+      JsonArray recent_dropped;
+      JsonArray recent_timed;
+      JsonArray recent_wait_p50;
+      JsonArray recent_wait_p99;
+      JsonArray recent_svc_p50;
+      JsonArray recent_svc_p99;
+      JsonArray recent_svc_max;
+      recent_ts.reserve(st.tick_count_);
+      recent_rate.reserve(st.tick_count_);
+      recent_qdepth.reserve(st.tick_count_);
+      recent_max_qdepth.reserve(st.tick_count_);
+      recent_in_service.reserve(st.tick_count_);
+      recent_exited.reserve(st.tick_count_);
+      recent_dropped.reserve(st.tick_count_);
+      recent_timed.reserve(st.tick_count_);
+      recent_wait_p50.reserve(st.tick_count_);
+      recent_wait_p99.reserve(st.tick_count_);
+      recent_svc_p50.reserve(st.tick_count_);
+      recent_svc_p99.reserve(st.tick_count_);
+      recent_svc_max.reserve(st.tick_count_);
+
+      for (std::size_t i = 0; i < st.tick_count_; ++i)
       {
-        sticky.max_qdepth_ = std::max(sticky.max_qdepth_, pk.max_qdepth_);
-        sticky.wait_p999_ns_ = std::max(sticky.wait_p999_ns_, pk.wait_p999_ns_);
-        sticky.svc_p999_ns_ = std::max(sticky.svc_p999_ns_, pk.svc_p999_ns_);
-        sticky.max_svc_ns_ = std::max(sticky.max_svc_ns_, pk.max_svc_ns_);
-        sticky.breach_ = sticky.breach_ || pk.breach_;
+        const auto& tk = st.ticks_[(tick_start + i) % kTickSlots];
+        sticky.max_qdepth_ = std::max(sticky.max_qdepth_, tk.max_qdepth_);
+        sticky.wait_p999_ns_ = std::max(sticky.wait_p999_ns_, tk.wait_p999_ns_);
+        sticky.svc_p999_ns_ = std::max(sticky.svc_p999_ns_, tk.svc_p999_ns_);
+        sticky.max_svc_ns_ = std::max(sticky.max_svc_ns_, tk.max_svc_ns_);
+        sticky.breach_ = sticky.breach_ || tk.breach_;
+        if (i >= rate_window_start && tk.dt_s_ > 0.0)
+        {
+          sum_dt_s += tk.dt_s_;
+          sum_exited += tk.exited_delta_;
+          sum_dropped += tk.dropped_delta_;
+          sum_timed += tk.timed_;
+        }
+        recent_ts.emplace_back(tk.ts_);
+        recent_rate.emplace_back(tk.rate_hz_);
+        recent_qdepth.emplace_back(static_cast<std::int64_t>(tk.queue_depth_));
+        recent_max_qdepth.emplace_back(
+            static_cast<std::int64_t>(tk.max_qdepth_));
+        recent_in_service.emplace_back(
+            static_cast<std::int64_t>(tk.in_service_));
+        recent_exited.emplace_back(static_cast<std::int64_t>(tk.exited_delta_));
+        recent_dropped.emplace_back(
+            static_cast<std::int64_t>(tk.dropped_delta_));
+        recent_timed.emplace_back(static_cast<std::int64_t>(tk.timed_));
+        recent_wait_p50.emplace_back(
+            static_cast<std::int64_t>(tk.wait_p50_ns_));
+        recent_wait_p99.emplace_back(
+            static_cast<std::int64_t>(tk.wait_p99_ns_));
+        recent_svc_p50.emplace_back(static_cast<std::int64_t>(tk.svc_p50_ns_));
+        recent_svc_p99.emplace_back(static_cast<std::int64_t>(tk.svc_p99_ns_));
+        recent_svc_max.emplace_back(static_cast<std::int64_t>(tk.max_svc_ns_));
       }
+      const std::uint64_t done_1s = sum_exited + sum_dropped;
+      const double rate_1s_hz = sum_dt_s > 0.0
+                                    ? static_cast<double>(done_1s) / sum_dt_s
+                                    : st.rate_hz_;
+      const double drop_rate_1s_hz =
+          sum_dt_s > 0.0 ? static_cast<double>(sum_dropped) / sum_dt_s : 0.0;
+
+      // Active threads seen finishing tail spans for this stage (lower bound).
+      std::array<SeenThread, kMaxSeenThreads> active_threads{};
+      std::size_t active_count = 0;
+      for (std::size_t i = 0; i < st.thread_count_; ++i)
+      {
+        const auto& seen = st.threads_[i];
+        const double age =
+            std::max(0.0, rel_now - static_cast<double>(seen.last_s_));
+        if (age <= kThreadActiveWindowSecs)
+        {
+          active_threads[active_count++] = seen;
+        }
+      }
+      std::sort(
+          active_threads.begin(),
+          active_threads.begin() + static_cast<std::ptrdiff_t>(active_count),
+          [](const SeenThread& p_a, const SeenThread& p_b)
+          {
+            if (p_a.spans_ != p_b.spans_)
+            {
+              return p_a.spans_ > p_b.spans_;
+            }
+            return p_a.tid_ < p_b.tid_;
+          });
+      JsonArray threads_json;
+      threads_json.reserve(active_count);
+      for (std::size_t i = 0; i < active_count; ++i)
+      {
+        const auto& seen = active_threads[i];
+        const double age =
+            std::max(0.0, rel_now - static_cast<double>(seen.last_s_));
+        threads_json.emplace_back(
+            JsonObject{{"tid", static_cast<std::int64_t>(seen.tid_)},
+                       {"spans", static_cast<std::int64_t>(seen.spans_)},
+                       {"drops", static_cast<std::int64_t>(seen.drops_)},
+                       {"age_s", age}});
+      }
+
+      JsonObject recent_json{{"ts", std::move(recent_ts)},
+                             {"rate_hz", std::move(recent_rate)},
+                             {"queue_depth", std::move(recent_qdepth)},
+                             {"max_queue_depth", std::move(recent_max_qdepth)},
+                             {"in_service", std::move(recent_in_service)},
+                             {"exited_delta", std::move(recent_exited)},
+                             {"dropped_delta", std::move(recent_dropped)},
+                             {"timed", std::move(recent_timed)},
+                             {"wait_p50_ns", std::move(recent_wait_p50)},
+                             {"wait_p99_ns", std::move(recent_wait_p99)},
+                             {"svc_p50_ns", std::move(recent_svc_p50)},
+                             {"svc_p99_ns", std::move(recent_svc_p99)},
+                             {"svc_max_ns", std::move(recent_svc_max)}};
+
       stages_json.emplace_back(JsonObject{
           {"id", static_cast<std::int64_t>(st.stage_id_)},
           {"parent_id", static_cast<std::int64_t>(st.parent_id_)},
@@ -721,6 +899,10 @@ class PipelineMonitor final
            static_cast<std::int64_t>(sticky.max_qdepth_)},
           {"in_service", static_cast<std::int64_t>(st.in_service_)},
           {"rate_hz", st.rate_hz_},
+          {"rate_1s_hz", rate_1s_hz},
+          {"drop_rate_1s_hz", drop_rate_1s_hz},
+          {"timed_1s", static_cast<std::int64_t>(sum_timed)},
+          {"done_1s", static_cast<std::int64_t>(done_1s)},
           {"little_l", st.little_l_},
           {"util_rho", st.util_rho_},
           {"sla_breaches", static_cast<std::int64_t>(st.sla_breaches_total_)},
@@ -729,6 +911,8 @@ class PipelineMonitor final
            static_cast<std::int64_t>(sticky.wait_p999_ns_)},
           {"peak_3s_svc_p999_ns",
            static_cast<std::int64_t>(sticky.svc_p999_ns_)},
+          {"threads", std::move(threads_json)},
+          {"recent", std::move(recent_json)},
           {"wait",
            HistogramJson(st.wait_buckets_, st.wait_max_ns_, st.wait_sum_ns_)},
           {"svc",
@@ -751,7 +935,7 @@ class PipelineMonitor final
           {"ts", row.ts_},
           {"stage_id", static_cast<std::int64_t>(row.stage_id_)},
           {"stage_name", row.stage_name_.View()},
-          {"msg_id", static_cast<std::int64_t>(row.msg_id_)},
+          {"msg_id", std::to_string(row.msg_id_)},
           {"wait_ns", static_cast<std::int64_t>(row.wait_ns_)},
           {"svc_ns", static_cast<std::int64_t>(row.svc_ns_)},
           {"drop_reason", static_cast<std::int64_t>(row.drop_reason_)},
@@ -772,10 +956,30 @@ class PipelineMonitor final
   }
 
  private:
-  struct PeakSlot
+  struct SeenThread
   {
+    std::uint32_t tid_ = 0;
+    std::uint32_t spans_ = 0;
+    std::uint32_t drops_ = 0;
+    float last_s_ = 0.0f;
+  };
+
+  struct TickSlot
+  {
+    double ts_ = 0.0;
+    double dt_s_ = 0.0;
+    double rate_hz_ = 0.0;
+    std::uint64_t queue_depth_ = 0;
     std::uint64_t max_qdepth_ = 0;
+    std::uint64_t in_service_ = 0;
+    std::uint64_t exited_delta_ = 0;
+    std::uint64_t dropped_delta_ = 0;
+    std::uint64_t timed_ = 0;
+    std::uint64_t wait_p50_ns_ = 0;
+    std::uint64_t wait_p99_ns_ = 0;
     std::uint64_t wait_p999_ns_ = 0;
+    std::uint64_t svc_p50_ns_ = 0;
+    std::uint64_t svc_p99_ns_ = 0;
     std::uint64_t svc_p999_ns_ = 0;
     std::uint64_t max_svc_ns_ = 0;
     bool breach_ = false;
@@ -818,14 +1022,56 @@ class PipelineMonitor final
     PipelineTotals session_wait_buckets_{};
     PipelineTotals session_svc_buckets_{};
     PipelineStageRow pending_;
-    std::array<PeakSlot, kPeakSlots> peaks_{};
-    std::size_t peak_cursor_ = 0;
+    std::array<TickSlot, kTickSlots> ticks_{};
+    std::size_t tick_count_ = 0;
+    std::size_t tick_cursor_ = 0;
+    std::array<SeenThread, kMaxSeenThreads> threads_{};
+    std::uint8_t thread_count_ = 0;
   };
+
+  static void RecordStageThread(StageState& p_stage, std::uint32_t p_tid,
+                                bool p_dropped, float p_rel_s) noexcept
+  {
+    for (std::size_t i = 0; i < p_stage.thread_count_; ++i)
+    {
+      auto& seen = p_stage.threads_[i];
+      if (seen.tid_ == p_tid)
+      {
+        ++seen.spans_;
+        if (p_dropped)
+        {
+          ++seen.drops_;
+        }
+        seen.last_s_ = p_rel_s;
+        return;
+      }
+    }
+    const SeenThread entry{.tid_ = p_tid,
+                           .spans_ = 1,
+                           .drops_ = p_dropped ? 1u : 0u,
+                           .last_s_ = p_rel_s};
+    if (p_stage.thread_count_ < kMaxSeenThreads)
+    {
+      p_stage.threads_[p_stage.thread_count_++] = entry;
+      return;
+    }
+    // Evict the oldest seen thread so restarted threads replace dead ones.
+    std::size_t oldest = 0;
+    for (std::size_t i = 1; i < kMaxSeenThreads; ++i)
+    {
+      if (p_stage.threads_[i].last_s_ < p_stage.threads_[oldest].last_s_)
+      {
+        oldest = i;
+      }
+    }
+    p_stage.threads_[oldest] = entry;
+  }
 
   bool has_data_ = false;
   std::uint64_t session_ = 0;
   std::uint32_t pid_ = 0;
   std::uint64_t tsc_hz_ = 0;
+  double session_start_s_ = 0.0;
   double last_seen_ = 0;
   std::uint64_t ring_drops_ = 0;
   FixedText<pipeline_wire::kNameBytes> pipeline_name_;

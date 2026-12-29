@@ -1,5 +1,6 @@
 import { useContext, useState } from "react";
 import { formatNs } from "../api/pipeline";
+import type { Thread } from "../api/types";
 import { Help } from "../help/Help";
 import { GraphTime, type Interval } from "../hooks/graphTime";
 import {
@@ -7,11 +8,13 @@ import {
   type PipelineState,
   type PipelineView,
 } from "../hooks/usePipeline";
+import type { PipelineLiveState } from "../hooks/usePipelineLive";
 import { clock, duration } from "../lib/format";
 import { LEVEL_ICONS } from "../lib/findings";
 import { count, pipelineHeadline, worstStall } from "../lib/pipelineText";
 import { readPage } from "../page";
 import { PipelineLanes } from "./PipelineLanes";
+import { PipelineLivePanel } from "./PipelineLive";
 import { PipelineMoment } from "./PipelineMoment";
 import { PipelineNumbers } from "./PipelineNumbers";
 import "./pipeline.css";
@@ -137,13 +140,27 @@ export function Pipeline({
   available,
   context,
   state,
+  live,
+  osThreads = [],
+  onOpenThread,
+  samplerSilent = false,
+  ended = false,
+  now = 0,
 }: {
   readonly available: boolean;
   readonly context: string | null;
   readonly state: PipelineState;
+  readonly live?: PipelineLiveState;
+  readonly osThreads?: readonly Thread[];
+  readonly onOpenThread?: (thread: Thread) => void;
+  readonly samplerSilent?: boolean;
+  readonly ended?: boolean;
+  readonly now?: number;
 }) {
   const time = useContext(GraphTime);
   if (!available) return null;
+  const pausedRange =
+    time && (time.linked || time.recorded) ? (time.linked ?? time.range) : null;
   return (
     <section id="pipeline" className="block">
       <div className="section-head">
@@ -151,6 +168,24 @@ export function Pipeline({
           <h2>Pipeline</h2>
         </Help>
       </div>
+      {live && (
+        <PipelineLivePanel
+          state={live}
+          pausedRange={pausedRange}
+          onResumeLive={
+            time
+              ? () => {
+                  time.live();
+                }
+              : undefined
+          }
+          osThreads={osThreads}
+          onOpenThread={onOpenThread}
+          samplerSilent={samplerSilent}
+          ended={ended}
+          now={now}
+        />
+      )}
       {state.kind === "ready" && time ? (
         <Ready
           view={state.view}

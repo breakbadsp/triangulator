@@ -10,6 +10,8 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-171 | NOT_RUN | - | - | - |
+| QA-170 | NOT_RUN | - | - | - |
 | QA-169 | NOT_RUN | - | - | - |
 | QA-168 | NOT_RUN | - | - | - |
 | QA-167 | NOT_RUN | - | - | - |
@@ -1092,3 +1094,17 @@
 - Driver: judged
 - Test: Run the sampler with `process_names` set to two running processes and `critical_names` set to one of them. Read the sampler stderr.
 - Expected: The "monitoring PID" line of the critical process ends with ` critical=true`. The line of the other process has no `critical` text.
+
+## QA-170: Live pipeline monitor, inferred stage threads, and fan-out warnings
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Run an instrumented multi-thread target with queued stages, a fan-out sender stage with multiple threads, and authorization drops under `--enable-pipeline`. Open the target page in both themes. Click a sender thread chip, hover the recent slow spans list, and click a message ID in the list. Then trigger a same-`msg_id` fan-out burst so completions exceed timed spans.
+- Expected: The Live pipeline panel appears above the stall history, updates at ~1 Hz with 5 Hz rolling sparklines, groups consecutive single-thread stages, shows queue depth and 3 s peak marks between stages, and displays drop rates with drop reasons. Thread chips note they are a lower bound of threads seen finishing slowest spans; clicking a chip opens `ThreadDrawer` for that thread. Hovering pauses the span list, clicking a message ID filters to it, and the same-`msg_id` burst displays the "Only X% of completions timed" warning.
+
+## QA-171: Live pipeline pause on history zoom, stale/exit freeze, and hidden tab
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: On a live instrumented target, brush/zoom into a past window on the pipeline lanes, then click "Back to live". Hide the browser tab and inspect network activity, then return to the tab. Finally pause the sampler until stale, then stop the target process.
+- Expected: Zooming replaces the Live panel with a one-line "Live paused" bar and stops polling `/api/pipeline/live`; clicking "Back to live" resumes polling. Hiding the tab pauses `/api/pipeline/live` polling and unhiding resumes it. When stale or stopped, the Live panel freezes the last snapshot with a "No data for …" or "Stopped at …" status instead of mixing stale or empty data.
