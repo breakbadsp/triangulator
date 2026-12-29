@@ -14,6 +14,7 @@ import {
   buildLivePipelineModel,
   SPAN_FLAG_DROPPED,
   SPAN_FLAG_OVER_SLA,
+  spanKey,
   visibleThreads,
   type LiveStageNode,
   type StageTickSample,
@@ -392,7 +393,7 @@ function LiveSpanFeed({
           const osThread = osByTid.get(span.tid);
           return (
             <div
-              key={`${span.ts.toFixed(6)}|${String(span.stage_id)}|${span.msg_id}|${String(span.tid)}`}
+              key={spanKey(span)}
               className="pl-span-row"
               data-breach={overSla}
               data-dropped={dropped}
@@ -598,6 +599,7 @@ function LiveBody({
       )}
 
       <LiveSpanFeed
+        key={live.session}
         spans={model.spans}
         osByTid={osByTid}
         onOpenThread={onOpenThread}
@@ -627,8 +629,8 @@ export function PipelineLivePanel({
 }) {
   if (pausedRange) {
     return (
-      <div className="card pl-live-paused" role="status">
-        <span>
+      <div className="card pl-live-paused">
+        <span role="status">
           Live paused — viewing {clock(pausedRange.start)}–
           {clock(pausedRange.end)}
         </span>

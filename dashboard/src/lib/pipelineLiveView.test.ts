@@ -270,5 +270,34 @@ describe("pipelineLiveView", () => {
       },
     ]);
     expect(spans.map((s) => s.msg_id)).toEqual(["2", "1"]);
+
+    // Distinct same-tick spans sharing (stage_id, msg_id, tid) with different
+    // drop reasons or timings must both be preserved.
+    const sameTick = dedupeSpans([
+      {
+        ts: 100.2,
+        stage_id: 5,
+        stage_name: "sender",
+        msg_id: "0",
+        wait_ns: 100,
+        svc_ns: 200,
+        drop_reason: 401,
+        tid: 201,
+        flags: SPAN_FLAG_DROPPED,
+      },
+      {
+        ts: 100.2,
+        stage_id: 5,
+        stage_name: "sender",
+        msg_id: "0",
+        wait_ns: 100,
+        svc_ns: 350,
+        drop_reason: 403,
+        tid: 201,
+        flags: SPAN_FLAG_DROPPED,
+      },
+    ]);
+    expect(sameTick).toHaveLength(2);
+    expect(sameTick.map((s) => s.drop_reason).sort()).toEqual([401, 403]);
   });
 });

@@ -151,18 +151,18 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
       graphs.preset();
     } else graphs.preset(seconds);
   }
-  const pipelineEnded =
-    mode.kind === "final" ||
-    Boolean(view?.health.sampler_silent || view?.health.target_absent);
+  const pipelineStopped =
+    mode.kind === "final" || released || Boolean(view?.health.target_absent);
+  const pipelineEnded = pipelineStopped || Boolean(view?.health.sampler_silent);
   const pipeline = usePipeline(
     Boolean(view?.pipeline_available),
     graphs,
     pipelineEnded,
   );
-  const pipelineLive = usePipelineLive(
-    Boolean(view?.pipeline_available),
-    Boolean(graphs.linked || graphs.recorded || mode.kind === "final"),
-  );
+  const pipelineLive = usePipelineLive(Boolean(view?.pipeline_available), {
+    paused: Boolean(graphs.linked || graphs.recorded),
+    stopped: pipelineStopped,
+  });
   function findingAction(action: NonNullable<Finding["action"]>) {
     if (action.section) {
       document
@@ -314,9 +314,7 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
                 openThread(thread, session);
               }}
               samplerSilent={Boolean(view?.health.sampler_silent)}
-              ended={
-                mode.kind === "final" || Boolean(view?.health.target_absent)
-              }
+              ended={pipelineStopped}
               now={now}
             />
             <Threads

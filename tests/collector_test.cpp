@@ -4649,8 +4649,13 @@ void TestPipelineLiveThreadsAndRecent()
     Require(monitor.AcceptTailSpans(tail, p_at, out) == 1, "one span accepted");
   };
 
-  // tid 0 must be ignored.
+  // tid 0 must be ignored immediately (not merely evicted later).
   send_span(0, 1, false, kBase + 1.0);
+  Require(Field(Field(monitor.Snapshot(kBase + 1.1), "stages").AsArray()[0],
+                "threads")
+              .AsArray()
+              .empty(),
+          "tid 0 is never recorded");
   // tid 1000 is oldest and will be evicted by tid 1032.
   send_span(1000, 2, false, kBase + 1.0);
   // tid 1001 gets 2 spans (1 dropped) so it sorts first.
@@ -4664,6 +4669,8 @@ void TestPipelineLiveThreadsAndRecent()
   // 33rd unique tid (large >2^53 msg_id) evicts tid 1000.
   constexpr std::uint64_t kBigMsgId = (std::uint64_t{1} << 54) + 12345ULL;
   send_span(1032, kBigMsgId, false, kBase + 3.5);
+  // Sending tid 0 after overflow must not evict an active tid or appear.
+  send_span(0, kBigMsgId + 1, false, kBase + 3.6);
 
   const auto snap = monitor.Snapshot(kBase + 4.0);
   const auto& stages = Field(snap, "stages").AsArray();
@@ -4707,10 +4714,12 @@ void TestPipelineLiveThreadsAndRecent()
 
   // 64-bit msg_id > 2^53 preserved verbatim as string in tail_spans.
   const auto& tail_spans = Field(snap, "tail_spans").AsArray();
-  Require(
-      !tail_spans.empty() && Field(tail_spans.back(), "msg_id").AsString() ==
-                                 std::to_string(kBigMsgId),
-      "live tail span msg_id emitted as exact text");
+  Require(tail_spans.size() >= 2 &&
+              Field(tail_spans[tail_spans.size() - 2], "msg_id").AsString() ==
+                  std::to_string(kBigMsgId) &&
+              Field(tail_spans.back(), "msg_id").AsString() ==
+                  std::to_string(kBigMsgId + 1),
+          "live tail span msg_id emitted as exact text");
 
   // Advancing wall time past kThreadActiveWindowSecs hides stale threads
   // without mutating monitor state.

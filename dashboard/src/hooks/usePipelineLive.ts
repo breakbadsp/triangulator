@@ -22,22 +22,32 @@ export type PipelineLiveState =
       readonly series: ReadonlyMap<number, readonly StageTickSample[]>;
     };
 
+export interface PipelineLiveOptions {
+  /** Historical zoom/recording: never poll `/api/pipeline/live`. */
+  readonly paused?: boolean;
+  /** Target stopped/released/absent: freeze last snapshot (or fetch once if opening archived). */
+  readonly stopped?: boolean;
+}
+
 const LIVE_POLL_MS = 1000;
 
 /**
  * Polls `/api/pipeline/live` at 1 Hz (pausing while the tab is hidden) and
  * merges each stage's 5 Hz `recent` ticks into a 60-second sparkline buffer.
- * When `frozen` is true, polling stops and the last snapshot stays visible.
+ * Resets the sparkline buffer on session change, never polls while `paused`,
+ * and halts polling while `stopped` (fetching once if no snapshot exists yet).
  */
 export function usePipelineLive(
   enabled: boolean,
-  frozen = false,
+  options: PipelineLiveOptions = {},
 ): PipelineLiveState {
+  const paused = Boolean(options.paused);
+  const stopped = Boolean(options.stopped);
   const acc = useRef<{
     session: string;
     snapshot: PipelineLiveSnapshot | null;
   }>({ session: "", snapshot: null });
-  const active = enabled && !frozen;
+  const polling = enabled && !paused && !stopped;
 
   const load = useCallback(
     async (signal: AbortSignal): Promise<PipelineLiveSnapshot | null> => {
@@ -45,7 +55,10 @@ export function usePipelineLive(
         acc.current = { session: "", snapshot: null };
         return null;
       }
-      if (frozen) return acc.current.snapshot;
+      if (paused) return acc.current.snapshot;
+      if (stopped && acc.current.snapshot !== null) {
+        return acc.current.snapshot;
+      }
       const parsed = parsePipelineLive(
         await getJson<unknown>("/api/pipeline/live", signal),
       );
@@ -63,15 +76,19 @@ export function usePipelineLive(
       acc.current = { session: parsed.session, snapshot };
       return snapshot;
     },
-    [enabled, frozen],
+    [enabled, paused, stopped],
   );
 
-  const { data, error, refresh } = usePoll(load, active ? LIVE_POLL_MS : null, {
-    pauseWhenHidden: true,
-  });
+  const { data, error, refresh } = usePoll(
+    load,
+    polling ? LIVE_POLL_MS : null,
+    {
+      pauseWhenHidden: true,
+    },
+  );
 
   useEffect(() => {
-    if (!active) return;
+    if (!polling) return;
     const onVisible = () => {
       if (!document.hidden) refresh();
     };
@@ -79,7 +96,7 @@ export function usePipelineLive(
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [active, refresh]);
+  }, [polling, refresh]);
 
   if (!enabled) return { kind: "off" };
   if (data) {

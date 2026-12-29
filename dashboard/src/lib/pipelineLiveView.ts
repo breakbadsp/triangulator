@@ -97,7 +97,16 @@ export function mergeRecentSeries(
 }
 
 export function spanKey(span: PipelineLiveSpan): string {
-  return `${span.ts.toFixed(6)}|${String(span.stage_id)}|${span.msg_id}|${String(span.tid)}`;
+  return [
+    span.ts.toFixed(6),
+    String(span.stage_id),
+    span.msg_id,
+    String(span.tid),
+    String(span.wait_ns),
+    String(span.svc_ns),
+    String(span.drop_reason),
+    String(span.flags),
+  ].join("|");
 }
 
 /** Deduplicates spans and sorts newest-first. */
