@@ -655,9 +655,9 @@ const topics = {
   endpoint: {
     title: "Socket & counterparty",
     source:
-      "sock_diag socket list; collector fleet correlation and `[endpoints]` in collector.toml",
+      "sock_diag socket list, `/proc/PID/fd` & `/proc/PID/comm`; collector fleet correlation and `[endpoints]` in collector.toml",
     sourceDetail:
-      "Kind, state, and local and peer addresses come from sock_diag, as `ss -tuxan` lists them. The collector correlates TCP/UDP sockets against other live targets by reverse 4-tuple (scoping loopback addresses to the same host) or by matching a monitored TCP LISTEN socket, and applies optional `[endpoints]` labels from collector.toml.",
+      "Kind, state, and local and peer addresses come from sock_diag, as `ss -tuxanp` lists them. For same-host peers in the sampler's network namespace (TCP, UDP, and Unix sockets), the sampler matches the peer socket's inode through readable `/proc/PID/fd` links and reads `/proc/PID/comm` to report the local peer process name and PID. The collector correlates sockets against other live targets by reverse 4-tuple (scoping loopback addresses to the same host), monitored TCP LISTEN sockets, or same-host peer PID, and applies optional `[endpoints]` labels from collector.toml.",
   },
   sockdrops: {
     title: "Socket drops",

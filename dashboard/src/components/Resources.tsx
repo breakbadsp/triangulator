@@ -19,6 +19,7 @@ import { assessResources, hasCgroup, stall } from "../lib/assess/resources";
 import { wantsFold } from "../lib/findings";
 import { targetHref } from "../lib/fleet";
 import { ago, bytes, isNum, num, pct } from "../lib/format";
+import { processNameOf } from "../lib/target";
 import {
   GRAPH_THRESHOLDS,
   SEVERITY_LABELS,
@@ -101,6 +102,7 @@ export function Resources({
     r.pid === view?.health.pid
       ? r
       : null;
+  const processName = processNameOf(view);
   const observation = current && {
     r: current,
     points: points.filter((point) => point.pid === current.pid),
@@ -271,7 +273,7 @@ export function Resources({
               <Fold
                 name="netstack"
                 autoOpen={wantsFold(
-                  assessResources(observation.r, now),
+                  assessResources(observation.r, now, processName),
                   "resources",
                 )}
                 summary={<h3>Network stack drops &amp; errors</h3>}
@@ -288,6 +290,7 @@ export function Resources({
             busyOnly={busyOnly}
             onBusyOnly={setBusyOnly}
             selfHost={targetKey?.split("/")[0]}
+            processName={processName}
           />
         </div>
       )}
@@ -843,11 +846,13 @@ function FullestSockets({
   busyOnly,
   onBusyOnly,
   selfHost,
+  processName,
 }: {
   observation: ResourceReading;
   busyOnly: boolean;
   onBusyOnly: (busyOnly: boolean) => void;
   selfHost?: string;
+  processName?: string | null;
 }) {
   const { holding, handlers } = useHolding();
   const { r, now } = useHeld(observation, holding);
@@ -909,7 +914,7 @@ function FullestSockets({
             readout={readout ?? undefined}
           >
             {rows.map((item) => {
-              const c = socketCells(item);
+              const c = socketCells(item, processName);
               // A socket is one inode and descriptor of one process session.
               const id = `${String(r.session)}|${String(r.pid)}|${String(item.inode)}|${String(item.fd)}|${item.kind}`;
               const endpointBase =
@@ -920,8 +925,9 @@ function FullestSockets({
                     : (item.local ?? "");
               const peerNode = (() => {
                 const cp = c.counterparty;
-                if (!cp) return endpointBase;
-                if (cp.kind === "target") {
+                const proc = c.peerProcess;
+                if (!cp && !proc) return endpointBase;
+                if (cp?.kind === "target") {
                   const display =
                     selfHost && cp.host !== selfHost
                       ? `${cp.host}/${cp.id}`
@@ -958,21 +964,48 @@ function FullestSockets({
                 return (
                   <div className="peer-cell">
                     <div className="peer-identity">
-                      <span className="peer-label">{cp.label}</span>
+                      {cp?.kind === "label" && (
+                        <span className="peer-label">{cp.label}</span>
+                      )}
+                      {proc && (
+                        <>
+                          <span
+                            className="peer-process"
+                            title={`Local process ${proc.name} (PID ${String(proc.pid)})`}
+                          >
+                            {proc.name}
+                          </span>
+                          <span className="peer-tag">
+                            PID {String(proc.pid)}
+                          </span>
+                        </>
+                      )}
                     </div>
                     <small className="peer-addr">{endpointBase}</small>
                   </div>
                 );
               })();
+              const localSub =
+                item.listener && processName
+                  ? `listener · ${processName}`
+                  : item.listener
+                    ? "listener"
+                    : processName || null;
+              const localHint =
+                processName && isNum(r.pid)
+                  ? `${processName} (PID ${String(r.pid)})`
+                  : undefined;
               const cells: [string, ReactNode, string?, string?][] = [
                 [
                   c.label,
                   <>
                     <span>{c.label}</span>
-                    {item.listener && <small>listener</small>}
+                    {localSub && <small>{localSub}</small>}
                   </>,
+                  undefined,
+                  localHint,
                 ],
-                [c.peer, peerNode, "mono"],
+                [c.peer, peerNode, "mono", c.peerHint],
                 [c.recvQ, c.recvQ, "num"],
                 [
                   c.receiveBuffer?.text ?? "—",

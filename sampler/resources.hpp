@@ -160,6 +160,18 @@ class FullestSockets
     return Kept();
   }
 
+  // Mutable view of the sorted kept sockets for final per-socket annotation.
+  [[nodiscard]] std::span<resource_wire::Socket> MutableSorted()
+  {
+    std::ranges::sort(Kept(), Fuller);
+    return Kept();
+  }
+
+  [[nodiscard]] std::span<const resource_wire::Socket> KeptView() const noexcept
+  {
+    return std::span{sockets_}.first(size_);
+  }
+
   // Whether sockets were cut because more than kMaxSockets were added.
   [[nodiscard]] bool Truncated() const noexcept
   {
@@ -320,6 +332,14 @@ class ResourceProbe final
   // socket count exceeded its fixed buffer.
   static constexpr Nanoseconds kSocketOverflowBackoff =
       std::chrono::seconds{10};
+  // Bounds on local peer-process resolution (/proc/<pid>/fd -> comm).
+  static constexpr std::size_t kMaxPeerIndex = 8192;
+  static constexpr std::size_t kPeerCacheCapacity = 256;
+  static constexpr Nanoseconds kPeerCacheTtl = std::chrono::seconds{10};
+  static constexpr Nanoseconds kPeerScanCooldown = std::chrono::seconds{1};
+  static constexpr std::size_t kMaxPeerScanProcs = 1024;
+  static constexpr std::size_t kMaxPeerScanLinks = 8192;
+  static constexpr std::size_t kMaxPeerScanLinksPerProc = 1024;
   // Per-family socket cache capacities reserved once at startup (8,192
   // sockets, ~1.25 MiB total across the single shared ResourceProbe).
   static constexpr std::array<std::size_t, 5> kSocketCacheCapacities{
@@ -341,6 +361,8 @@ class ResourceProbe final
       : diag_buffer_(kDiagBufferSize)
   {
     socket_fds_.reserve(kMaxDescriptorLinks);
+    peer_index_.reserve(kMaxPeerIndex);
+    unix_peers_.reserve(kMaxDescriptorLinks);
     for (std::size_t index = 0; index < socket_cache_.size(); ++index)
     {
       socket_cache_[index].capacity_ = p_socket_cache_capacities[index];
@@ -368,6 +390,8 @@ class ResourceProbe final
       family.overflowed_ = false;
       family.overflowed_at_ = Nanoseconds{0};
     }
+    peer_inode_cache_ = {};
+    has_peer_scan_ = false;
   }
 
   [[nodiscard]] std::uint64_t SocketDiagDumps() const noexcept
@@ -412,7 +436,7 @@ class ResourceProbe final
     }
     else
     {
-      ReadSockets(same_namespace, p_options, sample);
+      ReadSockets(p_pid, same_namespace, p_options, sample);
       ReadSocketLimits(sample);
     }
     ReadNamespaceCounters(p_pid, sample);
@@ -437,15 +461,100 @@ class ResourceProbe final
 
   static constexpr std::size_t kFirstTcpFamily = 3;
 
+  struct CachedSocket
+  {
+    resource_wire::Socket socket_{};
+    std::uint64_t peer_inode_ = 0;
+  };
+
   struct SocketFamilyCache
   {
-    std::vector<resource_wire::Socket> sockets_;
+    std::vector<CachedSocket> sockets_;
     Nanoseconds captured_at_{0};
     std::size_t capacity_ = 0;
     bool valid_ = false;
     bool overflowed_ = false;
     Nanoseconds overflowed_at_{0};
   };
+
+  struct PeerInodeEntry
+  {
+    std::uint64_t inode_ = 0;
+    std::uint32_t pid_ = 0;  // 0 = negative entry (unreadable or absent)
+    std::array<char, 16> comm_{};
+    Nanoseconds cached_at_{0};
+    bool valid_ = false;
+  };
+
+  struct NormalizedIp
+  {
+    bool ipv6_ = false;
+    std::array<std::uint8_t, 16> bytes_{};
+
+    friend bool operator==(const NormalizedIp&, const NormalizedIp&) = default;
+  };
+
+  [[nodiscard]] static NormalizedIp NormalizeSocketAddress(
+      resource_wire::SocketKind p_kind,
+      const std::array<std::uint8_t, 16>& p_address) noexcept
+  {
+    NormalizedIp result;
+    const bool ipv6 = p_kind == resource_wire::SocketKind::Tcp6 ||
+                      p_kind == resource_wire::SocketKind::Udp6;
+    constexpr std::array<std::uint8_t, 12> kMapped{0, 0, 0, 0, 0,    0,
+                                                   0, 0, 0, 0, 0xff, 0xff};
+    const bool mapped =
+        ipv6 && std::equal(kMapped.begin(), kMapped.end(), p_address.begin());
+    if (!ipv6 || mapped)
+    {
+      result.ipv6_ = false;
+      const std::size_t offset = mapped ? 12 : 0;
+      for (std::size_t index = 0; index < 4; ++index)
+      {
+        result.bytes_[index] = p_address[offset + index];
+      }
+      return result;
+    }
+    result.ipv6_ = true;
+    result.bytes_ = p_address;
+    return result;
+  }
+
+  [[nodiscard]] static bool IsLoopbackIp(const NormalizedIp& p_ip) noexcept
+  {
+    if (!p_ip.ipv6_)
+    {
+      return p_ip.bytes_[0] == 127;
+    }
+    constexpr std::array<std::uint8_t, 16> kIpv6Loopback{
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    return p_ip.bytes_ == kIpv6Loopback;
+  }
+
+  [[nodiscard]] static bool IsUnspecifiedIp(const NormalizedIp& p_ip) noexcept
+  {
+    const std::size_t length = p_ip.ipv6_ ? 16 : 4;
+    for (std::size_t index = 0; index < length; ++index)
+    {
+      if (p_ip.bytes_[index] != 0)
+      {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] static bool IsTcpKind(resource_wire::SocketKind p_kind) noexcept
+  {
+    return p_kind == resource_wire::SocketKind::Tcp4 ||
+           p_kind == resource_wire::SocketKind::Tcp6;
+  }
+
+  [[nodiscard]] static std::string_view CommView(
+      const std::array<char, 16>& p_comm) noexcept
+  {
+    return {p_comm.data(), ::strnlen(p_comm.data(), p_comm.size())};
+  }
 
   // Contents of p_path, valid until the next read, or nullopt.
   [[nodiscard]] std::optional<std::string_view> Read(const char* p_path)
@@ -781,8 +890,458 @@ class ResourceProbe final
     return hash;
   }
 
-  void FinishSockets(resource_wire::SummaryValues& p_totals,
-                     std::uint64_t p_matched,
+  void RecordPeerSummary(const InetPeerSummary& p_summary) noexcept
+  {
+    if (peer_index_.size() < kMaxPeerIndex)
+    {
+      peer_index_.push_back(p_summary);
+    }
+  }
+
+  void RecordUnixPeer(std::uint64_t p_inode,
+                      std::uint64_t p_peer_inode) noexcept
+  {
+    if (p_peer_inode != 0 && unix_peers_.size() < kMaxDescriptorLinks)
+    {
+      unix_peers_.push_back({p_inode, p_peer_inode});
+    }
+  }
+
+  // Finds the peer socket's inode in the same network namespace using the
+  // sockets already dumped by sock_diag (UNIX_DIAG_PEER for AF_UNIX, reverse
+  // 4-tuple or TCP LISTEN fallback for TCP/UDP). Returns 0 if no local peer.
+  [[nodiscard]] std::uint64_t FindPeerInode(
+      const resource_wire::Socket& p_socket, bool p_use_cache) const noexcept
+  {
+    if (p_socket.state_ == std::to_underlying(SocketState::Listen))
+    {
+      return 0;
+    }
+    if (resource_wire::IsUnix(p_socket.kind_))
+    {
+      for (const auto& [inode, peer_inode] : unix_peers_)
+      {
+        if (inode == p_socket.inode_)
+        {
+          return peer_inode;
+        }
+      }
+      return 0;
+    }
+    if (p_socket.remote_port_ == 0)
+    {
+      return 0;
+    }
+    const bool tcp = IsTcpKind(p_socket.kind_);
+    const auto local_ip =
+        NormalizeSocketAddress(p_socket.kind_, p_socket.local_address_);
+    const auto remote_ip =
+        NormalizeSocketAddress(p_socket.kind_, p_socket.remote_address_);
+    const bool local_dest = IsLoopbackIp(remote_ip) || remote_ip == local_ip;
+    std::uint64_t exact_match = 0;
+    std::uint64_t best_listener = 0;
+    int best_rank = 0;
+    const auto inspect = [&](resource_wire::SocketKind p_kind,
+                             std::uint8_t p_state, std::uint64_t p_inode,
+                             const std::array<std::uint8_t, 16>& p_local_addr,
+                             std::uint16_t p_local_port,
+                             const std::array<std::uint8_t, 16>& p_remote_addr,
+                             std::uint16_t p_remote_port) noexcept
+    {
+      if (exact_match != 0 || p_inode == 0 || resource_wire::IsUnix(p_kind) ||
+          IsTcpKind(p_kind) != tcp)
+      {
+        return;
+      }
+      if (p_state != std::to_underlying(SocketState::Listen))
+      {
+        if (p_inode == p_socket.inode_ ||
+            p_local_port != p_socket.remote_port_ ||
+            p_remote_port != p_socket.local_port_)
+        {
+          return;
+        }
+        if (NormalizeSocketAddress(p_kind, p_local_addr) == remote_ip &&
+            NormalizeSocketAddress(p_kind, p_remote_addr) == local_ip)
+        {
+          exact_match = p_inode;
+        }
+        return;
+      }
+      if (!tcp || p_local_port != p_socket.remote_port_)
+      {
+        return;
+      }
+      const auto cand_ip = NormalizeSocketAddress(p_kind, p_local_addr);
+      int rank = 0;
+      if (!IsUnspecifiedIp(cand_ip))
+      {
+        if (cand_ip == remote_ip)
+        {
+          rank = 2;
+        }
+      }
+      else if ((cand_ip.ipv6_ || !remote_ip.ipv6_) && local_dest)
+      {
+        rank = 1;
+      }
+      if (rank > best_rank)
+      {
+        best_rank = rank;
+        best_listener = p_inode;
+      }
+    };
+    if (p_use_cache)
+    {
+      for (std::size_t family = 1; family < socket_cache_.size(); ++family)
+      {
+        if (!socket_cache_[family].valid_)
+        {
+          continue;
+        }
+        for (const auto& entry : socket_cache_[family].sockets_)
+        {
+          const auto& s = entry.socket_;
+          inspect(s.kind_, s.state_, s.inode_, s.local_address_, s.local_port_,
+                  s.remote_address_, s.remote_port_);
+          if (exact_match != 0)
+          {
+            return exact_match;
+          }
+        }
+      }
+    }
+    for (const auto& s : peer_index_)
+    {
+      inspect(s.kind_, s.state_, s.inode_, s.local_address_, s.local_port_,
+              s.remote_address_, s.remote_port_);
+      if (exact_match != 0)
+      {
+        return exact_match;
+      }
+    }
+    return best_listener;
+  }
+
+  // Whether an already-matched IPv4 socket connecting to a same-host address
+  // still lacks a peer and could match a dual-stack IPv6 peer in p_family.
+  [[nodiscard]] bool NeedsDualStackPeer(std::size_t p_family_index,
+                                        bool p_use_cache) const noexcept
+  {
+    if (p_family_index != 2 && p_family_index != 4)
+    {
+      return false;
+    }
+    const auto v4_kind = p_family_index == 2 ? resource_wire::SocketKind::Udp4
+                                             : resource_wire::SocketKind::Tcp4;
+    for (const auto& socket : fullest_.KeptView())
+    {
+      if (socket.kind_ != v4_kind ||
+          socket.state_ == std::to_underlying(SocketState::Listen) ||
+          socket.remote_port_ == 0)
+      {
+        continue;
+      }
+      const auto local_ip =
+          NormalizeSocketAddress(socket.kind_, socket.local_address_);
+      const auto remote_ip =
+          NormalizeSocketAddress(socket.kind_, socket.remote_address_);
+      if ((IsLoopbackIp(remote_ip) || remote_ip == local_ip) &&
+          FindPeerInode(socket, p_use_cache) == 0)
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] static std::optional<std::array<char, 16>> ReadProcessComm(
+      int p_pid)
+  {
+    std::array<char, 64> text_buffer;
+    const auto text = ReadAtStart(
+        OpenReadonly(FixedString{"/proc/{}/comm", p_pid}.CStr()), text_buffer);
+    if (!text)
+    {
+      return std::nullopt;
+    }
+    std::string_view name = *text;
+    if (name.ends_with('\n'))
+    {
+      name.remove_suffix(1);
+    }
+    if (name.empty())
+    {
+      return std::nullopt;
+    }
+    std::array<char, 16> comm{};
+    const auto length = std::min(name.size(), comm.size() - 1);
+    std::memcpy(comm.data(), name.data(), length);
+    return comm;
+  }
+
+  [[nodiscard]] const PeerInodeEntry* LookupPeerCache(
+      std::uint64_t p_inode, Nanoseconds p_now) const noexcept
+  {
+    for (const auto& entry : peer_inode_cache_)
+    {
+      if (entry.valid_ && entry.inode_ == p_inode &&
+          p_now >= entry.cached_at_ &&
+          p_now - entry.cached_at_ <= kPeerCacheTtl)
+      {
+        return &entry;
+      }
+    }
+    return nullptr;
+  }
+
+  void StorePeerCache(std::uint64_t p_inode, std::uint32_t p_pid,
+                      const std::array<char, 16>& p_comm,
+                      Nanoseconds p_now) noexcept
+  {
+    PeerInodeEntry* slot = nullptr;
+    bool slot_reusable = false;
+    for (auto& entry : peer_inode_cache_)
+    {
+      if (entry.valid_ && entry.inode_ == p_inode)
+      {
+        slot = &entry;
+        break;
+      }
+      const bool reusable = !entry.valid_ || p_now < entry.cached_at_ ||
+                            p_now - entry.cached_at_ > kPeerCacheTtl;
+      if (reusable)
+      {
+        if (!slot_reusable)
+        {
+          slot = &entry;
+          slot_reusable = true;
+        }
+      }
+      else if (!slot_reusable &&
+               (slot == nullptr || entry.cached_at_ < slot->cached_at_))
+      {
+        slot = &entry;
+      }
+    }
+    if (slot != nullptr)
+    {
+      slot->inode_ = p_inode;
+      slot->pid_ = p_pid;
+      slot->comm_ = p_comm;
+      slot->cached_at_ = p_now;
+      slot->valid_ = true;
+    }
+  }
+
+  // Bounded /proc/<pid>/fd scan for at most kMaxSockets unresolved peer
+  // inodes. Stops as soon as every wanted inode is found. Allocates nothing.
+  void ScanProcForPeerInodes(int p_self_pid, Nanoseconds p_now,
+                             std::span<const std::uint64_t> p_wanted)
+  {
+    Directory proc_dir{"/proc"};
+    if (!proc_dir)
+    {
+      return;
+    }
+    std::array<bool, resource_wire::kMaxSockets> resolved{};
+    std::size_t resolved_count = 0;
+    std::size_t procs_scanned = 0;
+    std::size_t links_scanned = 0;
+    bool truncated = false;
+    std::array<char, 64> link;
+    for (;;)
+    {
+      const auto next_proc = proc_dir.Next();
+      if (!next_proc || !*next_proc)
+      {
+        break;
+      }
+      const auto pid = ParseNumber<int>(**next_proc);
+      if (!pid || *pid <= 0 || *pid == p_self_pid)
+      {
+        continue;
+      }
+      if (++procs_scanned > kMaxPeerScanProcs)
+      {
+        truncated = true;
+        break;
+      }
+      Directory fd_dir{FixedString{"/proc/{}/fd", *pid}.CStr()};
+      if (!fd_dir)
+      {
+        continue;
+      }
+      std::optional<std::array<char, 16>> pid_comm;
+      std::size_t proc_links = 0;
+      for (;;)
+      {
+        const auto next_fd = fd_dir.Next();
+        if (!next_fd || !*next_fd)
+        {
+          break;
+        }
+        if (!ParseNumber<std::uint32_t>(**next_fd))
+        {
+          continue;
+        }
+        if (++proc_links > kMaxPeerScanLinksPerProc)
+        {
+          truncated = true;
+          break;
+        }
+        if (++links_scanned > kMaxPeerScanLinks)
+        {
+          truncated = true;
+          break;
+        }
+        const auto length = ::readlinkat(fd_dir.Fd(), (*next_fd)->data(),
+                                         link.data(), link.size());
+        if (length <= 0)
+        {
+          if (errno == EACCES || errno == EPERM)
+          {
+            break;
+          }
+          continue;
+        }
+        const std::string_view target{link.data(),
+                                      static_cast<std::size_t>(length)};
+        if (!target.starts_with("socket:[") || !target.ends_with(']'))
+        {
+          continue;
+        }
+        const auto inode =
+            ParseNumber<std::uint64_t>(target.substr(8, target.size() - 9));
+        if (!inode)
+        {
+          continue;
+        }
+        const auto found = std::ranges::lower_bound(p_wanted, *inode);
+        if (found == p_wanted.end() || *found != *inode)
+        {
+          continue;
+        }
+        const auto idx = static_cast<std::size_t>(found - p_wanted.begin());
+        if (resolved[idx])
+        {
+          continue;
+        }
+        if (!pid_comm)
+        {
+          pid_comm = ReadProcessComm(*pid);
+          if (!pid_comm)
+          {
+            break;
+          }
+        }
+        StorePeerCache(*inode, static_cast<std::uint32_t>(*pid), *pid_comm,
+                       p_now);
+        resolved[idx] = true;
+        if (++resolved_count == p_wanted.size())
+        {
+          return;
+        }
+      }
+      if (links_scanned > kMaxPeerScanLinks)
+      {
+        break;
+      }
+    }
+    if (!truncated)
+    {
+      for (std::size_t idx = 0; idx < p_wanted.size(); ++idx)
+      {
+        if (!resolved[idx])
+        {
+          StorePeerCache(p_wanted[idx], 0, {}, p_now);
+        }
+      }
+    }
+  }
+
+  void ResolvePeerProcesses(int p_pid, bool p_use_cache, Nanoseconds p_now,
+                            std::span<resource_wire::Socket> p_sockets)
+  {
+    std::array<std::uint64_t, resource_wire::kMaxSockets> peer_inodes{};
+    std::array<std::uint64_t, resource_wire::kMaxSockets> wanted{};
+    std::size_t wanted_count = 0;
+    std::optional<std::array<char, 16>> self_comm;
+    bool self_comm_checked = false;
+
+    for (std::size_t index = 0; index < p_sockets.size(); ++index)
+    {
+      const auto peer_inode = FindPeerInode(p_sockets[index], p_use_cache);
+      peer_inodes[index] = peer_inode;
+      if (peer_inode == 0)
+      {
+        continue;
+      }
+      // Self-connection (peer socket owned by this target): no /proc scan.
+      if (std::ranges::binary_search(socket_fds_, peer_inode, {},
+                                     &SocketFd::inode_))
+      {
+        if (!self_comm_checked)
+        {
+          self_comm_checked = true;
+          self_comm = ReadProcessComm(p_pid);
+        }
+        if (self_comm)
+        {
+          p_sockets[index].SetPeerProcess(static_cast<std::uint32_t>(p_pid),
+                                          CommView(*self_comm));
+        }
+        continue;
+      }
+      if (const auto* cached = LookupPeerCache(peer_inode, p_now))
+      {
+        if (cached->pid_ != 0)
+        {
+          p_sockets[index].SetPeerProcess(cached->pid_,
+                                          CommView(cached->comm_));
+        }
+        continue;
+      }
+      wanted[wanted_count++] = peer_inode;
+    }
+
+    if (wanted_count == 0)
+    {
+      return;
+    }
+    const bool scan_allowed = !has_peer_scan_ || p_now < last_peer_scan_at_ ||
+                              p_now - last_peer_scan_at_ >= kPeerScanCooldown;
+    if (!scan_allowed)
+    {
+      return;
+    }
+    auto wanted_span = std::span{wanted}.first(wanted_count);
+    std::ranges::sort(wanted_span);
+    const auto dup = std::ranges::unique(wanted_span);
+    const auto unique_wanted = wanted_span.first(
+        static_cast<std::size_t>(dup.begin() - wanted_span.begin()));
+    has_peer_scan_ = true;
+    last_peer_scan_at_ = p_now;
+    ScanProcForPeerInodes(p_pid, p_now, unique_wanted);
+
+    for (std::size_t index = 0; index < p_sockets.size(); ++index)
+    {
+      if (peer_inodes[index] == 0 ||
+          resource_wire::HasFlag(p_sockets[index].flags_,
+                                 resource_wire::SocketFlags::PeerProcess))
+      {
+        continue;
+      }
+      if (const auto* cached = LookupPeerCache(peer_inodes[index], p_now);
+          cached != nullptr && cached->pid_ != 0)
+      {
+        p_sockets[index].SetPeerProcess(cached->pid_, CommView(cached->comm_));
+      }
+    }
+  }
+
+  void FinishSockets(int p_pid, resource_wire::SummaryValues& p_totals,
+                     std::uint64_t p_matched, bool p_use_cache,
                      const ResourceSampleOptions& p_options,
                      ResourceSample& p_sample)
   {
@@ -797,7 +1356,11 @@ class ResourceProbe final
         socket_fds_.size() -
         std::min<std::uint64_t>(socket_fds_.size(), p_matched);
     p_sample.summary_ = p_totals;
-    p_sample.sockets_ = fullest_.Sorted();
+    const auto kept = fullest_.MutableSorted();
+    const auto peer_now =
+        p_options.now_ > Nanoseconds{0} ? p_options.now_ : started_;
+    ResolvePeerProcesses(p_pid, p_use_cache, peer_now, kept);
+    p_sample.sockets_ = kept;
     if (fullest_.Truncated())
     {
       p_sample.flags_ = p_sample.flags_ | Flags::SocketsTruncated;
@@ -811,12 +1374,21 @@ class ResourceProbe final
     ++cache_hits_;
     for (auto& entry : socket_fds_)
     {
-      auto found = std::ranges::lower_bound(p_cache.sockets_, entry.inode_, {},
-                                            &resource_wire::Socket::inode_);
-      while (found != p_cache.sockets_.end() && found->inode_ == entry.inode_)
+      auto found =
+          std::ranges::lower_bound(p_cache.sockets_, entry.inode_, {},
+                                   [](const CachedSocket& p_cached) noexcept
+                                   {
+                                     return p_cached.socket_.inode_;
+                                   });
+      while (found != p_cache.sockets_.end() &&
+             found->socket_.inode_ == entry.inode_)
       {
         ++p_matched;
-        AddSocket(*found, entry, p_rates_usable, p_totals);
+        if (found->peer_inode_ != 0)
+        {
+          RecordUnixPeer(found->socket_.inode_, found->peer_inode_);
+        }
+        AddSocket(found->socket_, entry, p_rates_usable, p_totals);
         ++found;
       }
     }
@@ -887,11 +1459,25 @@ class ResourceProbe final
       overflowed = true;
       return target_hit;
     };
-    const auto keep = [&](const resource_wire::Socket& p_socket)
+    const auto keep_unix =
+        [&](const resource_wire::Socket& p_socket, std::uint64_t p_peer_inode)
     {
       if (populate_cache && !overflowed)
       {
-        cache.sockets_.push_back(p_socket);
+        cache.sockets_.push_back({p_socket, p_peer_inode});
+      }
+      if (target_entry != nullptr)
+      {
+        ++p_matched;
+        RecordUnixPeer(p_socket.inode_, p_peer_inode);
+        AddSocket(p_socket, *target_entry, rates_usable, p_totals);
+      }
+    };
+    const auto keep_inet = [&](const resource_wire::Socket& p_socket)
+    {
+      if (populate_cache && !overflowed)
+      {
+        cache.sockets_.push_back({p_socket, 0});
       }
       if (target_entry != nullptr)
       {
@@ -899,10 +1485,17 @@ class ResourceProbe final
         AddSocket(p_socket, *target_entry, rates_usable, p_totals);
       }
     };
+    const auto record_summary = [&](const InetPeerSummary& p_summary) noexcept
+    {
+      if (!populate_cache || overflowed)
+      {
+        RecordPeerSummary(p_summary);
+      }
+    };
     ++diag_dumps_;
     if (p_family_index == 0)
     {
-      if (auto dumped = diag_->DumpUnixFiltered(match_inode, keep);
+      if (auto dumped = diag_->DumpUnixFiltered(match_inode, keep_unix);
           !dumped && dumped.error() != ENOENT)
       {
         if (populate_cache)
@@ -916,9 +1509,10 @@ class ResourceProbe final
     else
     {
       const auto [family, protocol] = kInetFamilies[p_family_index - 1];
-      if (auto dumped = diag_->DumpInetFiltered(
-              static_cast<std::uint8_t>(family),
-              static_cast<std::uint8_t>(protocol), match_inode, keep);
+      if (auto dumped =
+              diag_->DumpInetFiltered(static_cast<std::uint8_t>(family),
+                                      static_cast<std::uint8_t>(protocol),
+                                      match_inode, keep_inet, record_summary);
           !dumped && dumped.error() != EAFNOSUPPORT && dumped.error() != ENOENT)
       {
         if (populate_cache)
@@ -933,6 +1527,28 @@ class ResourceProbe final
     {
       if (overflowed)
       {
+        // Keep the entries collected before overflow for local peer lookup
+        // in this sample before clearing the shared cache.
+        if (p_family_index > 0)
+        {
+          for (const auto& cached : cache.sockets_)
+          {
+            const auto& s = cached.socket_;
+            if (s.inode_ != 0 &&
+                (s.state_ == std::to_underlying(SocketState::Listen) ||
+                 (s.local_port_ != 0 && s.remote_port_ != 0)))
+            {
+              RecordPeerSummary(
+                  InetPeerSummary{.kind_ = s.kind_,
+                                  .state_ = s.state_,
+                                  .local_port_ = s.local_port_,
+                                  .remote_port_ = s.remote_port_,
+                                  .inode_ = s.inode_,
+                                  .local_address_ = s.local_address_,
+                                  .remote_address_ = s.remote_address_});
+            }
+          }
+        }
         cache.sockets_.clear();
         cache.valid_ = false;
         cache.overflowed_ = true;
@@ -948,7 +1564,11 @@ class ResourceProbe final
       }
       else
       {
-        std::ranges::sort(cache.sockets_, {}, &resource_wire::Socket::inode_);
+        std::ranges::sort(cache.sockets_, {},
+                          [](const CachedSocket& p_cached) noexcept
+                          {
+                            return p_cached.socket_.inode_;
+                          });
         cache.captured_at_ = dumped_at;
         cache.valid_ = true;
         cache.overflowed_ = false;
@@ -958,13 +1578,15 @@ class ResourceProbe final
   }
 
   // Dumps the families and keeps only the target's sockets.
-  void ReadSocketsDirect(const ResourceSampleOptions& p_options,
+  void ReadSocketsDirect(int p_pid, const ResourceSampleOptions& p_options,
                          ResourceSample& p_sample)
   {
     auto totals = p_sample.summary_;
     ClearSocketTotals(totals);
     std::uint64_t matched = 0;
     ClearMatches();
+    peer_index_.clear();
+    unix_peers_.clear();
     if (!EnsureDiag(p_sample))
     {
       return;
@@ -984,17 +1606,29 @@ class ResourceProbe final
       }
       return false;
     };
-    const auto keep = [&](const resource_wire::Socket& p_socket)
+    const auto keep_unix =
+        [&](const resource_wire::Socket& p_socket, std::uint64_t p_peer_inode)
+    {
+      ++matched;
+      RecordUnixPeer(p_socket.inode_, p_peer_inode);
+      AddSocket(p_socket, *matched_entry, rates_usable, totals);
+    };
+    const auto keep_inet = [&](const resource_wire::Socket& p_socket)
     {
       ++matched;
       AddSocket(p_socket, *matched_entry, rates_usable, totals);
     };
+    const auto record_summary = [&](const InetPeerSummary& p_summary) noexcept
+    {
+      RecordPeerSummary(p_summary);
+    };
     // Dump cheap families first (UNIX ~0.17 ms, UDP ~0.02 ms) before TCP4
     // and TCP6 (~1.2-1.7 ms each for the kernel ehash table walk). Once
     // every deduplicated socket inode of the target has been matched, skip
-    // the remaining families.
+    // the remaining families unless a local IPv4 socket needs a dual-stack
+    // IPv6 peer lookup.
     ++diag_dumps_;
-    if (auto dumped = diag_->DumpUnixFiltered(match_inode, keep);
+    if (auto dumped = diag_->DumpUnixFiltered(match_inode, keep_unix);
         !dumped && dumped.error() != ENOENT)
     {
       Fail(p_sample, "unix dump", dumped.error());
@@ -1005,17 +1639,39 @@ class ResourceProbe final
          {std::pair{AF_INET, IPPROTO_UDP}, std::pair{AF_INET6, IPPROTO_UDP},
           std::pair{AF_INET, IPPROTO_TCP}, std::pair{AF_INET6, IPPROTO_TCP}})
     {
+      ++family_index;
       if (matched >= socket_fds_.size())
       {
+        if (NeedsDualStackPeer(family_index, false))
+        {
+          ++diag_dumps_;
+          if (auto dumped = diag_->DumpInetFiltered(
+                  static_cast<std::uint8_t>(family),
+                  static_cast<std::uint8_t>(protocol),
+                  [](std::uint64_t) noexcept
+                  {
+                    return false;
+                  },
+                  [](const resource_wire::Socket&) noexcept
+                  {
+                  },
+                  record_summary);
+              !dumped && dumped.error() != EAFNOSUPPORT &&
+              dumped.error() != ENOENT)
+          {
+            Fail(p_sample, "inet dump", dumped.error());
+            return;
+          }
+        }
         break;
       }
-      ++family_index;
       rates_usable = NoteAge(family_index, p_options.now_ - DumpTime(p_options),
                              p_options);
       ++diag_dumps_;
-      if (auto dumped = diag_->DumpInetFiltered(
-              static_cast<std::uint8_t>(family),
-              static_cast<std::uint8_t>(protocol), match_inode, keep);
+      if (auto dumped =
+              diag_->DumpInetFiltered(static_cast<std::uint8_t>(family),
+                                      static_cast<std::uint8_t>(protocol),
+                                      match_inode, keep_inet, record_summary);
           !dumped)
       {
         // EAFNOSUPPORT/ENOENT: no IPv6 or no UDP diag module; nothing of
@@ -1027,10 +1683,10 @@ class ResourceProbe final
         }
       }
     }
-    FinishSockets(totals, matched, p_options, p_sample);
+    FinishSockets(p_pid, totals, matched, false, p_options, p_sample);
   }
 
-  void ReadSockets(std::optional<bool> p_same_namespace,
+  void ReadSockets(int p_pid, std::optional<bool> p_same_namespace,
                    const ResourceSampleOptions& p_options,
                    ResourceSample& p_sample)
   {
@@ -1051,7 +1707,7 @@ class ResourceProbe final
     const bool use_cache = p_options.share_sockets_ && p_same_namespace == true;
     if (!use_cache)
     {
-      ReadSocketsDirect(p_options, p_sample);
+      ReadSocketsDirect(p_pid, p_options, p_sample);
       return;
     }
     // Count into a copy, so a failed dump leaves the totals unavailable.
@@ -1060,10 +1716,21 @@ class ResourceProbe final
     std::uint64_t matched = 0;
     bool used_cached_family = false;
     ClearMatches();
+    peer_index_.clear();
+    unix_peers_.clear();
     for (std::size_t family = 0; family < socket_cache_.size(); ++family)
     {
       if (matched >= socket_fds_.size())
       {
+        if ((family == 2 || family == 4) && !socket_cache_[family].valid_ &&
+            NeedsDualStackPeer(family, true))
+        {
+          if (!DumpOrMatchFamily(family, p_options, p_sample, totals, matched,
+                                 used_cached_family))
+          {
+            return;
+          }
+        }
         break;
       }
       if (!DumpOrMatchFamily(family, p_options, p_sample, totals, matched,
@@ -1078,10 +1745,10 @@ class ResourceProbe final
     {
       // A socket that this target's last live dump did not already fail to
       // list: probably opened after the shared dump, so look now.
-      ReadSocketsDirect(p_options, p_sample);
+      ReadSocketsDirect(p_pid, p_options, p_sample);
       return;
     }
-    FinishSockets(totals, matched, p_options, p_sample);
+    FinishSockets(p_pid, totals, matched, true, p_options, p_sample);
   }
 
   void Fail(ResourceSample& p_sample, std::string_view p_step, int p_error)
@@ -1227,6 +1894,13 @@ class ResourceProbe final
   RateLimitedLogger logger_;
   // Sorted by inode. Capacity is reserved at startup and never exceeded.
   std::vector<SocketFd> socket_fds_;
+  // Namespace inet summaries and Unix peer inodes for local peer lookup.
+  // Capacities are reserved once at startup.
+  std::vector<InetPeerSummary> peer_index_;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> unix_peers_;
+  std::array<PeerInodeEntry, kPeerCacheCapacity> peer_inode_cache_{};
+  Nanoseconds last_peer_scan_at_{0};
+  bool has_peer_scan_ = false;
   FullestSockets fullest_;
   Nanoseconds started_{0};  // the sample's clock_ reading at its start
   std::array<std::optional<Nanoseconds>, 2> tcp_ages_{};  // this sample's

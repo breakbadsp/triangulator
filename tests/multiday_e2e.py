@@ -153,7 +153,7 @@ def pack_resource(
     wall_ns = time.time_ns() if wall_ns is None else wall_ns
     mono_ns = time.monotonic_ns() if mono_ns is None else mono_ns
     header = RESOURCE_HEADER.pack(
-        b"TRES", 1, RESOURCE_SUMMARY, 0, 1, session, sequence, len(SUMMARY_FIELDS),
+        b"TRES", 2, RESOURCE_SUMMARY, 0, 1, session, sequence, len(SUMMARY_FIELDS),
         mono_ns, wall_ns, 5000, pid, 5000, 0,
     )
     values = [UNAVAILABLE] * len(SUMMARY_FIELDS)

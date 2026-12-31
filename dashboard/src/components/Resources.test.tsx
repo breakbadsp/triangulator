@@ -426,6 +426,12 @@ test("fullest sockets link monitored counterparties, show endpoint labels, and r
                 tcp_ca_state: "Recovery",
                 tcp: { rtt_ms: 2.5, retrans: 1 },
               }),
+              socket(7, {
+                tx_queue: 300,
+                local: "127.0.0.1:41000",
+                remote: "127.0.0.1:6379",
+                peer_process: { pid: 4321, name: "redis-server" },
+              }),
             ],
             complete: true,
           },
@@ -452,6 +458,12 @@ test("fullest sockets link monitored counterparties, show endpoint labels, and r
   );
   expect(document.getElementById("resource-sockets")?.textContent).toContain(
     "10.0.0.5:5432",
+  );
+  expect(document.getElementById("resource-sockets")?.textContent).toContain(
+    "redis-server",
+  );
+  expect(document.getElementById("resource-sockets")?.textContent).toContain(
+    "PID 4321",
   );
   expect(document.getElementById("resource-sockets")?.textContent).toContain(
     "TCP congestion: Recovery (packet loss)",

@@ -40,23 +40,27 @@ def tick(session, pid=123, sequence=0, interval=200):
 
 RESOURCE_SOCKETS = 2
 ESTABLISHED = 1
-# resource_wire.hpp Socket, up to the ports and queues; the rest stays zero.
-SOCKET = struct.Struct("<BBHIQ16s16sHHII100x")
+PEER_PROCESS_FLAG = 16
+# resource_wire.hpp Socket (176 bytes): ports, queues, and optional peer_pid/peer_comm.
+SOCKET = struct.Struct("<BBHIQ16s16sHHII92xI16s4x")
 # process_wire.hpp Packet: the fields up to cap_effective, then the zeroed text.
 PROCESS = struct.Struct("<4sBBBBQQQQQIIIIIIQiB3x384s160s160s48s")
 
 
-def tcp_sample(session, pid, local, remote, sequence=0):
+def tcp_sample(session, pid, local, remote, sequence=0, peer_process=None):
     """The two datagrams of a resource sample with one TCP connection."""
     clocks = time.monotonic_ns(), time.time_ns()
 
     def header(kind, part, count):
-        return RESOURCE_HEADER.pack(b"TRES", 1, kind, part, 2, session, sequence, count,
+        return RESOURCE_HEADER.pack(b"TRES", 2, kind, part, 2, session, sequence, count,
                                     *clocks, 2000, pid, 1_000_000, 0)
 
     summary = struct.pack(f"<{len(SUMMARY_FIELDS)}Q", *[UNAVAILABLE] * len(SUMMARY_FIELDS))
-    row = SOCKET.pack(1, ESTABLISHED, 0, 5, 7000 + pid, socket.inet_aton(local[0]),
-                      socket.inet_aton(remote[0]), local[1], remote[1], 0, 0)
+    flags = PEER_PROCESS_FLAG if peer_process else 0
+    peer_pid, peer_comm = (peer_process[0], peer_process[1].encode()[:15]) if peer_process else (0, b"")
+    row = SOCKET.pack(1, ESTABLISHED, flags, 5, 7000 + pid, socket.inet_aton(local[0]),
+                      socket.inet_aton(remote[0]), local[1], remote[1], 0, 0,
+                      peer_pid, peer_comm)
     return (header(RESOURCE_SUMMARY, 0, len(SUMMARY_FIELDS)) + summary + bytes(128),
             header(RESOURCE_SOCKETS, 1, 1) + row)
 
@@ -716,7 +720,8 @@ class SocketPeerTests(CollectorCase):
         tick_all()
         for packet in (*tcp_sample(101, 123, orders, billing),
                        *tcp_sample(202, 456, billing, orders),
-                       *tcp_sample(303, 789, ("10.0.0.3", 41001), ("10.0.0.9", 5432)),
+                       *tcp_sample(303, 789, ("10.0.0.3", 41001), ("10.0.0.9", 5432),
+                                   peer_process=(9001, "postgres")),
                        process_info(202, 456, parent=123)):
             self.send(packet)
 
@@ -733,6 +738,8 @@ class SocketPeerTests(CollectorCase):
                                           "id": "billing", "pid": 456, "match": "connection"})
         self.assertEqual(peer("billing")["key"], "host-a/orders")
         self.assertEqual(peer("report"), {"kind": "label", "label": "orders-db"})
+        self.assertEqual(view("report")["resources"]["sockets"]["top"][0].get("peer_process"),
+                         {"pid": 9001, "name": "postgres"})
         self.wait_for(lambda: tick_all() or view("billing")["process"]["parent_target"])
         self.assertEqual(view("billing")["process"]["parent_target"],
                          {"key": "host-a/orders", "host": "host-a", "id": "orders", "pid": 123})

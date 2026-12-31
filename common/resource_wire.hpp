@@ -30,10 +30,10 @@
 namespace triangulator::resource_wire
 {
 
-inline constexpr std::uint8_t kVersion = 1;
+inline constexpr std::uint8_t kVersion = 2;
 inline constexpr std::size_t kHeaderSize = 64;
 inline constexpr std::size_t kCgroupSize = 128;
-inline constexpr std::size_t kSocketSize = 160;
+inline constexpr std::size_t kSocketSize = 176;
 inline constexpr std::size_t kSocketsPerPart = 6;
 inline constexpr std::size_t kMaxSockets = 24;
 inline constexpr std::size_t kMaxParts = 1 + kMaxSockets / kSocketsPerPart;
@@ -199,16 +199,17 @@ inline constexpr std::uint8_t kMaxSocketKind = 7;
   return p_kind >= SocketKind::UnixStream;
 }
 
-// Which optional parts of a socket row the kernel supplied.
+// Which optional parts of a socket row the kernel or sampler supplied.
 enum class SocketFlags : std::uint16_t
 {
   None = 0,
-  Memory = 1,      // rmem_alloc .. drops (SO_MEMINFO)
-  TcpInfo = 2,     // rtt .. last_data_sent_ms
-  TcpLimited = 4,  // busy, rwnd_limited and sndbuf_limited times (4.10+)
-  PeerWindow = 8   // peer_window (Linux 6.2+)
+  Memory = 1,       // rmem_alloc .. drops (SO_MEMINFO)
+  TcpInfo = 2,      // rtt .. last_data_sent_ms
+  TcpLimited = 4,   // busy, rwnd_limited and sndbuf_limited times (4.10+)
+  PeerWindow = 8,   // peer_window (Linux 6.2+)
+  PeerProcess = 16  // peer_pid and peer_comm (same-host peer process)
 };
-inline constexpr std::uint16_t kKnownSocketFlags = 15;
+inline constexpr std::uint16_t kKnownSocketFlags = 31;
 
 [[nodiscard]] constexpr bool HasFlag(std::uint16_t p_flags,
                                      SocketFlags p_flag) noexcept
@@ -259,7 +260,11 @@ struct Socket
   std::uint64_t busy_us_{};
   std::uint64_t rwnd_limited_us_{};
   std::uint64_t sndbuf_limited_us_{};
-  std::array<std::uint8_t, 8> reserved_end_{};  // zero
+  // Same-host process owning the peer socket (from sock_diag + /proc/PID/fd),
+  // set when SocketFlags::PeerProcess is present; zero otherwise.
+  std::uint32_t peer_pid_{};
+  std::array<char, 16> peer_comm_{};            // NUL-terminated
+  std::array<std::uint8_t, 4> reserved_end_{};  // zero
 
   using UnixPathBytes = std::array<char, 32>;
   using AddressPair = std::array<std::array<std::uint8_t, 16>, 2>;
@@ -274,6 +279,23 @@ struct Socket
     local_address_ = addresses[0];
     remote_address_ = addresses[1];
   }
+  void SetPeerProcess(std::uint32_t p_pid, std::string_view p_comm) noexcept
+  {
+    peer_comm_.fill('\0');
+    const auto length = std::min(p_comm.size(), peer_comm_.size() - 1);
+    if (p_pid != 0 && length > 0)
+    {
+      peer_pid_ = p_pid;
+      std::memcpy(peer_comm_.data(), p_comm.data(), length);
+      flags_ |= std::to_underlying(SocketFlags::PeerProcess);
+    }
+    else
+    {
+      peer_pid_ = 0;
+      flags_ &= static_cast<std::uint16_t>(
+          ~std::to_underlying(SocketFlags::PeerProcess));
+    }
+  }
 
   bool operator==(const Socket&) const = default;
 };
@@ -281,7 +303,9 @@ static_assert(wire::WireStruct<Socket> && sizeof(Socket) == kSocketSize);
 static_assert(offsetof(Socket, local_address_) == 16 &&
               offsetof(Socket, local_port_) == 48 &&
               offsetof(Socket, retransmits_) == 112 &&
-              offsetof(Socket, busy_us_) == 128);
+              offsetof(Socket, busy_us_) == 128 &&
+              offsetof(Socket, peer_pid_) == 152 &&
+              offsetof(Socket, peer_comm_) == 156);
 
 inline constexpr std::array<char, 4> kMagic{'T', 'R', 'E', 'S'};
 
@@ -457,10 +481,16 @@ struct Part
     const auto socket = wire::FromBytes<Socket>(
         p_data.subspan(kHeaderSize + row * kSocketSize));
     const auto kind = std::to_underlying(socket.kind_);
+    const bool has_peer = HasFlag(socket.flags_, SocketFlags::PeerProcess);
+    const bool valid_peer =
+        has_peer ? (socket.peer_pid_ != 0 && socket.peer_comm_[0] != '\0' &&
+                    socket.peer_comm_.back() == '\0')
+                 : (socket.peer_pid_ == 0 &&
+                    socket.peer_comm_ == decltype(socket.peer_comm_){});
     if (kind == 0 || kind > kMaxSocketKind ||
         (socket.flags_ & ~kKnownSocketFlags) != 0 ||
         socket.reserved_ != decltype(socket.reserved_){} ||
-        socket.reserved_end_ != decltype(socket.reserved_end_){})
+        socket.reserved_end_ != decltype(socket.reserved_end_){} || !valid_peer)
     {
       return std::unexpected("invalid socket row");
     }

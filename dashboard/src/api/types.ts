@@ -175,6 +175,10 @@ export type SocketCounterparty =
       kind: "label";
       label: string;
     };
+export interface SocketPeerProcess {
+  pid: number;
+  name: string;
+}
 export type TcpCaState = "Open" | "Disorder" | "CWR" | "Recovery" | "Loss";
 export interface ResourceSocket {
   fd?: number;
@@ -191,6 +195,7 @@ export interface ResourceSocket {
   local?: string;
   remote?: string | null;
   counterparty?: SocketCounterparty;
+  peer_process?: SocketPeerProcess;
   path?: string;
   rx_queue?: number;
   tx_queue: number;

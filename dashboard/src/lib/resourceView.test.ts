@@ -182,6 +182,29 @@ describe("resource views", () => {
     ).toHaveLength(1);
   });
 
+  it("uses local target and peer_process names in socket notes and cells", () => {
+    const localPeer = socket({
+      local: "127.0.0.1:41000",
+      remote: "127.0.0.1:6379",
+      peer_process: { pid: 4321, name: "redis-server" },
+      rx_fill_pct: 90,
+      tx_queue: 4096,
+      tx_fill_pct: 88,
+    });
+    const notes = socketNotes(localPeer, "orders-api");
+    expect(notes).toContainEqual([
+      "Receive buffer nearly full: orders-api is not reading fast enough",
+      "bad",
+    ]);
+    expect(notes).toContainEqual([
+      "Send buffer nearly full: redis-server or network is behind",
+      "bad",
+    ]);
+    const cells = socketCells(localPeer, "orders-api");
+    expect(cells.peer).toBe("127.0.0.1:41000 → redis-server (127.0.0.1:6379)");
+    expect(cells.peerHint).toBe("Local process redis-server (PID 4321)");
+  });
+
   it("builds process syscall and block I/O facts when extended rates exist", () => {
     expect(processIoFacts({ available: true, io: { read_bps: 100 } })).toEqual(
       [],

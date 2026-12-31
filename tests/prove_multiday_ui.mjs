@@ -134,7 +134,7 @@ function packResource(session, pid, seq, { rss = 64 * 1024 * 1024, vm = 128 * 10
   const fieldCount = 140;
   const buf = Buffer.alloc(64 + fieldCount * 8 + 128);
   buf.write("TRES", 0, "ascii");
-  buf.writeUInt8(1, 4);
+  buf.writeUInt8(2, 4);
   buf.writeUInt8(1, 5); // summary
   buf.writeUInt8(0, 6);
   buf.writeUInt8(1, 7);

@@ -149,6 +149,10 @@ tr.zero td {
   font-weight: 600;
   color: var(--ink);
 }
+.peer-process {
+  font-weight: 600;
+  color: var(--ink);
+}
 .peer-addr {
   color: var(--muted);
   font-size: 11.5px;

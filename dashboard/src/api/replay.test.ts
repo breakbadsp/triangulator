@@ -90,6 +90,24 @@ test.each([
     },
   ],
   [
+    "a malformed socket peer process",
+    {
+      resources: {
+        available: true,
+        sockets: {
+          top: [
+            {
+              kind: "tcp4",
+              state: "ESTAB",
+              listener: false,
+              peer_process: { pid: 0, name: "postgres" },
+            },
+          ],
+        },
+      },
+    },
+  ],
+  [
     "a malformed parent target",
     {
       process: {
@@ -172,6 +190,7 @@ test("a live reply accepts counterparty, TCP diagnostics, process security, and 
               local: "10.0.0.1:50001",
               remote: "10.0.0.5:5432",
               counterparty: { kind: "label", label: "orders-db" },
+              peer_process: { pid: 5678, name: "postgres" },
               tcp_ca_state: null,
               tcp: { busy_pct: null },
             },
@@ -184,5 +203,9 @@ test("a live reply accepts counterparty, TCP diagnostics, process security, and 
     "target",
   );
   expect(parsed.resources?.sockets?.top?.[0]?.tcp_ca_state).toBe("Recovery");
+  expect(parsed.resources?.sockets?.top?.[1]?.peer_process).toEqual({
+    pid: 5678,
+    name: "postgres",
+  });
   expect(parsed.process?.parent_target?.key).toBe("h/sup");
 });

@@ -233,10 +233,11 @@ const CA_STATE_NOTES: Readonly<Record<string, [string, string?]>> = {
   CWR: ["TCP congestion: CWR (window reduced)"],
   Disorder: ["TCP congestion: Disorder (out-of-order / SACK)"],
 };
-export function socketNotes(item: ResourceSocket) {
+export function socketNotes(item: ResourceSocket, processName?: string | null) {
   const notes: [string, string?][] = [],
     tcp = item.tcp || {},
-    peer = counterpartyName(item);
+    peer = counterpartyName(item),
+    app = processName || "the app";
   if (item.state === "SYN-SENT")
     notes.push([
       peer
@@ -253,7 +254,7 @@ export function socketNotes(item: ResourceSocket) {
   }
   if ((item.rx_fill_pct || 0) >= 80)
     notes.push([
-      "Receive buffer nearly full: the app is not reading fast enough",
+      `Receive buffer nearly full: ${app} is not reading fast enough`,
       "bad",
     ]);
   else if ((item.rx_queue ?? 0) > 0 && !item.listener)
@@ -325,8 +326,8 @@ export function socketNotes(item: ResourceSocket) {
   if (item.state === "CLOSE-WAIT")
     notes.push([
       peer
-        ? `${peer} closed; the app has not closed its socket`
-        : "Peer closed; the app has not closed its socket",
+        ? `${peer} closed; ${app} has not closed its socket`
+        : `Peer closed; ${app} has not closed its socket`,
       "bad",
     ]);
   return notes;
@@ -481,7 +482,7 @@ export function fullestSockets(r: Resources, busyOnly: boolean) {
 const fill = (value: number | null | undefined, hint: string) =>
   isNum(value) ? { value, text: pct(value), hint } : null;
 /** The displayed cells of one Fullest sockets row. A null fill shows —. */
-export function socketCells(item: ResourceSocket) {
+export function socketCells(item: ResourceSocket, processName?: string | null) {
   const tcp = item.tcp,
     peer = socketName(item) ?? "";
   const tcpDetails: string[] = [];
@@ -493,10 +494,16 @@ export function socketCells(item: ResourceSocket) {
     if (isNum(tcp.last_recv_ms))
       tcpDetails.push(`last recv ${duration(tcp.last_recv_ms / 1000)} ago`);
   }
+  const peerProcess = item.peer_process;
+  const peerHint = peerProcess
+    ? `Local process ${peerProcess.name} (PID ${String(peerProcess.pid)})`
+    : undefined;
   return {
     label: socketLabel(item),
     peer,
+    peerHint,
     counterparty: item.counterparty,
+    peerProcess,
     recvQ: item.listener
       ? `${String(item.rx_queue)} pending`
       : bytes(item.rx_queue),
@@ -531,7 +538,7 @@ export function socketCells(item: ResourceSocket) {
       ? String(tcp.retrans) +
         ((tcp.retrans_delta || 0) > 0 ? ` (+${String(tcp.retrans_delta)})` : "")
       : "—",
-    notes: socketNotes(item),
+    notes: socketNotes(item, processName),
   };
 }
 

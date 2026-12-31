@@ -4045,6 +4045,47 @@ void TestCounterpartyResolution()
                  .has_value(),
             "own-address connection never cross-links across hosts");
   }
+
+  // Pass 3: same-host peer PID fallback resolves a monitored target even when
+  // its socket is absent from its top-24 list (TCP or Unix), and never
+  // self-links when the peer PID is the target's own PID.
+  {
+    resource_wire::Socket tcp_to_busy{};
+    tcp_to_busy.kind_ = resource_wire::SocketKind::Tcp4;
+    tcp_to_busy.state_ = 1;
+    tcp_to_busy.local_address_ = ipv4(127, 0, 0, 1);
+    tcp_to_busy.local_port_ = 55000;
+    tcp_to_busy.remote_address_ = ipv4(127, 0, 0, 1);
+    tcp_to_busy.remote_port_ = 9000;
+    tcp_to_busy.SetPeerProcess(777, "busy-svc");
+
+    resource_wire::Socket self_tcp = tcp_to_busy;
+    self_tcp.SetPeerProcess(100, "api");
+
+    CounterpartyResolver pid_resolver;
+    pid_resolver.AddTarget("host-a/api", "host-a", "api", 100, {});
+    pid_resolver.AddTarget("host-a/busy-svc", "host-a", "busy-svc", 777, {});
+    pid_resolver.AddTarget("host-b/other", "host-b", "other", 777, {});
+
+    const auto by_pid = pid_resolver.ResolveSocket(
+        "host-a/api", "host-a", tcp_to_busy, "127.0.0.1:9000");
+    Require(by_pid && by_pid->target_ &&
+                by_pid->target_->key_ == "host-a/busy-svc" &&
+                by_pid->target_->match_ == CounterpartyMatch::Connection,
+            "same-host peer PID resolves monitored target missing from top-24");
+
+    const auto unix_by_pid =
+        pid_resolver.ResolveSocketByPid("host-a/api", "host-a", 777);
+    Require(unix_by_pid && unix_by_pid->target_ &&
+                unix_by_pid->target_->key_ == "host-a/busy-svc",
+            "Unix socket peer PID resolves same-host monitored target");
+
+    Require(
+        !pid_resolver
+             .ResolveSocket("host-a/api", "host-a", self_tcp, "127.0.0.1:9000")
+             .has_value(),
+        "peer PID matching own PID never self-links");
+  }
 }
 
 void TestTcpDiagnosticsAndCpuSplit()
@@ -4064,6 +4105,7 @@ void TestTcpDiagnosticsAndCpuSplit()
   second.ca_state_ = 3;         // Recovery
   second.last_data_recv_ms_ = 6500;
   second.last_data_sent_ms_ = 7200;
+  second.SetPeerProcess(4321, "postgres");
   monitor.Accept(Summary(ResourceHeader(1, 2), GrowingValues(1)), 6);
   monitor.Accept(Sockets(ResourceHeader(1, 2), std::span{&second, 1}), 6);
 
@@ -4093,6 +4135,15 @@ void TestTcpDiagnosticsAndCpuSplit()
       ResourceField(top[0], "counterparty.kind").AsString() == "label" &&
           ResourceField(top[0], "counterparty.label").AsString() == "orders-db",
       "counterparty label serialized on socket");
+  Require(
+      ResourceField(top[0], "peer_process.pid").AsInt() == 4321 &&
+          ResourceField(top[0], "peer_process.name").AsString() == "postgres",
+      "peer_process serialized on socket");
+  Require(sink.resource_.size() == 2 &&
+              sink.resource_.back().sockets_.View().find(
+                  "\"peer_pid\":4321,\"peer_comm\":\"postgres\"") !=
+                  std::string_view::npos,
+          "peer process stored in sockets JSON");
 
   // User/sys CPU split in live snapshot and thread_rollup storage/history.
   TempDirectory directory;

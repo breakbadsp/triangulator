@@ -3952,6 +3952,183 @@ void TestDiscoveryCommPreFilterParity()
           "comm with backslash or embedded newline forces /proc/PID/stat read");
 }
 
+// Verifies same-host peer process resolution (TCP, Unix, and self-connection)
+// in both direct and shared-cache ResourceProbe paths.
+void TestResourceProbePeerProcess()
+{
+  // Self-connected TCP4 loopback socket inside this process.
+  FileDescriptor self_listener{
+      ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+  sockaddr_in self_addr{};
+  self_addr.sin_family = AF_INET;
+  self_addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+  socklen_t self_len = sizeof(self_addr);
+  auto* self_sa = reinterpret_cast<sockaddr*>(&self_addr);
+  Require(::bind(self_listener.Get(), self_sa, self_len) == 0 &&
+              ::listen(self_listener.Get(), 4) == 0 &&
+              ::getsockname(self_listener.Get(), self_sa, &self_len) == 0,
+          "self listener");
+  FileDescriptor self_client{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+  Require(::connect(self_client.Get(), self_sa, self_len) == 0, "self connect");
+  FileDescriptor self_accepted{
+      ::accept4(self_listener.Get(), nullptr, nullptr, SOCK_CLOEXEC)};
+  Require(static_cast<bool>(self_accepted), "self accept");
+
+  // Unix socketpair shared across parent and child.
+  int unix_pair[2]{};
+  Require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, unix_pair) == 0,
+          "peer unix socketpair");
+  FileDescriptor parent_unix{unix_pair[0]};
+  FileDescriptor child_unix{unix_pair[1]};
+
+  int ready_pipe[2]{};
+  int stop_pipe[2]{};
+  Require(
+      ::pipe2(ready_pipe, O_CLOEXEC) == 0 && ::pipe2(stop_pipe, O_CLOEXEC) == 0,
+      "peer test pipes");
+
+  const pid_t child = ::fork();
+  Require(child >= 0, "fork peer worker");
+  if (child == 0)
+  {
+    parent_unix.Reset();
+    self_listener.Reset();
+    self_client.Reset();
+    self_accepted.Reset();
+    ::close(ready_pipe[0]);
+    ::close(stop_pipe[1]);
+    ::prctl(PR_SET_NAME, "peer-worker", 0, 0, 0);
+    FileDescriptor child_listener{
+        ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    auto* sa = reinterpret_cast<sockaddr*>(&addr);
+    if (!child_listener || ::bind(child_listener.Get(), sa, len) != 0 ||
+        ::listen(child_listener.Get(), 4) != 0 ||
+        ::getsockname(child_listener.Get(), sa, &len) != 0)
+    {
+      ::_exit(1);
+    }
+    const std::uint16_t port = ::ntohs(addr.sin_port);
+    if (::write(ready_pipe[1], &port, sizeof(port)) !=
+        static_cast<ssize_t>(sizeof(port)))
+    {
+      ::_exit(2);
+    }
+    FileDescriptor accepted{
+        ::accept4(child_listener.Get(), nullptr, nullptr, SOCK_CLOEXEC)};
+    if (!accepted)
+    {
+      ::_exit(3);
+    }
+    const std::uint8_t ok = 1;
+    static_cast<void>(::write(ready_pipe[1], &ok, sizeof(ok)));
+    char stop = 0;
+    static_cast<void>(::read(stop_pipe[0], &stop, 1));
+    ::_exit(0);
+  }
+  child_unix.Reset();
+  ::close(ready_pipe[1]);
+  ::close(stop_pipe[0]);
+  FileDescriptor ready_fd{ready_pipe[0]};
+  FileDescriptor stop_fd{stop_pipe[1]};
+
+  std::uint16_t child_port = 0;
+  Require(::read(ready_fd.Get(), &child_port, sizeof(child_port)) ==
+                  static_cast<ssize_t>(sizeof(child_port)) &&
+              child_port != 0,
+          "child reports TCP port");
+
+  FileDescriptor tcp_to_child{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+  sockaddr_in child_addr{};
+  child_addr.sin_family = AF_INET;
+  child_addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+  child_addr.sin_port = ::htons(child_port);
+  Require(::connect(tcp_to_child.Get(),
+                    reinterpret_cast<const sockaddr*>(&child_addr),
+                    sizeof(child_addr)) == 0,
+          "connect to child");
+  std::uint8_t ok = 0;
+  Require(::read(ready_fd.Get(), &ok, sizeof(ok)) == 1 && ok == 1,
+          "child accepted TCP connection");
+
+  // Put bytes into all three sockets so they are ranked in the top 24.
+  const std::string payload(512, 'x');
+  Require(::write(tcp_to_child.Get(), payload.data(), payload.size()) ==
+                  static_cast<ssize_t>(payload.size()) &&
+              ::write(parent_unix.Get(), payload.data(), payload.size()) ==
+                  static_cast<ssize_t>(payload.size()) &&
+              ::write(self_client.Get(), payload.data(), payload.size()) ==
+                  static_cast<ssize_t>(payload.size()),
+          "queue bytes for peer process ranking");
+
+  HostMemoryProbe host;
+  host.Refresh(Nanoseconds{0}, Nanoseconds{0});
+  const auto check_sample =
+      [&](const ResourceSample& p_sample, std::string_view p_mode)
+  {
+    const auto* tcp_sock = FindSocket(p_sample, tcp_to_child.Get());
+    Require(tcp_sock != nullptr, "TCP socket to child present");
+    Require(resource_wire::HasFlag(tcp_sock->flags_,
+                                   resource_wire::SocketFlags::PeerProcess) &&
+                tcp_sock->peer_pid_ == static_cast<std::uint32_t>(child) &&
+                std::string_view{tcp_sock->peer_comm_.data()} == "peer-worker",
+            std::string{"TCP socket resolves child peer process ("} +
+                std::string{p_mode} + ")");
+
+    const auto* unix_sock = FindSocket(p_sample, parent_unix.Get());
+    Require(unix_sock != nullptr, "Unix socket to child present");
+    Require(resource_wire::HasFlag(unix_sock->flags_,
+                                   resource_wire::SocketFlags::PeerProcess) &&
+                unix_sock->peer_pid_ == static_cast<std::uint32_t>(child) &&
+                std::string_view{unix_sock->peer_comm_.data()} == "peer-worker",
+            std::string{"Unix socket resolves child peer process ("} +
+                std::string{p_mode} + ")");
+
+    const auto* self_sock = FindSocket(p_sample, self_accepted.Get());
+    Require(self_sock != nullptr, "self-connected socket present");
+    Require(
+        resource_wire::HasFlag(self_sock->flags_,
+                               resource_wire::SocketFlags::PeerProcess) &&
+            self_sock->peer_pid_ == static_cast<std::uint32_t>(::getpid()) &&
+            self_sock->peer_comm_[0] != '\0',
+        std::string{"self-connected socket resolves own process ("} +
+            std::string{p_mode} + ")");
+
+    if (const auto* listen_sock = FindSocket(p_sample, self_listener.Get()))
+    {
+      Require(!resource_wire::HasFlag(listen_sock->flags_,
+                                      resource_wire::SocketFlags::PeerProcess),
+              "listener socket has no peer process");
+    }
+  };
+
+  // Direct path.
+  ResourceProbe direct_probe;
+  check_sample(direct_probe.Sample(::getpid(), host), "direct");
+  // Second direct sample hits the peer inode cache.
+  check_sample(direct_probe.Sample(::getpid(), host), "direct-cached");
+
+  // Shared-cache path.
+  constexpr std::size_t kRoomy = 65536;
+  ResourceProbe shared_probe{{kRoomy, kRoomy, kRoomy, kRoomy, kRoomy}};
+  ResourceTargetState state;
+  check_sample(
+      shared_probe.Sample(::getpid(), host,
+                          ResourceSampleOptions{.now_ = 100s,
+                                                .share_sockets_ = true,
+                                                .refresh_socket_cache_ = true,
+                                                .target_state_ = &state}),
+      "shared");
+
+  const char done = 'q';
+  static_cast<void>(::write(stop_fd.Get(), &done, 1));
+  int status = 0;
+  ::waitpid(child, &status, 0);
+}
+
 int main()
 {
   try
@@ -3994,6 +4171,7 @@ int main()
     TestSocketRanking();
     TestResourceProbe();
     TestResourceProbeSharedSocketCache();
+    TestResourceProbePeerProcess();
     TestMemoryParsing();
     TestMemoryProbe();
     TestMemoryProbePartialMaps();
