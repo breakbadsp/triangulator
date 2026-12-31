@@ -269,12 +269,205 @@ tunnel, and a firewall rule for UDP port 9400.
   </a>
 </p>
 
-Instrument a C++17/20/23 process with [`sdk/pipemon.hpp`](sdk/pipemon.hpp) and
-start the sampler with `--enable-pipeline` to trace per-stage queue waits, work
-durations, stalls, and tail spans. Open the
+Instrument a C++17, C++20, or C++23 process with the header-only
+[`sdk/pipemon.hpp`](sdk/pipemon.hpp) to trace per-stage queue wait times, work
+durations, stalls, and slowest message spans—with zero locks, zero syscalls,
+and zero heap allocations on the hot path. Open the
 [**interactive pipeline guide**](docs/pipeline-events.html) locally in any
-browser to step through the stage table, a stalled message, and a normal message
-with source excerpts, captured values, and a runnable demo.
+browser for an animated walkthrough, a runnable 10-stage demo, and a full hook
+reference, or see [`sdk/README.md`](sdk/README.md) for the SDK reference.
+
+### 1. Add the headers
+
+`pipemon` needs no library to link—only two headers that keep their relative
+path (`sdk/pipemon.hpp` includes `../common/pipemon_shm.hpp`):
+
+```text
+your-repo/third_party/triangulator/
+├── common/pipemon_shm.hpp
+└── sdk/pipemon.hpp
+```
+
+Point your compiler at the parent directory (`-I` or `-isystem`). Use
+`-isystem` when building with `-Wpedantic -Werror` (timestamp conversion uses
+`__int128`). Build with `-DPIPEMON_DISABLED` to compile every hook away.
+
+```cmake
+# CMakeLists.txt
+target_include_directories(my_app SYSTEM PRIVATE third_party/triangulator)
+# Optional: compile all hooks out in builds that do not need tracing
+# target_compile_definitions(my_app PRIVATE PIPEMON_DISABLED)
+```
+
+### 2. Instrument your stages and queues
+
+Define your stages once, call `PIPE_INIT` at startup, call `PIPE_ENQUEUE`
+**before** pushing onto a queue, wrap stage work in `PIPE_STAGE_GUARD`, and
+call `PIPE_SHUTDOWN` on exit:
+
+```cpp
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+#include "sdk/pipemon.hpp"
+
+namespace pipemon = triangulator::pipemon;
+using namespace std::chrono_literals;
+
+// Stage IDs must be 0..31; names keep up to 23 characters.
+constexpr std::uint16_t kParse = 1;
+constexpr std::uint16_t kRisk = 2;
+
+// MakeStage(id, name, work_sla, queue_capacity)
+// Set work_sla on main stages so the dashboard can detect stalls.
+constexpr std::array kStages{
+    pipemon::MakeStage(kParse, "parse", 100us, 0),    // no input queue
+    pipemon::MakeStage(kRisk, "risk", 200us, 1024),   // fed by a 1024-slot queue
+};
+
+void RiskWorker(MessageQueue& queue) {
+  PIPE_REGISTER_THREAD("risk");  // optional: claims a ring before the first message
+  while (auto msg = queue.Pop()) {
+    // Records Dequeue now, and Exit automatically when the scope ends.
+    PIPE_STAGE_GUARD(guard, kRisk, msg.id, msg.type, msg.size_bytes);
+    RunRiskChecks(msg);
+  }
+}
+
+int main() {
+  pipemon::InitConfig cfg;
+  cfg.pipeline_name_ = "orders";
+  cfg.stages_ = kStages;
+  // Safe if Init fails or is skipped: hooks stay valid no-ops.
+  (void)PIPE_INIT(cfg);
+
+  PIPE_REGISTER_THREAD("parse");
+  std::thread worker{RiskWorker, std::ref(queue)};
+
+  for (auto msg : IncomingMessages()) {
+    {
+      PIPE_STAGE_GUARD(parse, kParse, msg.id, msg.type, msg.size_bytes);
+      ParseMessage(msg);
+    }
+    // Always call PIPE_ENQUEUE before pushing so Dequeue never precedes Enqueue.
+    PIPE_ENQUEUE(kRisk, msg.id, msg.type, msg.size_bytes);
+    queue.Push(msg);
+  }
+
+  queue.Close();
+  worker.join();
+  PIPE_SHUTDOWN();
+}
+```
+
+Compile as usual (`g++ -std=c++17 -O2 -pthread -I/path/to/triangulator my_app.cpp -o my_app`).
+See [`tests/pipemon_producer.cpp`](tests/pipemon_producer.cpp) for a complete,
+build-tested example.
+
+### 3. Run the sampler with `--enable-pipeline`
+
+Add your process's Linux comm name (`/proc/<pid>/comm`, at most 15 bytes) to
+`sampler.toml`:
+
+```toml
+collector = "127.0.0.1:9400"
+process_names = ["my_app"]
+```
+
+Start the collector as usual (it needs no extra flag), then start the sampler
+**directly** with `--enable-pipeline` as the same user that runs `my_app`:
+
+```sh
+build/triangulator-sampler ~/triangulator/config/sampler.toml --enable-pipeline
+```
+
+> **Note:** `scripts/start.sh` does not pass `--enable-pipeline`, and a config
+> reload cannot turn it on. Start `triangulator-sampler` directly when using
+> pipeline monitoring.
+
+Open the dashboard (default `http://127.0.0.1:9401`), select **`my_app`**, and
+open the **Pipeline** tab.
+
+### Common integration patterns
+
+- **Sub-stages (`MakePart`) and background work (`MakeBackground`)** — break a
+  slow stage into sub-steps, and track background loops (disk sync, GC,
+  compaction) so the dashboard shows whether they ran during a stall:
+
+  ```cpp
+  constexpr auto kRiskStage = pipemon::MakeStage(kRisk, "risk", 200us, 1024);
+  constexpr std::array kStages{
+      kRiskStage,
+      pipemon::MakePart(kRules, kRiskStage, "rules", 100us),  // nested inside risk
+      pipemon::MakeBackground(kWalSync, "wal_sync"),          // no queue, no SLA
+  };
+
+  // Inside the risk worker:
+  {
+    PIPE_STAGE_GUARD(risk, kRisk, msg.id, 0, 0);
+    {
+      PIPE_STAGE_GUARD(rules, kRules, msg.id, 0, 0);
+      CheckRules(msg);
+    }
+  }
+
+  // On a separate background thread:
+  {
+    PIPE_STAGE_GUARD(sync, kWalSync, ++flush_seq, 0, 0);
+    FsyncWal();
+  }
+  ```
+
+- **Early drops (`PIPE_DROP`)** — mark a rejected message with your own numeric
+  reason code instead of counting it as a normal exit:
+
+  ```cpp
+  PIPE_STAGE_GUARD(auth, kAuth, msg.id, msg.type, 0);
+  if (!IsAuthorized(msg)) {
+    PIPE_DROP(auth, 403);  // records Drop with reason 403; destructor will not emit Exit
+    return;
+  }
+  ```
+
+- **Late message IDs (`PIPE_NEXT_CORR_ID` + `PIPE_ALIAS`)** — when a real
+  business ID is only known after parsing, start with a temporary correlation ID
+  and link the two once parsed:
+
+  ```cpp
+  const std::uint64_t corr_id = PIPE_NEXT_CORR_ID();
+  PIPE_STAGE_GUARD(parse, kParse, corr_id, 0, 0);
+  const std::uint64_t order_id = DecodeOrderId(raw_bytes);
+  PIPE_ALIAS(kParse, corr_id, order_id, msg_type);
+  // Downstream stages can now use order_id directly.
+  ```
+
+- **Runtime opt-in and memory sizing** — before `PIPE_INIT` runs, hooks read one
+  atomic flag and return immediately, so you can gate tracing on an environment
+  variable or switch modes at runtime:
+
+  ```cpp
+  if (std::getenv("ENABLE_PIPEMON") != nullptr) {
+    pipemon::InitConfig cfg;
+    cfg.pipeline_name_ = "orders";
+    cfg.stages_ = kStages;
+    cfg.max_threads_ = 8;       // default 16 (max 32); ~2 MiB/thread at default ring size
+    cfg.ring_capacity_ = 16384; // default 65536 (power of 2 >= 2); 32 B/slot
+    (void)PIPE_INIT(cfg);
+  }
+
+  // Lower overhead at runtime without restarting:
+  PIPE_SET_MODE(pipemon::Mode::CountersOnly);  // atomic counters only, no ring writes
+  PIPE_SET_MODE(pipemon::Mode::FullTrace);     // resume histograms and tail spans
+  PIPE_SET_MODE(pipemon::Mode::Off);           // pause all hooks
+  ```
+
+For a step-by-step trace of all 22 events of one message, a runnable 10-stage
+demo, and troubleshooting, open
+[**`docs/pipeline-events.html`**](docs/pipeline-events.html) or read
+[`sdk/README.md`](sdk/README.md) and
+[pipeline reader limits](sampler/README.md#pipeline-stages-of-an-instrumented-process).
 
 ## Time travel
 

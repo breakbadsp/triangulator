@@ -83,7 +83,7 @@ body{background:var(--paper)}main{padding-inline:16px}
 #codebox a{display:block;margin-top:10px}#change code{white-space:pre-line}
 svg .band{font-size:11px;fill:var(--dim);font-weight:600}
 article{margin-top:40px;padding-bottom:40px;font-size:15px;line-height:1.55}article h2{font-size:21px;letter-spacing:-.4px;margin:42px 0 8px}
-article h3{font-size:15px;margin:0 0 4px}article p,article li{max-width:75ch}article li>pre{max-width:none}article .how li{margin-bottom:20px;max-width:none}article ul li{margin-bottom:7px}
+article h3{font-size:15px;margin:22px 0 6px}article .how h3{margin:0 0 4px}article p,article li{max-width:75ch}article li>pre{max-width:none}article .how li{margin-bottom:20px;max-width:none}article ul li{margin-bottom:7px}
 .scroll{overflow-x:auto;margin:12px 0}table{border-collapse:collapse;width:100%;font-size:13.5px}th,td{text-align:left;padding:7px 14px 7px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--dim);font-weight:600}
 td{font-variant-numeric:tabular-nums}tr.hi td{background:color-mix(in srgb,var(--teal) 11%,transparent)}
 .bytes{display:flex;gap:2px;font-size:11px;line-height:1.35;overflow-x:auto;margin:10px 0 0}.bytes div{background:color-mix(in srgb,var(--blue) 12%,transparent);padding:7px 8px;min-width:44px;border-radius:4px;color:var(--dim)}.bytes b{display:block;font-family:var(--mono);color:var(--ink)}
@@ -168,11 +168,36 @@ article p code,article td code,article li>p code{white-space:nowrap}code,pre,.mo
 <p>So a count or percentile covers all messages, while individual message IDs are kept only for the slowest spans.</p>
 
 <h2>Add it to your program</h2>
+<p><code>pipemon.hpp</code> is header-only for C++17, C++20, and C++23. It needs no library to link and adds zero locks, zero syscalls, and zero heap allocations on the hot path. Follow these six steps to instrument any multi-threaded C++ process.</p>
 <ol class="how">
-<li><h3>Name the stages</h3>
-<pre>#include "sdk/pipemon.hpp"
-namespace pipemon = triangulator::pipemon;
+<li><h3>Add the two headers</h3>
+<p>Copy <code>sdk/pipemon.hpp</code> and <code>common/pipemon_shm.hpp</code> into your project keeping their relative layout (<code>sdk/pipemon.hpp</code> includes <code>../common/pipemon_shm.hpp</code>), or point your include path at the Triangulator repository root:</p>
+<pre id="ex-cmake"># Directory layout in your repo:
+#   third_party/triangulator/common/pipemon_shm.hpp
+#   third_party/triangulator/sdk/pipemon.hpp
 
+# GCC / Clang (use -isystem if you build with -Wpedantic -Werror):
+g++ -std=c++17 -O2 -pthread -isystem third_party/triangulator my_app.cpp -o my_app
+
+# CMakeLists.txt:
+target_include_directories(my_app SYSTEM PRIVATE third_party/triangulator)
+# Optional: strip every hook to a no-op at compile time:
+# target_compile_definitions(my_app PRIVATE PIPEMON_DISABLED)</pre><button class="copy" data-copy="ex-cmake">Copy build setup</button>
+<p>Use <code>-isystem</code> (or CMake <code>SYSTEM</code>) when building with <code>-Wpedantic -Werror</code>, because TSC-to-nanosecond conversion uses <code>__int128</code>. Add <code>-DPIPEMON_DISABLED</code> to compile all hooks away completely.</p></li>
+<li><h3>Name the stages</h3>
+<pre id="ex-stages">#include &lt;array&gt;
+#include &lt;chrono&gt;
+#include "sdk/pipemon.hpp"
+
+namespace pipemon = triangulator::pipemon;
+using namespace std::chrono_literals;
+
+constexpr std::uint16_t kReadMsg = 1, kParse = 2, kTranslate = 3,
+                        kEnqueueToWorker = 4, kDequeue = 5, kProcess = 6,
+                        kDistribute = 7, kEnqueueToSender = 8,
+                        kAuthorizationCheck = 9, kSent = 10;
+
+// MakeStage(stage_id, name, work_sla, queue_capacity)
 constexpr std::array kStages{
     pipemon::MakeStage(kReadMsg, "ReadMsg", 50us, 0),
     pipemon::MakeStage(kParse, "Parse", 100us, 0),
@@ -185,29 +210,175 @@ constexpr std::array kStages{
     pipemon::MakeStage(kAuthorizationCheck, "AuthorizationCheck", 100us,
                        1024),  // sender queue
     pipemon::MakeStage(kSent, "Sent", 100us, 0),
-};</pre>
-<p>IDs must be below 32. A name keeps 23 characters (<code>AuthorizationCheck</code> uses 18). The limit is for the work, not for the wait. Set limits: without any, the page cannot call anything a stall. Sub-steps inside a stage can use <code>MakePart</code>, and background loops can use <code>MakeBackground</code>.</p></li>
-<li><h3>Call Init once, before the first hook</h3>
-<pre>pipemon::InitConfig config;
+};</pre><button class="copy" data-copy="ex-stages">Copy stages</button>
+<p>Stage IDs must be <code>0..31</code> (at most 32 stages). Names keep up to 23 characters (<code>AuthorizationCheck</code> uses 18). Pass <code>0</code> for <code>queue_capacity</code> when a stage has no input queue. The SLA is for work time, not wait time—set limits on main stages so the dashboard can detect stalls (the stall threshold is the sum of main-stage limits). Sub-steps inside a stage use <code>MakePart</code>, and background loops use <code>MakeBackground</code>.</p></li>
+<li><h3>Call <code>PIPE_INIT</code> once, before the first hook</h3>
+<pre id="ex-init">pipemon::InitConfig config;
 config.pipeline_name_ = "demo";
-config.stages_ = kStages;
-if (!PIPE_INIT(config)) { /* no data, but the hooks stay safe to call */ }</pre>
-<p>If you fork, call it in the child. A child shares the rings of its parent, and a ring allows only one writer. The defaults allow 16 threads at once and use up to 34 MB in /dev/shm.</p></li>
-<li><h3>Record Enqueue before the push</h3>
-<pre>PIPE_ENQUEUE(kDequeue, id, 0, 0);  // stage, message ID, type, meta
+config.stages_ = kStages;       // accepts C array, std::array, std::vector, or std::span
+// Optional tuning:
+// config.max_threads_   = 16;  // 1..32 concurrent threads (default 16)
+// config.ring_capacity_ = 65536; // power of 2 &gt;= 2; 32 B/slot (~2 MiB/thread)
+if (!PIPE_INIT(config)) {
+  // No data is recorded, but every hook stays a safe no-op.
+}</pre><button class="copy" data-copy="ex-init">Copy init</button>
+<p>If your program calls <code>fork()</code>, call <code>PIPE_INIT</code> in the child after forking—a child inherits the parent's mapped rings, and each SPSC ring allows only one writer. Before <code>PIPE_INIT</code> runs, every hook reads one atomic flag and returns immediately, so you can gate it on an environment variable. Default settings (16 threads × 65,536 slots) map ~33.6 MB (32 MiB) in <code>/dev/shm/pipemon_&lt;pid&gt;</code>.</p></li>
+<li><h3>Record <code>PIPE_ENQUEUE</code> before the push</h3>
+<pre id="ex-enq">// PIPE_ENQUEUE(stage_id, msg_id, msg_type, meta)
+PIPE_ENQUEUE(kDequeue, id, msg_type, payload_bytes);
 worker_q.Push(id);</pre>
-<p>If a Dequeue is seen before its Enqueue, the sampler gets neither the wait nor the work of that message. Do the same with <code>kAuthorizationCheck</code> before <code>sender_q.Push(id)</code>.</p></li>
-<li><h3>Guard the work</h3>
-<pre>const auto id = worker_q.Pop();
-PIPE_STAGE_GUARD(deq, kDequeue, id, 0, 0);  // Dequeue now, Exit at end of scope
-...
-if (rejected) PIPE_DROP(auth, kReasonUnauthorized);  // Drop instead of Exit</pre>
-<p>Use the same ID as in the Enqueue. It must be unique among the messages that are in this stage at that time. If the real ID is known only later, start with <code>PIPE_NEXT_CORR_ID()</code> and link the two with <code>PIPE_ALIAS</code>.</p></li>
-<li><h3>Name the threads and shut down</h3>
-<pre>PIPE_REGISTER_THREAD("worker");  // at the start of each thread
-PIPE_SHUTDOWN();                 // at the end of main</pre>
-<p>Registering is optional. It moves the setup cost of a ring out of the first message. Build with <code>-DPIPEMON_DISABLED</code> to compile all hooks away.</p></li>
+<p>Always call <code>PIPE_ENQUEUE</code> <b>before</b> pushing onto the queue. If the consumer pops and emits <code>Dequeue</code> before <code>Enqueue</code>, the sampler cannot measure wait time for that message. Pass <code>0, 0</code> if you do not use <code>msg_type</code> (<code>uint8_t</code>) or <code>meta</code> (<code>uint32_t</code>); both are stored on recorded tail spans and exported Perfetto traces. Do the same with <code>kAuthorizationCheck</code> before <code>sender_q.Push(id)</code>.</p></li>
+<li><h3>Guard the work with <code>PIPE_STAGE_GUARD</code></h3>
+<pre id="ex-guard">const auto id = worker_q.Pop();
+{
+  // Records Dequeue now, and Exit automatically when the block ends.
+  PIPE_STAGE_GUARD(deq, kDequeue, id, msg_type, payload_bytes);
+  ...
+}
+{
+  PIPE_STAGE_GUARD(auth, kAuthorizationCheck, id, msg_type, 0);
+  if (rejected) {
+    PIPE_DROP(auth, kReasonUnauthorized);  // records Drop instead of Exit
+    return;
+  }
+}</pre>
+<p>Use the same <code>msg_id</code> as in <code>PIPE_ENQUEUE</code>. It must be unique among messages currently in flight in that stage. A stage with no input queue needs only <code>PIPE_STAGE_GUARD</code> (it records work time only).</p></li>
+<li><h3>Name threads, shut down, and run the sampler with <code>--enable-pipeline</code></h3>
+<pre id="ex-run">// At the start of each worker thread (optional, avoids first-hook ring setup):
+PIPE_REGISTER_THREAD("worker");
+
+// At the end of main (unlinks /dev/shm/pipemon_&lt;pid&gt; safely):
+PIPE_SHUTDOWN();</pre>
+<p>Add your process's Linux comm name (<code>/proc/&lt;pid&gt;/comm</code>, at most 15 bytes) to <code>process_names</code> in <code>sampler.toml</code>. Start the collector as usual (no extra flag needed), then start the sampler <b>directly</b> as the same user with <code>--enable-pipeline</code>:</p>
+<pre>build/triangulator-sampler ~/triangulator/config/sampler.toml --enable-pipeline</pre>
+<p><code>scripts/start.sh</code> does not pass <code>--enable-pipeline</code>, and a config reload cannot turn it on.</p></li>
 </ol>
+
+<h2>Common integration patterns</h2>
+
+<h3>Break a stage into sub-steps (<code>MakePart</code>) and track background jobs (<code>MakeBackground</code>)</h3>
+<p>Use <code>MakePart</code> to time sub-steps nested inside a main stage's guard without changing the pipeline-wide stall allowance. Use <code>MakeBackground</code> for asynchronous work (disk sync, checkpointing, GC) that has no input queue or SLA: the dashboard places it in a separate background row and highlights when it overlapped a stall.</p>
+<pre id="ex-parts">constexpr std::uint16_t kRisk = 1, kRules = 2, kLedger = 3, kWalSync = 4;
+
+constexpr auto kRiskStage = pipemon::MakeStage(kRisk, "risk", 200us, 1024);
+constexpr std::array kStages{
+    kRiskStage,
+    pipemon::MakePart(kRules, kRiskStage, "rules", 80us),
+    pipemon::MakePart(kLedger, kRiskStage, "ledger", 80us),
+    pipemon::MakeBackground(kWalSync, "wal_sync"),
+};
+
+// On the risk worker thread:
+void HandleOrder(const Order&amp; order) {
+  PIPE_STAGE_GUARD(risk, kRisk, order.id, order.type, 0);
+  {
+    PIPE_STAGE_GUARD(rules, kRules, order.id, order.type, 0);
+    RunRiskRules(order);
+  }
+  {
+    PIPE_STAGE_GUARD(ledger, kLedger, order.id, order.type, 0);
+    UpdateLedger(order);
+  }
+}
+
+// On the background persistence thread (no PIPE_ENQUEUE needed):
+void FlushLoop() {
+  PIPE_REGISTER_THREAD("wal_sync");
+  std::uint64_t flush_seq = 0;
+  while (running) {
+    WaitForBatch();
+    PIPE_STAGE_GUARD(sync, kWalSync, ++flush_seq, 0, 0);
+    FsyncWal();
+  }
+}</pre><button class="copy" data-copy="ex-parts">Copy substage &amp; background example</button>
+
+<h3>Record early drops and rejections (<code>PIPE_DROP</code>)</h3>
+<p>When a message is rejected or filtered out early, call <code>PIPE_DROP(guard, reason)</code> before returning. The guard records a <code>Drop</code> event with your numeric reason code and increments the stage's <code>dropped</code> counter instead of <code>exited</code>; when the guard leaves scope, its destructor does nothing.</p>
+<pre id="ex-drop">enum DropReason : std::uint32_t {
+  kReasonMalformed = 400,
+  kReasonUnauthorized = 403,
+  kReasonRateLimited = 429,
+};
+
+void CheckAuth(const Message&amp; msg) {
+  PIPE_STAGE_GUARD(auth, kAuthorizationCheck, msg.id, msg.type, msg.size_bytes);
+  if (!HasValidToken(msg)) {
+    PIPE_DROP(auth, kReasonUnauthorized);  // appears as drop:403 in live spans
+    return;
+  }
+  ForwardToSender(msg);
+}</pre><button class="copy" data-copy="ex-drop">Copy drop example</button>
+
+<h3>Link a temporary ingress ID to a business ID (<code>PIPE_NEXT_CORR_ID</code> + <code>PIPE_ALIAS</code>)</h3>
+<p>Often a socket reader receives raw bytes before knowing the order or request ID. Allocate a lock-free temporary correlation ID with <code>PIPE_NEXT_CORR_ID()</code>, pass it into the queue and parser guard, and call <code>PIPE_ALIAS</code> once you decode the real ID. The sampler renames the open parser span to the real ID and resolves the alias for later events.</p>
+<pre id="ex-alias">// 1. Socket reader thread — business ID is not known yet:
+const std::uint64_t corr_id = PIPE_NEXT_CORR_ID();
+const auto bytes = static_cast&lt;std::uint32_t&gt;(raw.size());
+PIPE_ENQUEUE(kParse, corr_id, 0, bytes);
+parse_q.Push(RawPacket{corr_id, raw});
+
+// 2. Parser thread — decode business ID and link the two:
+void ParseWorker(RawQueue&amp; parse_q, WorkerQueue&amp; worker_q) {
+  PIPE_REGISTER_THREAD("parser");
+  while (auto pkt = parse_q.Pop()) {
+    const auto bytes = static_cast&lt;std::uint32_t&gt;(pkt.bytes.size());
+    std::uint64_t order_id = 0;
+    {
+      PIPE_STAGE_GUARD(parse, kParse, pkt.corr_id, 0, bytes);
+      order_id = DecodeOrderId(pkt.bytes);
+      PIPE_ALIAS(kParse, pkt.corr_id, order_id, pkt.msg_type);
+    }
+    // Downstream stages can use order_id directly:
+    PIPE_ENQUEUE(kDequeue, order_id, pkt.msg_type, bytes);
+    worker_q.Push(Order{order_id, pkt});
+  }
+}</pre><button class="copy" data-copy="ex-alias">Copy alias example</button>
+
+<h3>Opt in via environment variable, size shared memory, and switch modes at runtime</h3>
+<p>You can keep hooks compiled in permanently and enable tracing only when needed, shrink the shared-memory footprint for small services, or drop down to counters-only mode without restarting.</p>
+<pre id="ex-mode">if (std::getenv("ENABLE_PIPEMON") != nullptr) {
+  pipemon::InitConfig cfg;
+  cfg.pipeline_name_ = "orders";
+  cfg.stages_ = kStages;
+  cfg.max_threads_ = 8;        // 8 rings instead of 16
+  cfg.ring_capacity_ = 16384;  // 512 KiB/ring -&gt; ~4 MiB total in /dev/shm
+  cfg.initial_mode_ = pipemon::Mode::FullTrace;
+  (void)PIPE_INIT(cfg);
+}
+
+// Change detail level at runtime from any thread (e.g., admin command or signal handler):
+PIPE_SET_MODE(pipemon::Mode::CountersOnly);  // exact stage counters, zero ring writes
+PIPE_SET_MODE(pipemon::Mode::FullTrace);     // resume histograms and tail spans
+PIPE_SET_MODE(pipemon::Mode::Off);           // pause hooks (one atomic load each)</pre><button class="copy" data-copy="ex-mode">Copy runtime toggle example</button>
+
+<h2>Hook &amp; configuration reference</h2>
+<div class="scroll"><table>
+<thead><tr><th>API</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>MakeStage(id, name, sla, cap)</code></td><td>Main pipeline stage (<code>id</code> in <code>0..31</code>, name ≤ 23 B). <code>sla</code> is work-time allowance; <code>cap</code> is input queue capacity (or <code>0</code>).</td></tr>
+<tr><td><code>MakePart(id, parent, name, sla)</code></td><td>Sub-step inside <code>parent</code>. Nested inside parent's guard; excluded from the pipeline-wide stall allowance.</td></tr>
+<tr><td><code>MakeBackground(id, name)</code></td><td>Background loop with no queue and no SLA. Shown separately and checked for overlap during stalls.</td></tr>
+<tr><td><code>PIPE_INIT(cfg)</code></td><td>Creates <code>/dev/shm/pipemon_&lt;pid&gt;</code> and calibrates TSC. Call once per process, after <code>fork()</code>. Returns <code>bool</code>.</td></tr>
+<tr><td><code>PIPE_SHUTDOWN()</code></td><td>Sets mode to <code>Off</code> and unlinks the shared file while keeping memory mapped for in-flight threads.</td></tr>
+<tr><td><code>PIPE_SET_MODE(mode)</code></td><td>Switches between <code>Mode::Off</code>, <code>Mode::CountersOnly</code>, and <code>Mode::FullTrace</code>.</td></tr>
+<tr><td><code>PIPE_REGISTER_THREAD(name)</code></td><td>Optional: claims a ring slot at thread startup so the first hook makes no syscall or allocation.</td></tr>
+<tr><td><code>PIPE_NEXT_CORR_ID()</code></td><td>Lock-free per-thread 64-bit correlation ID for messages whose real ID is not yet known.</td></tr>
+<tr><td><code>PIPE_ENQUEUE(stage, id, type, meta)</code></td><td>Records <code>Enqueue</code> and increments <code>enqueued_</code>. Always call <b>before</b> pushing onto the queue.</td></tr>
+<tr><td><code>PIPE_STAGE_GUARD(var, stage, id, type, meta)</code></td><td>RAII guard: records <code>Dequeue</code> on entry and <code>Exit</code> on scope exit (unless dropped).</td></tr>
+<tr><td><code>PIPE_DROP(guard, reason)</code></td><td>Records <code>Drop</code> with numeric <code>reason</code> instead of <code>Exit</code> and increments <code>dropped_</code>.</td></tr>
+<tr><td><code>PIPE_ALIAS(stage, corr_id, real_id, type)</code></td><td>Binds <code>corr_id</code> to <code>real_id</code> and renames the open span in <code>stage</code>.</td></tr>
+</tbody></table></div>
+
+<div class="scroll"><table>
+<thead><tr><th><code>InitConfig</code> field</th><th>Default</th><th>Hard limit / notes</th></tr></thead>
+<tbody>
+<tr><td><code>pipeline_name_</code></td><td><code>"app"</code></td><td>Up to 23 bytes.</td></tr>
+<tr><td><code>stages_</code></td><td>empty</td><td>At most 32 stages; accepts C array, <code>std::array</code>, <code>std::vector</code>, or <code>std::span</code>.</td></tr>
+<tr><td><code>max_threads_</code></td><td><code>16</code></td><td><code>1..32</code> concurrent threads writing hooks.</td></tr>
+<tr><td><code>ring_capacity_</code></td><td><code>65536</code></td><td>Power of 2 ≥ 2. Each slot is 32 B (~2 MiB/thread at default; ~33.6 MB total).</td></tr>
+<tr><td><code>initial_mode_</code></td><td><code>Mode::FullTrace</code></td><td><code>Mode::Off</code>, <code>Mode::CountersOnly</code>, or <code>Mode::FullTrace</code>.</td></tr>
+<tr><td><code>calib_ms_</code></td><td><code>10</code></td><td>Startup calibration duration in milliseconds.</td></tr>
+</tbody></table></div>
 
 <h2>Try it in five minutes</h2>
 <p>This demo has all 10 stages across 3 threads and 2 queues. Every 2,000th message stalls in <code>Process</code> for 12 ms. It uses its own ports, so it does not touch an installation that already runs. Run everything from the repository root.</p>
@@ -414,6 +585,8 @@ curl -s http://127.0.0.1:19401/api/pipeline/spans | jq '.spans | length'</pre><b
 <tr><td>No thread chip on a live stage card</td><td>Thread chips come from non-zero <code>tid</code> values on the slowest tail spans (last 10 s, lower bound only). Exited threads have <code>tid</code> zeroed by the SDK and are skipped.</td></tr>
 <tr><td>Gaps, or half of the messages</td><td>A second sampler with <code>--enable-pipeline</code> reads the same process. A ring supports only one reader.</td></tr>
 <tr><td>“The program sets no limits”</td><td>Every main stage has limit 0. Give MakeStage a limit.</td></tr>
+<tr><td>Compiler error about <code>__int128</code></td><td>Your build uses <code>-Wpedantic -Werror</code>. Include the header directory with <code>-isystem</code> (or CMake <code>SYSTEM</code>) instead of <code>-I</code>.</td></tr>
+<tr><td>Corrupted rings after <code>fork()</code></td><td><code>PIPE_INIT</code> ran in the parent before <code>fork()</code>. Call <code>PIPE_INIT</code> only in the child after forking.</td></tr>
 </tbody></table></div>
 </article>
 </main>
