@@ -4313,22 +4313,25 @@ void TestResourceProbePeerProcess()
     }
   };
 
-  // 1) Direct path + warm cache hit + TTL expiry.
+  // 1) Direct path + warm cache hit + O(1) FD revalidation across TTL expiry
+  // at the production 2 s sample interval (name never flickers off and no
+  // /proc scan runs while the peer's FD still holds the socket).
   ResourceProbe direct_probe{ResourceProbe::kSocketCacheCapacities,
-                             PeerScanBounds{.cache_ttl_ = 5s}};
+                             PeerScanBounds{.max_entries_per_step_ = 64,
+                                            .max_links_per_step_ = 64,
+                                            .cache_ttl_ = 4s}};
   check_all(sample_until_resolved(direct_probe, false, nullptr, 100s),
             "direct");
   const auto steps_after_resolve = direct_probe.PeerScanSteps();
-  const auto cached_hit = direct_probe.Sample(
-      ::getpid(), host, ResourceSampleOptions{.now_ = 102s});
-  check_all(cached_hit, "direct-cached");
+  for (int i = 1; i <= 6; ++i)
+  {
+    const auto steady = direct_probe.Sample(
+        ::getpid(), host, ResourceSampleOptions{.now_ = 110s + i * 2s});
+    check_all(steady, "direct-revalidated");
+  }
   Require(direct_probe.PeerScanSteps() == steps_after_resolve,
-          "warm peer cache hit runs no /proc scan step");
-  // Past cache_ttl_ (5s), entries expire and trigger a fresh scan.
-  static_cast<void>(direct_probe.Sample(::getpid(), host,
-                                        ResourceSampleOptions{.now_ = 120s}));
-  Require(direct_probe.PeerScanSteps() > steps_after_resolve,
-          "expired peer cache entries trigger a fresh scan");
+          "O(1) FD revalidation keeps peer names across TTL without /proc "
+          "rescan");
 
   // 2) Shared-cache path.
   constexpr std::size_t kRoomy = 65536;
@@ -4359,29 +4362,42 @@ void TestResourceProbePeerProcess()
   Require(resolved_multi_step && tiny_probe.PeerScanSteps() > 1,
           "resumable scan eventually reaches and resolves high PID");
 
-  // 4) Negative caching & pass cooldown: with max_links_per_proc_ = 0, a
-  // complete pass finds nothing, negatively caches the peer inodes, and
-  // enforces pass_cooldown_ before starting another pass.
+  // 4) Negative caching & pass cooldown after a MULTI-STEP pass whose wall
+  // duration exceeds pass_cooldown_: cooldown must be measured from pass
+  // completion, not pass start.
   ResourceProbe neg_probe{ResourceProbe::kSocketCacheCapacities,
-                          PeerScanBounds{.max_entries_per_step_ = 10000,
-                                         .max_links_per_step_ = 10000,
+                          PeerScanBounds{.max_entries_per_step_ = 64,
+                                         .max_links_per_step_ = 64,
                                          .max_links_per_proc_ = 0,
-                                         .cache_ttl_ = 5s,
-                                         .pass_cooldown_ = 5s}};
-  const auto neg1 =
-      neg_probe.Sample(::getpid(), host, ResourceSampleOptions{.now_ = 400s});
-  Require(!has_child_peer(neg1, tcp_to_child.Get()) &&
-              neg_probe.PeerScanPasses() == 1,
-          "complete pass with zero per-proc links finishes pass 1");
+                                         .cache_ttl_ = 2s,
+                                         .negative_cache_ttl_ = 6s,
+                                         .pass_cooldown_ = 6s}};
+  Nanoseconds neg_now = 400s;
+  while (neg_probe.PeerScanPasses() == 0 && neg_now < 500s)
+  {
+    const auto s = neg_probe.Sample(::getpid(), host,
+                                    ResourceSampleOptions{.now_ = neg_now});
+    Require(!has_child_peer(s, tcp_to_child.Get()),
+            "zero per-proc link cap leaves peer unresolved");
+    neg_now += 2s;
+  }
+  const auto pass_finished_at = neg_now - 2s;
+  Require(neg_probe.PeerScanPasses() == 1 && neg_probe.PeerScanSteps() > 1 &&
+              pass_finished_at - 400s >= 6s,
+          "multi-step unresolved pass outlasts pass_cooldown_");
   const auto steps_after_neg = neg_probe.PeerScanSteps();
-  static_cast<void>(
-      neg_probe.Sample(::getpid(), host, ResourceSampleOptions{.now_ = 402s}));
+  // Immediately after completion (+2 s, inside 6 s cooldown from completion):
+  // neither negative cache nor cooldown may start another pass.
+  static_cast<void>(neg_probe.Sample(
+      ::getpid(), host, ResourceSampleOptions{.now_ = pass_finished_at + 2s}));
   Require(neg_probe.PeerScanSteps() == steps_after_neg,
-          "negative cache and pass cooldown suppress rescan within 5 s");
-  static_cast<void>(
-      neg_probe.Sample(::getpid(), host, ResourceSampleOptions{.now_ = 407s}));
+          "post-completion cooldown suppresses rescan even when pass outlasted "
+          "cooldown");
+  // Past completion + 6 s: both negative cache and cooldown expired.
+  static_cast<void>(neg_probe.Sample(
+      ::getpid(), host, ResourceSampleOptions{.now_ = pass_finished_at + 8s}));
   Require(neg_probe.PeerScanSteps() > steps_after_neg,
-          "expired negative cache + cooldown allows next pass");
+          "expired negative cache + post-completion cooldown allows next pass");
 
   // 5) Dual-stack NeedsDualStackPeer test on a child process that has ONLY a
   // single TCP4 socket connected to the parent's dual-stack IPv6 [::] server
@@ -4473,6 +4489,38 @@ void TestResourceProbePeerProcess()
     Require(ds_matched,
             "TCP4-only target resolves dual-stack IPv6 peer via "
             "NeedsDualStackPeer");
+
+    // 5b) Optional peer-only dual-stack dump failure must NEVER discard the
+    // already-complete IPv4 socket rows/totals or set SocketDiagFailed, in
+    // either the direct or shared-cache path (R1-6 / R2-3).
+    {
+      ResourceProbe fail_direct;
+      const auto direct_fail = fail_direct.Sample(
+          v4_client_pid, host,
+          ResourceSampleOptions{.now_ = 550s, .fail_peer_only_dump_ = true});
+      Require(
+          FindSocket(direct_fail, static_cast<int>(v4_client_fd)) != nullptr &&
+              direct_fail.summary_[Field("tcp_sockets")] >= 1 &&
+              !resource_wire::HasFlag(direct_fail.flags_,
+                                      resource_wire::Flags::SocketDiagFailed),
+          "direct peer-only dual-stack dump failure keeps IPv4 sample");
+
+      ResourceProbe fail_shared{{kRoomy, kRoomy, kRoomy, kRoomy, kRoomy}};
+      ResourceTargetState fail_state;
+      const auto shared_fail = fail_shared.Sample(
+          v4_client_pid, host,
+          ResourceSampleOptions{.now_ = 560s,
+                                .share_sockets_ = true,
+                                .refresh_socket_cache_ = true,
+                                .target_state_ = &fail_state,
+                                .fail_peer_only_dump_ = true});
+      Require(
+          FindSocket(shared_fail, static_cast<int>(v4_client_fd)) != nullptr &&
+              shared_fail.summary_[Field("tcp_sockets")] >= 1 &&
+              !resource_wire::HasFlag(shared_fail.flags_,
+                                      resource_wire::Flags::SocketDiagFailed),
+          "shared peer-only dual-stack dump failure keeps IPv4 sample");
+    }
 
     // 6) Multi-target fairness: alternating two targets (parent + child)
     // shares one pending queue and resolves BOTH without starvation.

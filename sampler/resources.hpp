@@ -280,6 +280,8 @@ struct ResourceSampleOptions
   ResourceTargetState* target_state_ = nullptr;
   // Measures how long after now_ each family is dumped. Tests replace it.
   Nanoseconds (*clock_)() = MonotonicNow;
+  // Forces the optional peer-only dual-stack dump to fail (for tests).
+  bool fail_peer_only_dump_ = false;
 };
 
 // Number of consecutive resource-scan positions in a heavy-scan cycle that
@@ -322,7 +324,8 @@ struct PeerScanBounds
   std::size_t max_links_per_step_ = 512;
   std::size_t max_links_per_proc_ = 512;
   Nanoseconds cache_ttl_ = std::chrono::seconds{10};
-  Nanoseconds pass_cooldown_ = std::chrono::seconds{10};
+  Nanoseconds negative_cache_ttl_ = std::chrono::seconds{60};
+  Nanoseconds pass_cooldown_ = std::chrono::seconds{30};
 };
 
 class ResourceProbe final
@@ -506,6 +509,7 @@ class ResourceProbe final
   {
     std::uint64_t inode_ = 0;
     std::uint32_t pid_ = 0;  // 0 = negative entry (unreadable or absent)
+    std::uint32_t fd_ = 0;   // descriptor used for cheap O(1) revalidation
     std::array<char, 16> comm_{};
     Nanoseconds cached_at_{0};
     bool valid_ = false;
@@ -1111,14 +1115,79 @@ class ResourceProbe final
     return comm;
   }
 
+  [[nodiscard]] Nanoseconds PeerEntryTtl(
+      const PeerInodeEntry& p_entry) const noexcept
+  {
+    return p_entry.pid_ != 0 ? peer_bounds_.cache_ttl_
+                             : peer_bounds_.negative_cache_ttl_;
+  }
+
+  [[nodiscard]] bool PeerEntryFresh(const PeerInodeEntry& p_entry,
+                                    Nanoseconds p_now) const noexcept
+  {
+    return p_entry.valid_ && p_now >= p_entry.cached_at_ &&
+           p_now - p_entry.cached_at_ <= PeerEntryTtl(p_entry);
+  }
+
+  [[nodiscard]] PeerInodeEntry* FindPeerCacheEntry(
+      std::uint64_t p_inode) noexcept
+  {
+    for (auto& entry : peer_inode_cache_)
+    {
+      if (entry.valid_ && entry.inode_ == p_inode)
+      {
+        return &entry;
+      }
+    }
+    return nullptr;
+  }
+
+  // Cheap O(1) revalidation of an expired positive cache entry: checks the
+  // cached /proc/<pid>/fd/<fd> symlink and refreshes /proc/<pid>/comm without
+  // walking /proc. Returns true if the entry is still valid and renewed.
+  [[nodiscard]] bool RevalidatePeerEntry(PeerInodeEntry& p_entry,
+                                         Nanoseconds p_now)
+  {
+    if (!p_entry.valid_ || p_entry.pid_ == 0)
+    {
+      return false;
+    }
+    std::array<char, 64> link;
+    const auto length = ::readlink(
+        FixedString{"/proc/{}/fd/{}", p_entry.pid_, p_entry.fd_}.CStr(),
+        link.data(), link.size());
+    if (length <= 0)
+    {
+      return false;
+    }
+    const std::string_view target{link.data(),
+                                  static_cast<std::size_t>(length)};
+    if (!target.starts_with("socket:[") || !target.ends_with(']'))
+    {
+      return false;
+    }
+    const auto inode =
+        ParseNumber<std::uint64_t>(target.substr(8, target.size() - 9));
+    if (!inode || *inode != p_entry.inode_)
+    {
+      return false;
+    }
+    const auto comm = ReadProcessComm(static_cast<int>(p_entry.pid_));
+    if (!comm)
+    {
+      return false;
+    }
+    p_entry.comm_ = *comm;
+    p_entry.cached_at_ = p_now;
+    return true;
+  }
+
   [[nodiscard]] const PeerInodeEntry* LookupPeerCache(
       std::uint64_t p_inode, Nanoseconds p_now) const noexcept
   {
     for (const auto& entry : peer_inode_cache_)
     {
-      if (entry.valid_ && entry.inode_ == p_inode &&
-          p_now >= entry.cached_at_ &&
-          p_now - entry.cached_at_ <= peer_bounds_.cache_ttl_)
+      if (entry.inode_ == p_inode && PeerEntryFresh(entry, p_now))
       {
         return &entry;
       }
@@ -1127,7 +1196,7 @@ class ResourceProbe final
   }
 
   void StorePeerCache(std::uint64_t p_inode, std::uint32_t p_pid,
-                      const std::array<char, 16>& p_comm,
+                      std::uint32_t p_fd, const std::array<char, 16>& p_comm,
                       Nanoseconds p_now) noexcept
   {
     PeerInodeEntry* slot = nullptr;
@@ -1139,8 +1208,7 @@ class ResourceProbe final
         slot = &entry;
         break;
       }
-      const bool reusable = !entry.valid_ || p_now < entry.cached_at_ ||
-                            p_now - entry.cached_at_ > peer_bounds_.cache_ttl_;
+      const bool reusable = !PeerEntryFresh(entry, p_now);
       if (reusable)
       {
         if (!slot_reusable)
@@ -1159,6 +1227,7 @@ class ResourceProbe final
     {
       slot->inode_ = p_inode;
       slot->pid_ = p_pid;
+      slot->fd_ = p_fd;
       slot->comm_ = p_comm;
       slot->cached_at_ = p_now;
       slot->valid_ = true;
@@ -1220,8 +1289,9 @@ class ResourceProbe final
     while (idx < pending_peer_count_)
     {
       const auto inode = pending_peers_[idx].inode_;
-      if (!std::ranges::binary_search(socket_fds_, inode, {},
-                                      &SocketFd::inode_))
+      const auto found =
+          std::ranges::lower_bound(socket_fds_, inode, {}, &SocketFd::inode_);
+      if (found == socket_fds_.end() || found->inode_ != inode)
       {
         ++idx;
         continue;
@@ -1234,8 +1304,8 @@ class ResourceProbe final
           return;
         }
       }
-      StorePeerCache(inode, static_cast<std::uint32_t>(p_pid), *own_comm,
-                     p_now);
+      StorePeerCache(inode, static_cast<std::uint32_t>(p_pid), found->fd_,
+                     *own_comm, p_now);
       pending_peers_[idx] = pending_peers_[--pending_peer_count_];
     }
     if (pending_peer_count_ == 0)
@@ -1264,7 +1334,7 @@ class ResourceProbe final
     }
     if (!peer_proc_dir_)
     {
-      if (has_peer_pass_ && p_now >= peer_pass_start_ &&
+      if (has_peer_pass_ && p_now >= peer_pass_end_ &&
           p_now < peer_next_pass_at_)
       {
         return;
@@ -1275,7 +1345,6 @@ class ResourceProbe final
         peer_proc_dir_.reset();
         return;
       }
-      peer_pass_start_ = p_now;
       for (std::size_t idx = 0; idx < pending_peer_count_; ++idx)
       {
         pending_peers_[idx].in_active_pass_ = true;
@@ -1312,7 +1381,8 @@ class ResourceProbe final
             peer_fd_links_ = 0;
             break;
           }
-          if (!ParseNumber<std::uint32_t>(**next_fd))
+          const auto fd_num = ParseNumber<std::uint32_t>(**next_fd);
+          if (!fd_num)
           {
             continue;
           }
@@ -1356,7 +1426,7 @@ class ResourceProbe final
             }
           }
           StorePeerCache(*inode, static_cast<std::uint32_t>(peer_fd_pid_),
-                         *peer_fd_comm_, p_now);
+                         *fd_num, *peer_fd_comm_, p_now);
           RemovePendingPeer(*inode);
           if (pending_peer_count_ == 0)
           {
@@ -1391,7 +1461,7 @@ class ResourceProbe final
         {
           if (pending_peers_[idx].in_active_pass_)
           {
-            StorePeerCache(pending_peers_[idx].inode_, 0, {}, p_now);
+            StorePeerCache(pending_peers_[idx].inode_, 0, 0, {}, p_now);
             pending_peers_[idx] = pending_peers_[--pending_peer_count_];
           }
           else
@@ -1400,7 +1470,8 @@ class ResourceProbe final
           }
         }
         has_peer_pass_ = true;
-        peer_next_pass_at_ = peer_pass_start_ + peer_bounds_.pass_cooldown_;
+        peer_pass_end_ = p_now;
+        peer_next_pass_at_ = p_now + peer_bounds_.pass_cooldown_;
         return;
       }
       ++entries_this_step;
@@ -1454,14 +1525,23 @@ class ResourceProbe final
         }
         continue;
       }
-      if (const auto* cached = LookupPeerCache(peer_inode, p_now))
+      if (auto* cached = FindPeerCacheEntry(peer_inode))
       {
-        if (cached->pid_ != 0)
+        if (PeerEntryFresh(*cached, p_now))
+        {
+          if (cached->pid_ != 0)
+          {
+            p_sockets[index].SetPeerProcess(cached->pid_,
+                                            CommView(cached->comm_));
+          }
+          continue;
+        }
+        if (cached->pid_ != 0 && RevalidatePeerEntry(*cached, p_now))
         {
           p_sockets[index].SetPeerProcess(cached->pid_,
                                           CommView(cached->comm_));
+          continue;
         }
-        continue;
       }
       EnqueuePendingPeer(peer_inode);
       has_unresolved = true;
@@ -1490,13 +1570,19 @@ class ResourceProbe final
 
   // Optional peer-only dual-stack lookup (UDP6 for UDP4, TCP6 for TCP4).
   // Failures are ignored so an already-complete socket sample is never lost.
-  void DumpPeerOnlyFamily(std::size_t p_family_index)
+  void DumpPeerOnlyFamily(std::size_t p_family_index,
+                          const ResourceSampleOptions& p_options)
   {
     constexpr std::array<std::pair<int, int>, 4> kInetFamilies{
         std::pair{AF_INET, IPPROTO_UDP}, std::pair{AF_INET6, IPPROTO_UDP},
         std::pair{AF_INET, IPPROTO_TCP}, std::pair{AF_INET6, IPPROTO_TCP}};
     if (p_family_index == 0 || p_family_index > kInetFamilies.size())
     {
+      return;
+    }
+    if (p_options.fail_peer_only_dump_)
+    {
+      diag_.reset();
       return;
     }
     if (!diag_)
@@ -1833,7 +1919,7 @@ class ResourceProbe final
       {
         if (NeedsDualStackPeer(family_index, false))
         {
-          DumpPeerOnlyFamily(family_index);
+          DumpPeerOnlyFamily(family_index, p_options);
         }
         break;
       }
@@ -1897,7 +1983,7 @@ class ResourceProbe final
         if ((family == 2 || family == 4) && !socket_cache_[family].valid_ &&
             NeedsDualStackPeer(family, true))
         {
-          DumpPeerOnlyFamily(family);
+          DumpPeerOnlyFamily(family, p_options);
         }
         break;
       }
@@ -2076,7 +2162,7 @@ class ResourceProbe final
   int peer_fd_pid_ = 0;
   std::optional<std::array<char, 16>> peer_fd_comm_;
   std::size_t peer_fd_links_ = 0;
-  Nanoseconds peer_pass_start_{0};
+  Nanoseconds peer_pass_end_{0};
   Nanoseconds peer_next_pass_at_{0};
   bool has_peer_pass_ = false;
   std::uint64_t peer_scan_steps_ = 0;
