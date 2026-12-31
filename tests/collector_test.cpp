@@ -4047,8 +4047,9 @@ void TestCounterpartyResolution()
   }
 
   // Pass 3: same-host peer PID fallback resolves a monitored target even when
-  // its socket is absent from its top-24 list (TCP or Unix), and never
-  // self-links when the peer PID is the target's own PID.
+  // its socket is absent from its top-24 list (TCP or Unix), never cross-links
+  // to another host even when the other host has a smaller key or is the only
+  // match, and never self-links when the peer PID is the target's own PID.
   {
     resource_wire::Socket tcp_to_busy{};
     tcp_to_busy.kind_ = resource_wire::SocketKind::Tcp4;
@@ -4063,28 +4064,43 @@ void TestCounterpartyResolution()
     self_tcp.SetPeerProcess(100, "api");
 
     CounterpartyResolver pid_resolver;
-    pid_resolver.AddTarget("host-a/api", "host-a", "api", 100, {});
-    pid_resolver.AddTarget("host-a/busy-svc", "host-a", "busy-svc", 777, {});
-    pid_resolver.AddTarget("host-b/other", "host-b", "other", 777, {});
+    pid_resolver.AddTarget("host-z/api", "host-z", "api", 100, {});
+    pid_resolver.AddTarget("host-z/busy-svc", "host-z", "busy-svc", 777, {});
+    // Lexicographically smaller key on another host: deleting the same-host
+    // check would pick host-a/other instead of host-z/busy-svc.
+    pid_resolver.AddTarget("host-a/other", "host-a", "other", 777, {});
 
     const auto by_pid = pid_resolver.ResolveSocket(
-        "host-a/api", "host-a", tcp_to_busy, "127.0.0.1:9000");
+        "host-z/api", "host-z", tcp_to_busy, "127.0.0.1:9000");
     Require(by_pid && by_pid->target_ &&
-                by_pid->target_->key_ == "host-a/busy-svc" &&
+                by_pid->target_->key_ == "host-z/busy-svc" &&
                 by_pid->target_->match_ == CounterpartyMatch::Connection,
             "same-host peer PID resolves monitored target missing from top-24");
 
     const auto unix_by_pid =
-        pid_resolver.ResolveSocketByPid("host-a/api", "host-a", 777);
+        pid_resolver.ResolveSocketByPid("host-z/api", "host-z", 777);
     Require(unix_by_pid && unix_by_pid->target_ &&
-                unix_by_pid->target_->key_ == "host-a/busy-svc",
+                unix_by_pid->target_->key_ == "host-z/busy-svc",
             "Unix socket peer PID resolves same-host monitored target");
 
     Require(
         !pid_resolver
-             .ResolveSocket("host-a/api", "host-a", self_tcp, "127.0.0.1:9000")
+             .ResolveSocket("host-z/api", "host-z", self_tcp, "127.0.0.1:9000")
              .has_value(),
         "peer PID matching own PID never self-links");
+
+    // Only another host has PID 777: must never cross-link across hosts.
+    CounterpartyResolver cross_host_resolver;
+    cross_host_resolver.AddTarget("host-z/api", "host-z", "api", 100, {});
+    cross_host_resolver.AddTarget("host-a/other", "host-a", "other", 777, {});
+    Require(!cross_host_resolver
+                 .ResolveSocket("host-z/api", "host-z", tcp_to_busy,
+                                "127.0.0.1:9000")
+                 .has_value(),
+            "peer PID on another host never cross-links");
+    Require(!cross_host_resolver.ResolveSocketByPid("host-z/api", "host-z", 777)
+                 .has_value(),
+            "Unix peer PID on another host never cross-links");
   }
 }
 

@@ -3952,8 +3952,10 @@ void TestDiscoveryCommPreFilterParity()
           "comm with backslash or embedded newline forces /proc/PID/stat read");
 }
 
-// Verifies same-host peer process resolution (TCP, Unix, and self-connection)
-// in both direct and shared-cache ResourceProbe paths.
+// Verifies same-host peer process resolution across TCP4, TCP6, UDP4,
+// dual-stack IPv4->IPv6, TCP LISTEN fallback, Unix, and self-connections,
+// plus resumable scan bounds, negative caching, cooldown, TTL expiry, and
+// multi-target fairness (no starvation).
 void TestResourceProbePeerProcess()
 {
   // Self-connected TCP4 loopback socket inside this process.
@@ -3981,6 +3983,30 @@ void TestResourceProbePeerProcess()
   FileDescriptor parent_unix{unix_pair[0]};
   FileDescriptor child_unix{unix_pair[1]};
 
+  // Parent UDP4 socket bound on loopback so child can connect() back to it.
+  FileDescriptor parent_udp{::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)};
+  sockaddr_in parent_udp_addr{};
+  parent_udp_addr.sin_family = AF_INET;
+  parent_udp_addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+  socklen_t parent_udp_len = sizeof(parent_udp_addr);
+  Require(
+      ::bind(parent_udp.Get(), reinterpret_cast<sockaddr*>(&parent_udp_addr),
+             parent_udp_len) == 0 &&
+          ::getsockname(parent_udp.Get(),
+                        reinterpret_cast<sockaddr*>(&parent_udp_addr),
+                        &parent_udp_len) == 0,
+      "parent udp bind");
+  const std::uint16_t parent_udp_port = ::ntohs(parent_udp_addr.sin_port);
+
+  struct ChildPorts
+  {
+    std::uint16_t tcp4_port_ = 0;
+    std::uint16_t unaccepted_tcp4_port_ = 0;
+    std::uint16_t udp4_port_ = 0;
+    std::uint16_t dual_v6_port_ = 0;
+    std::uint16_t tcp6_port_ = 0;
+  };
+
   int ready_pipe[2]{};
   int stop_pipe[2]{};
   Require(
@@ -3992,12 +4018,16 @@ void TestResourceProbePeerProcess()
   if (child == 0)
   {
     parent_unix.Reset();
+    parent_udp.Reset();
     self_listener.Reset();
     self_client.Reset();
     self_accepted.Reset();
     ::close(ready_pipe[0]);
     ::close(stop_pipe[1]);
     ::prctl(PR_SET_NAME, "peer-worker", 0, 0, 0);
+
+    ChildPorts ports{};
+    // 1) TCP4 accepted server
     FileDescriptor child_listener{
         ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
     sockaddr_in addr{};
@@ -4011,17 +4041,106 @@ void TestResourceProbePeerProcess()
     {
       ::_exit(1);
     }
-    const std::uint16_t port = ::ntohs(addr.sin_port);
-    if (::write(ready_pipe[1], &port, sizeof(port)) !=
-        static_cast<ssize_t>(sizeof(port)))
+    ports.tcp4_port_ = ::ntohs(addr.sin_port);
+
+    // 2) TCP4 unaccepted listener (tests Pass 2 LISTEN fallback)
+    FileDescriptor unaccepted_listener{
+        ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    sockaddr_in uaddr{};
+    uaddr.sin_family = AF_INET;
+    uaddr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    socklen_t ulen = sizeof(uaddr);
+    auto* usa = reinterpret_cast<sockaddr*>(&uaddr);
+    if (!unaccepted_listener ||
+        ::bind(unaccepted_listener.Get(), usa, ulen) != 0 ||
+        ::listen(unaccepted_listener.Get(), 4) != 0 ||
+        ::getsockname(unaccepted_listener.Get(), usa, &ulen) != 0)
     {
       ::_exit(2);
     }
-    FileDescriptor accepted{
-        ::accept4(child_listener.Get(), nullptr, nullptr, SOCK_CLOEXEC)};
-    if (!accepted)
+    ports.unaccepted_tcp4_port_ = ::ntohs(uaddr.sin_port);
+
+    // 3) Connected UDP4 socket
+    FileDescriptor child_udp{::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)};
+    sockaddr_in cudpa{};
+    cudpa.sin_family = AF_INET;
+    cudpa.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    socklen_t cudplen = sizeof(cudpa);
+    sockaddr_in pudpa{};
+    pudpa.sin_family = AF_INET;
+    pudpa.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    pudpa.sin_port = ::htons(parent_udp_port);
+    if (!child_udp ||
+        ::bind(child_udp.Get(), reinterpret_cast<sockaddr*>(&cudpa), cudplen) !=
+            0 ||
+        ::getsockname(child_udp.Get(), reinterpret_cast<sockaddr*>(&cudpa),
+                      &cudplen) != 0 ||
+        ::connect(child_udp.Get(), reinterpret_cast<const sockaddr*>(&pudpa),
+                  sizeof(pudpa)) != 0)
     {
       ::_exit(3);
+    }
+    ports.udp4_port_ = ::ntohs(cudpa.sin_port);
+
+    // 4) Dual-stack IPv6 [::] listener (IPV6_V6ONLY = 0) & IPv6 ::1 listener
+    FileDescriptor dual_listener{
+        ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    FileDescriptor v6_listener{
+        ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    if (dual_listener && v6_listener)
+    {
+      const int v6only_off = 0;
+      static_cast<void>(::setsockopt(dual_listener.Get(), IPPROTO_IPV6,
+                                     IPV6_V6ONLY, &v6only_off,
+                                     sizeof(v6only_off)));
+      sockaddr_in6 daddr{};
+      daddr.sin6_family = AF_INET6;
+      daddr.sin6_addr = in6addr_any;
+      socklen_t dlen = sizeof(daddr);
+      if (::bind(dual_listener.Get(), reinterpret_cast<sockaddr*>(&daddr),
+                 dlen) == 0 &&
+          ::listen(dual_listener.Get(), 4) == 0 &&
+          ::getsockname(dual_listener.Get(),
+                        reinterpret_cast<sockaddr*>(&daddr), &dlen) == 0)
+      {
+        ports.dual_v6_port_ = ::ntohs(daddr.sin6_port);
+      }
+      sockaddr_in6 a6{};
+      a6.sin6_family = AF_INET6;
+      a6.sin6_addr = in6addr_loopback;
+      socklen_t len6 = sizeof(a6);
+      if (::bind(v6_listener.Get(), reinterpret_cast<sockaddr*>(&a6), len6) ==
+              0 &&
+          ::listen(v6_listener.Get(), 4) == 0 &&
+          ::getsockname(v6_listener.Get(), reinterpret_cast<sockaddr*>(&a6),
+                        &len6) == 0)
+      {
+        ports.tcp6_port_ = ::ntohs(a6.sin6_port);
+      }
+    }
+
+    if (::write(ready_pipe[1], &ports, sizeof(ports)) !=
+        static_cast<ssize_t>(sizeof(ports)))
+    {
+      ::_exit(4);
+    }
+    FileDescriptor accepted{
+        ::accept4(child_listener.Get(), nullptr, nullptr, SOCK_CLOEXEC)};
+    FileDescriptor accepted_dual;
+    if (ports.dual_v6_port_ != 0)
+    {
+      accepted_dual = FileDescriptor{
+          ::accept4(dual_listener.Get(), nullptr, nullptr, SOCK_CLOEXEC)};
+    }
+    FileDescriptor accepted_v6;
+    if (ports.tcp6_port_ != 0)
+    {
+      accepted_v6 = FileDescriptor{
+          ::accept4(v6_listener.Get(), nullptr, nullptr, SOCK_CLOEXEC)};
+    }
+    if (!accepted)
+    {
+      ::_exit(5);
     }
     const std::uint8_t ok = 1;
     static_cast<void>(::write(ready_pipe[1], &ok, sizeof(ok)));
@@ -4035,68 +4154,157 @@ void TestResourceProbePeerProcess()
   FileDescriptor ready_fd{ready_pipe[0]};
   FileDescriptor stop_fd{stop_pipe[1]};
 
-  std::uint16_t child_port = 0;
-  Require(::read(ready_fd.Get(), &child_port, sizeof(child_port)) ==
-                  static_cast<ssize_t>(sizeof(child_port)) &&
-              child_port != 0,
-          "child reports TCP port");
+  ChildPorts ports{};
+  Require(::read(ready_fd.Get(), &ports, sizeof(ports)) ==
+                  static_cast<ssize_t>(sizeof(ports)) &&
+              ports.tcp4_port_ != 0 && ports.unaccepted_tcp4_port_ != 0 &&
+              ports.udp4_port_ != 0,
+          "child reports test ports");
 
-  FileDescriptor tcp_to_child{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
-  sockaddr_in child_addr{};
-  child_addr.sin_family = AF_INET;
-  child_addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
-  child_addr.sin_port = ::htons(child_port);
-  Require(::connect(tcp_to_child.Get(),
-                    reinterpret_cast<const sockaddr*>(&child_addr),
-                    sizeof(child_addr)) == 0,
-          "connect to child");
+  const auto connect_v4 = [](std::uint16_t p_port)
+  {
+    FileDescriptor fd{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    addr.sin_port = ::htons(p_port);
+    Require(fd && ::connect(fd.Get(), reinterpret_cast<const sockaddr*>(&addr),
+                            sizeof(addr)) == 0,
+            "connect v4");
+    return fd;
+  };
+  FileDescriptor tcp_to_child = connect_v4(ports.tcp4_port_);
+  // Connects to a listener that never calls accept(): peer socket sits in the
+  // kernel accept queue (inode 0), exercising Pass 2 TCP LISTEN fallback.
+  FileDescriptor tcp_unaccepted = connect_v4(ports.unaccepted_tcp4_port_);
+
+  // Connect parent UDP4 socket to child UDP4 socket.
+  sockaddr_in child_udp_addr{};
+  child_udp_addr.sin_family = AF_INET;
+  child_udp_addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+  child_udp_addr.sin_port = ::htons(ports.udp4_port_);
+  Require(::connect(parent_udp.Get(),
+                    reinterpret_cast<const sockaddr*>(&child_udp_addr),
+                    sizeof(child_udp_addr)) == 0,
+          "connect parent udp4");
+
+  FileDescriptor tcp4_to_dual_v6;
+  if (ports.dual_v6_port_ != 0)
+  {
+    tcp4_to_dual_v6 = connect_v4(ports.dual_v6_port_);
+  }
+  FileDescriptor tcp6_to_child;
+  if (ports.tcp6_port_ != 0)
+  {
+    tcp6_to_child =
+        FileDescriptor{::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    sockaddr_in6 addr6{};
+    addr6.sin6_family = AF_INET6;
+    addr6.sin6_addr = in6addr_loopback;
+    addr6.sin6_port = ::htons(ports.tcp6_port_);
+    Require(
+        tcp6_to_child && ::connect(tcp6_to_child.Get(),
+                                   reinterpret_cast<const sockaddr*>(&addr6),
+                                   sizeof(addr6)) == 0,
+        "connect tcp6");
+  }
+
   std::uint8_t ok = 0;
   Require(::read(ready_fd.Get(), &ok, sizeof(ok)) == 1 && ok == 1,
-          "child accepted TCP connection");
+          "child accepted TCP connections");
 
-  // Put bytes into all three sockets so they are ranked in the top 24.
+  // Put bytes into every test socket so all of them rank in the top 24.
   const std::string payload(512, 'x');
   Require(::write(tcp_to_child.Get(), payload.data(), payload.size()) ==
+                  static_cast<ssize_t>(payload.size()) &&
+              ::write(tcp_unaccepted.Get(), payload.data(), payload.size()) ==
                   static_cast<ssize_t>(payload.size()) &&
               ::write(parent_unix.Get(), payload.data(), payload.size()) ==
                   static_cast<ssize_t>(payload.size()) &&
               ::write(self_client.Get(), payload.data(), payload.size()) ==
                   static_cast<ssize_t>(payload.size()),
           "queue bytes for peer process ranking");
+  if (tcp4_to_dual_v6)
+  {
+    Require(::write(tcp4_to_dual_v6.Get(), payload.data(), payload.size()) ==
+                static_cast<ssize_t>(payload.size()),
+            "queue bytes on dual-stack socket");
+  }
+  if (tcp6_to_child)
+  {
+    Require(::write(tcp6_to_child.Get(), payload.data(), payload.size()) ==
+                static_cast<ssize_t>(payload.size()),
+            "queue bytes on tcp6 socket");
+  }
 
   HostMemoryProbe host;
   host.Refresh(Nanoseconds{0}, Nanoseconds{0});
-  const auto check_sample =
+  const auto has_child_peer = [&](const ResourceSample& p_sample, int p_fd)
+  {
+    const auto* sock = FindSocket(p_sample, p_fd);
+    return sock != nullptr &&
+           resource_wire::HasFlag(sock->flags_,
+                                  resource_wire::SocketFlags::PeerProcess) &&
+           sock->peer_pid_ == static_cast<std::uint32_t>(child) &&
+           std::string_view{sock->peer_comm_.data()} == "peer-worker";
+  };
+  const auto sample_until_resolved =
+      [&](ResourceProbe& p_probe, bool p_shared, ResourceTargetState* p_state,
+          Nanoseconds p_base_now) -> ResourceSample
+  {
+    ResourceSample latest;
+    for (int step = 0; step < 64; ++step)
+    {
+      latest = p_probe.Sample(
+          ::getpid(), host,
+          ResourceSampleOptions{.now_ = p_base_now + step * 100ms,
+                                .share_sockets_ = p_shared,
+                                .refresh_socket_cache_ = p_shared && step == 0,
+                                .target_state_ = p_state});
+      const bool all_resolved =
+          has_child_peer(latest, tcp_to_child.Get()) &&
+          has_child_peer(latest, tcp_unaccepted.Get()) &&
+          has_child_peer(latest, parent_udp.Get()) &&
+          has_child_peer(latest, parent_unix.Get()) &&
+          (!tcp4_to_dual_v6 || has_child_peer(latest, tcp4_to_dual_v6.Get())) &&
+          (!tcp6_to_child || has_child_peer(latest, tcp6_to_child.Get()));
+      if (all_resolved)
+      {
+        return latest;
+      }
+    }
+    return latest;
+  };
+  const auto check_all =
       [&](const ResourceSample& p_sample, std::string_view p_mode)
   {
-    const auto* tcp_sock = FindSocket(p_sample, tcp_to_child.Get());
-    Require(tcp_sock != nullptr, "TCP socket to child present");
-    Require(resource_wire::HasFlag(tcp_sock->flags_,
-                                   resource_wire::SocketFlags::PeerProcess) &&
-                tcp_sock->peer_pid_ == static_cast<std::uint32_t>(child) &&
-                std::string_view{tcp_sock->peer_comm_.data()} == "peer-worker",
-            std::string{"TCP socket resolves child peer process ("} +
-                std::string{p_mode} + ")");
-
-    const auto* unix_sock = FindSocket(p_sample, parent_unix.Get());
-    Require(unix_sock != nullptr, "Unix socket to child present");
-    Require(resource_wire::HasFlag(unix_sock->flags_,
-                                   resource_wire::SocketFlags::PeerProcess) &&
-                unix_sock->peer_pid_ == static_cast<std::uint32_t>(child) &&
-                std::string_view{unix_sock->peer_comm_.data()} == "peer-worker",
-            std::string{"Unix socket resolves child peer process ("} +
-                std::string{p_mode} + ")");
-
-    const auto* self_sock = FindSocket(p_sample, self_accepted.Get());
-    Require(self_sock != nullptr, "self-connected socket present");
+    Require(has_child_peer(p_sample, tcp_to_child.Get()),
+            std::string{"TCP4 peer ("} + std::string{p_mode} + ")");
     Require(
-        resource_wire::HasFlag(self_sock->flags_,
-                               resource_wire::SocketFlags::PeerProcess) &&
-            self_sock->peer_pid_ == static_cast<std::uint32_t>(::getpid()) &&
-            self_sock->peer_comm_[0] != '\0',
-        std::string{"self-connected socket resolves own process ("} +
-            std::string{p_mode} + ")");
-
+        has_child_peer(p_sample, tcp_unaccepted.Get()),
+        std::string{"TCP4 LISTEN fallback peer ("} + std::string{p_mode} + ")");
+    Require(has_child_peer(p_sample, parent_udp.Get()),
+            std::string{"UDP4 peer ("} + std::string{p_mode} + ")");
+    Require(has_child_peer(p_sample, parent_unix.Get()),
+            std::string{"Unix peer ("} + std::string{p_mode} + ")");
+    if (tcp4_to_dual_v6)
+    {
+      Require(has_child_peer(p_sample, tcp4_to_dual_v6.Get()),
+              std::string{"Dual-stack IPv4->IPv6 peer ("} +
+                  std::string{p_mode} + ")");
+    }
+    if (tcp6_to_child)
+    {
+      Require(has_child_peer(p_sample, tcp6_to_child.Get()),
+              std::string{"TCP6 peer ("} + std::string{p_mode} + ")");
+    }
+    const auto* self_sock = FindSocket(p_sample, self_accepted.Get());
+    Require(
+        self_sock != nullptr &&
+            resource_wire::HasFlag(self_sock->flags_,
+                                   resource_wire::SocketFlags::PeerProcess) &&
+            self_sock->peer_pid_ == static_cast<std::uint32_t>(::getpid()),
+        std::string{"self-connected peer ("} + std::string{p_mode} + ")");
     if (const auto* listen_sock = FindSocket(p_sample, self_listener.Get()))
     {
       Require(!resource_wire::HasFlag(listen_sock->flags_,
@@ -4105,23 +4313,205 @@ void TestResourceProbePeerProcess()
     }
   };
 
-  // Direct path.
-  ResourceProbe direct_probe;
-  check_sample(direct_probe.Sample(::getpid(), host), "direct");
-  // Second direct sample hits the peer inode cache.
-  check_sample(direct_probe.Sample(::getpid(), host), "direct-cached");
+  // 1) Direct path + warm cache hit + TTL expiry.
+  ResourceProbe direct_probe{ResourceProbe::kSocketCacheCapacities,
+                             PeerScanBounds{.cache_ttl_ = 5s}};
+  check_all(sample_until_resolved(direct_probe, false, nullptr, 100s),
+            "direct");
+  const auto steps_after_resolve = direct_probe.PeerScanSteps();
+  const auto cached_hit = direct_probe.Sample(
+      ::getpid(), host, ResourceSampleOptions{.now_ = 102s});
+  check_all(cached_hit, "direct-cached");
+  Require(direct_probe.PeerScanSteps() == steps_after_resolve,
+          "warm peer cache hit runs no /proc scan step");
+  // Past cache_ttl_ (5s), entries expire and trigger a fresh scan.
+  static_cast<void>(direct_probe.Sample(::getpid(), host,
+                                        ResourceSampleOptions{.now_ = 120s}));
+  Require(direct_probe.PeerScanSteps() > steps_after_resolve,
+          "expired peer cache entries trigger a fresh scan");
 
-  // Shared-cache path.
+  // 2) Shared-cache path.
   constexpr std::size_t kRoomy = 65536;
   ResourceProbe shared_probe{{kRoomy, kRoomy, kRoomy, kRoomy, kRoomy}};
   ResourceTargetState state;
-  check_sample(
-      shared_probe.Sample(::getpid(), host,
-                          ResourceSampleOptions{.now_ = 100s,
-                                                .share_sockets_ = true,
-                                                .refresh_socket_cache_ = true,
-                                                .target_state_ = &state}),
-      "shared");
+  check_all(sample_until_resolved(shared_probe, true, &state, 200s), "shared");
+
+  // 3) Resumable multi-step scan with tiny per-step caps proves progress is
+  // preserved across ticks instead of restarting from PID 1.
+  ResourceProbe tiny_probe{ResourceProbe::kSocketCacheCapacities,
+                           PeerScanBounds{.max_entries_per_step_ = 32,
+                                          .max_links_per_step_ = 32,
+                                          .max_links_per_proc_ = 512,
+                                          .cache_ttl_ = 30s,
+                                          .pass_cooldown_ = 10s}};
+  const auto first_step =
+      tiny_probe.Sample(::getpid(), host, ResourceSampleOptions{.now_ = 300s});
+  Require(tiny_probe.PeerScanSteps() == 1 &&
+              !has_child_peer(first_step, tcp_to_child.Get()),
+          "tiny step cap stops before reaching newly forked high PID");
+  bool resolved_multi_step = false;
+  for (int step = 1; step < 400 && !resolved_multi_step; ++step)
+  {
+    const auto s = tiny_probe.Sample(
+        ::getpid(), host, ResourceSampleOptions{.now_ = 300s + step * 100ms});
+    resolved_multi_step = has_child_peer(s, tcp_to_child.Get());
+  }
+  Require(resolved_multi_step && tiny_probe.PeerScanSteps() > 1,
+          "resumable scan eventually reaches and resolves high PID");
+
+  // 4) Negative caching & pass cooldown: with max_links_per_proc_ = 0, a
+  // complete pass finds nothing, negatively caches the peer inodes, and
+  // enforces pass_cooldown_ before starting another pass.
+  ResourceProbe neg_probe{ResourceProbe::kSocketCacheCapacities,
+                          PeerScanBounds{.max_entries_per_step_ = 10000,
+                                         .max_links_per_step_ = 10000,
+                                         .max_links_per_proc_ = 0,
+                                         .cache_ttl_ = 5s,
+                                         .pass_cooldown_ = 5s}};
+  const auto neg1 =
+      neg_probe.Sample(::getpid(), host, ResourceSampleOptions{.now_ = 400s});
+  Require(!has_child_peer(neg1, tcp_to_child.Get()) &&
+              neg_probe.PeerScanPasses() == 1,
+          "complete pass with zero per-proc links finishes pass 1");
+  const auto steps_after_neg = neg_probe.PeerScanSteps();
+  static_cast<void>(
+      neg_probe.Sample(::getpid(), host, ResourceSampleOptions{.now_ = 402s}));
+  Require(neg_probe.PeerScanSteps() == steps_after_neg,
+          "negative cache and pass cooldown suppress rescan within 5 s");
+  static_cast<void>(
+      neg_probe.Sample(::getpid(), host, ResourceSampleOptions{.now_ = 407s}));
+  Require(neg_probe.PeerScanSteps() > steps_after_neg,
+          "expired negative cache + cooldown allows next pass");
+
+  // 5) Dual-stack NeedsDualStackPeer test on a child process that has ONLY a
+  // single TCP4 socket connected to the parent's dual-stack IPv6 [::] server
+  // (no IPv6 sockets of its own -> would skip TCP6 without NeedsDualStackPeer).
+  if (ports.dual_v6_port_ != 0)
+  {
+    FileDescriptor parent_dual{
+        ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    const int v6only_off = 0;
+    static_cast<void>(::setsockopt(parent_dual.Get(), IPPROTO_IPV6, IPV6_V6ONLY,
+                                   &v6only_off, sizeof(v6only_off)));
+    sockaddr_in6 pdaddr{};
+    pdaddr.sin6_family = AF_INET6;
+    pdaddr.sin6_addr = in6addr_any;
+    socklen_t pdlen = sizeof(pdaddr);
+    Require(
+        parent_dual &&
+            ::bind(parent_dual.Get(), reinterpret_cast<sockaddr*>(&pdaddr),
+                   pdlen) == 0 &&
+            ::listen(parent_dual.Get(), 4) == 0 &&
+            ::getsockname(parent_dual.Get(),
+                          reinterpret_cast<sockaddr*>(&pdaddr), &pdlen) == 0,
+        "parent dual-stack listener");
+    const std::uint16_t pdport = ::ntohs(pdaddr.sin6_port);
+    int ds_ready[2]{};
+    int ds_stop[2]{};
+    Require(
+        ::pipe2(ds_ready, O_CLOEXEC) == 0 && ::pipe2(ds_stop, O_CLOEXEC) == 0,
+        "dual-stack test pipes");
+    const pid_t v4_client_pid = ::fork();
+    Require(v4_client_pid >= 0, "fork v4-only client");
+    if (v4_client_pid == 0)
+    {
+      // Close all inherited sockets so the child owns ONLY one TCP4 socket.
+      self_listener.Reset();
+      self_client.Reset();
+      self_accepted.Reset();
+      parent_unix.Reset();
+      parent_udp.Reset();
+      tcp_to_child.Reset();
+      tcp_unaccepted.Reset();
+      tcp4_to_dual_v6.Reset();
+      tcp6_to_child.Reset();
+      parent_dual.Reset();
+      ready_fd.Reset();
+      stop_fd.Reset();
+      ::close(ds_ready[0]);
+      ::close(ds_stop[1]);
+      FileDescriptor cfd{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+      sockaddr_in dst{};
+      dst.sin_family = AF_INET;
+      dst.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+      dst.sin_port = ::htons(pdport);
+      if (!cfd || ::connect(cfd.Get(), reinterpret_cast<const sockaddr*>(&dst),
+                            sizeof(dst)) != 0)
+      {
+        ::_exit(1);
+      }
+      const std::uint32_t fd_num = static_cast<std::uint32_t>(cfd.Get());
+      static_cast<void>(::write(ds_ready[1], &fd_num, sizeof(fd_num)));
+      char ch = 0;
+      static_cast<void>(::read(ds_stop[0], &ch, 1));
+      ::_exit(0);
+    }
+    ::close(ds_ready[1]);
+    ::close(ds_stop[0]);
+    FileDescriptor ds_ready_fd{ds_ready[0]};
+    FileDescriptor ds_stop_fd{ds_stop[1]};
+    FileDescriptor ds_accepted{
+        ::accept4(parent_dual.Get(), nullptr, nullptr, SOCK_CLOEXEC)};
+    std::uint32_t v4_client_fd = 0;
+    Require(ds_accepted && ::read(ds_ready_fd.Get(), &v4_client_fd,
+                                  sizeof(v4_client_fd)) ==
+                               static_cast<ssize_t>(sizeof(v4_client_fd)),
+            "v4-only client connected to parent dual-stack listener");
+    ResourceProbe ds_probe;
+    bool ds_matched = false;
+    for (int step = 0; step < 64 && !ds_matched; ++step)
+    {
+      const auto s =
+          ds_probe.Sample(v4_client_pid, host,
+                          ResourceSampleOptions{.now_ = 500s + step * 100ms});
+      const auto* sock = FindSocket(s, static_cast<int>(v4_client_fd));
+      ds_matched = sock != nullptr &&
+                   resource_wire::HasFlag(
+                       sock->flags_, resource_wire::SocketFlags::PeerProcess) &&
+                   sock->peer_pid_ == static_cast<std::uint32_t>(::getpid());
+    }
+    Require(ds_matched,
+            "TCP4-only target resolves dual-stack IPv6 peer via "
+            "NeedsDualStackPeer");
+
+    // 6) Multi-target fairness: alternating two targets (parent + child)
+    // shares one pending queue and resolves BOTH without starvation.
+    ResourceProbe fair_probe{ResourceProbe::kSocketCacheCapacities,
+                             PeerScanBounds{.max_entries_per_step_ = 64,
+                                            .max_links_per_step_ = 64,
+                                            .max_links_per_proc_ = 512,
+                                            .cache_ttl_ = 30s,
+                                            .pass_cooldown_ = 10s}};
+    bool t0_resolved = false;
+    bool t1_resolved = false;
+    for (int step = 0; step < 128 && !(t0_resolved && t1_resolved); ++step)
+    {
+      const auto t = 600s + step * 200ms;
+      const auto s0 =
+          fair_probe.Sample(::getpid(), host, ResourceSampleOptions{.now_ = t});
+      if (has_child_peer(s0, tcp_to_child.Get()))
+      {
+        t0_resolved = true;
+      }
+      const auto s1 = fair_probe.Sample(
+          v4_client_pid, host, ResourceSampleOptions{.now_ = t + 100ms});
+      const auto* sock1 = FindSocket(s1, static_cast<int>(v4_client_fd));
+      if (sock1 != nullptr &&
+          resource_wire::HasFlag(sock1->flags_,
+                                 resource_wire::SocketFlags::PeerProcess) &&
+          sock1->peer_pid_ == static_cast<std::uint32_t>(::getpid()))
+      {
+        t1_resolved = true;
+      }
+    }
+    Require(t0_resolved && t1_resolved,
+            "shared pending queue resolves both targets without starvation");
+
+    const char ds_done = 'q';
+    static_cast<void>(::write(ds_stop_fd.Get(), &ds_done, 1));
+    int ds_status = 0;
+    ::waitpid(v4_client_pid, &ds_status, 0);
+  }
 
   const char done = 'q';
   static_cast<void>(::write(stop_fd.Get(), &done, 1));

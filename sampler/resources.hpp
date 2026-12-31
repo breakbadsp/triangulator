@@ -314,6 +314,17 @@ static_assert(SocketCacheBucketSize(std::chrono::seconds{2},
 static_assert(SocketCacheBucketSize(std::chrono::seconds{60},
                                     std::chrono::milliseconds{200}) == 5);
 
+// Bounds on the shared resumable /proc peer-process scan. Exposed so tests
+// can exercise multi-step resumption, truncation, cooldown, and TTL expiry.
+struct PeerScanBounds
+{
+  std::size_t max_entries_per_step_ = 512;
+  std::size_t max_links_per_step_ = 512;
+  std::size_t max_links_per_proc_ = 512;
+  Nanoseconds cache_ttl_ = std::chrono::seconds{10};
+  Nanoseconds pass_cooldown_ = std::chrono::seconds{10};
+};
+
 class ResourceProbe final
 {
  public:
@@ -332,14 +343,10 @@ class ResourceProbe final
   // socket count exceeded its fixed buffer.
   static constexpr Nanoseconds kSocketOverflowBackoff =
       std::chrono::seconds{10};
-  // Bounds on local peer-process resolution (/proc/<pid>/fd -> comm).
+  // Fixed capacities for local peer-process lookup (allocated once at startup).
   static constexpr std::size_t kMaxPeerIndex = 8192;
   static constexpr std::size_t kPeerCacheCapacity = 256;
-  static constexpr Nanoseconds kPeerCacheTtl = std::chrono::seconds{10};
-  static constexpr Nanoseconds kPeerScanCooldown = std::chrono::seconds{1};
-  static constexpr std::size_t kMaxPeerScanProcs = 1024;
-  static constexpr std::size_t kMaxPeerScanLinks = 8192;
-  static constexpr std::size_t kMaxPeerScanLinksPerProc = 1024;
+  static constexpr std::size_t kMaxPendingPeerInodes = 64;
   // Per-family socket cache capacities reserved once at startup (8,192
   // sockets, ~1.25 MiB total across the single shared ResourceProbe).
   static constexpr std::array<std::size_t, 5> kSocketCacheCapacities{
@@ -355,10 +362,12 @@ class ResourceProbe final
   {
   }
 
-  // Explicit capacities for tests exercising overflow and backoff without
-  // creating thousands of OS sockets.
-  explicit ResourceProbe(std::array<std::size_t, 5> p_socket_cache_capacities)
-      : diag_buffer_(kDiagBufferSize)
+  // Explicit capacities and scan bounds for tests exercising overflow,
+  // backoff, resumption, cooldown, and TTL expiry without thousands of OS
+  // sockets or waiting real seconds.
+  explicit ResourceProbe(std::array<std::size_t, 5> p_socket_cache_capacities,
+                         PeerScanBounds p_peer_bounds = {})
+      : diag_buffer_(kDiagBufferSize), peer_bounds_(p_peer_bounds)
   {
     socket_fds_.reserve(kMaxDescriptorLinks);
     peer_index_.reserve(kMaxPeerIndex);
@@ -391,7 +400,15 @@ class ResourceProbe final
       family.overflowed_at_ = Nanoseconds{0};
     }
     peer_inode_cache_ = {};
-    has_peer_scan_ = false;
+    pending_peers_ = {};
+    pending_peer_count_ = 0;
+    pending_peer_evict_ = 0;
+    peer_fd_dir_.reset();
+    peer_proc_dir_.reset();
+    peer_fd_pid_ = 0;
+    peer_fd_comm_.reset();
+    peer_fd_links_ = 0;
+    has_peer_pass_ = false;
   }
 
   [[nodiscard]] std::uint64_t SocketDiagDumps() const noexcept
@@ -405,6 +422,14 @@ class ResourceProbe final
   [[nodiscard]] std::uint64_t SocketCacheOverflows() const noexcept
   {
     return cache_overflows_;
+  }
+  [[nodiscard]] std::uint64_t PeerScanSteps() const noexcept
+  {
+    return peer_scan_steps_;
+  }
+  [[nodiscard]] std::uint64_t PeerScanPasses() const noexcept
+  {
+    return peer_scan_passes_;
   }
 
   // The result views the probe's storage until the next call.
@@ -484,6 +509,12 @@ class ResourceProbe final
     std::array<char, 16> comm_{};
     Nanoseconds cached_at_{0};
     bool valid_ = false;
+  };
+
+  struct PendingPeerInode
+  {
+    std::uint64_t inode_ = 0;
+    bool in_active_pass_ = false;
   };
 
   struct NormalizedIp
@@ -1087,7 +1118,7 @@ class ResourceProbe final
     {
       if (entry.valid_ && entry.inode_ == p_inode &&
           p_now >= entry.cached_at_ &&
-          p_now - entry.cached_at_ <= kPeerCacheTtl)
+          p_now - entry.cached_at_ <= peer_bounds_.cache_ttl_)
       {
         return &entry;
       }
@@ -1109,7 +1140,7 @@ class ResourceProbe final
         break;
       }
       const bool reusable = !entry.valid_ || p_now < entry.cached_at_ ||
-                            p_now - entry.cached_at_ > kPeerCacheTtl;
+                            p_now - entry.cached_at_ > peer_bounds_.cache_ttl_;
       if (reusable)
       {
         if (!slot_reusable)
@@ -1134,140 +1165,270 @@ class ResourceProbe final
     }
   }
 
-  // Bounded /proc/<pid>/fd scan for at most kMaxSockets unresolved peer
-  // inodes. Stops as soon as every wanted inode is found. Allocates nothing.
-  void ScanProcForPeerInodes(int p_self_pid, Nanoseconds p_now,
-                             std::span<const std::uint64_t> p_wanted)
+  void EnqueuePendingPeer(std::uint64_t p_inode) noexcept
   {
-    Directory proc_dir{"/proc"};
-    if (!proc_dir)
+    for (std::size_t idx = 0; idx < pending_peer_count_; ++idx)
+    {
+      if (pending_peers_[idx].inode_ == p_inode)
+      {
+        return;
+      }
+    }
+    if (pending_peer_count_ < pending_peers_.size())
+    {
+      pending_peers_[pending_peer_count_++] = {p_inode, false};
+      return;
+    }
+    pending_peers_[pending_peer_evict_] = {p_inode, false};
+    pending_peer_evict_ = (pending_peer_evict_ + 1) % pending_peers_.size();
+  }
+
+  [[nodiscard]] bool IsPendingPeer(std::uint64_t p_inode) const noexcept
+  {
+    for (std::size_t idx = 0; idx < pending_peer_count_; ++idx)
+    {
+      if (pending_peers_[idx].inode_ == p_inode)
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void RemovePendingPeer(std::uint64_t p_inode) noexcept
+  {
+    for (std::size_t idx = 0; idx < pending_peer_count_; ++idx)
+    {
+      if (pending_peers_[idx].inode_ == p_inode)
+      {
+        pending_peers_[idx] = pending_peers_[--pending_peer_count_];
+        return;
+      }
+    }
+  }
+
+  // Matches any queued peer inodes against the target's already-read
+  // socket_fds_, resolving monitored peers without touching /proc again.
+  void ResolvePendingFromOwnSockets(int p_pid, Nanoseconds p_now)
+  {
+    if (pending_peer_count_ == 0 || socket_fds_.empty())
     {
       return;
     }
-    std::array<bool, resource_wire::kMaxSockets> resolved{};
-    std::size_t resolved_count = 0;
-    std::size_t procs_scanned = 0;
-    std::size_t links_scanned = 0;
-    bool truncated = false;
-    std::array<char, 64> link;
-    for (;;)
+    std::optional<std::array<char, 16>> own_comm;
+    std::size_t idx = 0;
+    while (idx < pending_peer_count_)
     {
-      const auto next_proc = proc_dir.Next();
-      if (!next_proc || !*next_proc)
+      const auto inode = pending_peers_[idx].inode_;
+      if (!std::ranges::binary_search(socket_fds_, inode, {},
+                                      &SocketFd::inode_))
       {
-        break;
-      }
-      const auto pid = ParseNumber<int>(**next_proc);
-      if (!pid || *pid <= 0 || *pid == p_self_pid)
-      {
+        ++idx;
         continue;
       }
-      if (++procs_scanned > kMaxPeerScanProcs)
+      if (!own_comm)
       {
-        truncated = true;
-        break;
-      }
-      Directory fd_dir{FixedString{"/proc/{}/fd", *pid}.CStr()};
-      if (!fd_dir)
-      {
-        continue;
-      }
-      std::optional<std::array<char, 16>> pid_comm;
-      std::size_t proc_links = 0;
-      for (;;)
-      {
-        const auto next_fd = fd_dir.Next();
-        if (!next_fd || !*next_fd)
-        {
-          break;
-        }
-        if (!ParseNumber<std::uint32_t>(**next_fd))
-        {
-          continue;
-        }
-        if (++proc_links > kMaxPeerScanLinksPerProc)
-        {
-          truncated = true;
-          break;
-        }
-        if (++links_scanned > kMaxPeerScanLinks)
-        {
-          truncated = true;
-          break;
-        }
-        const auto length = ::readlinkat(fd_dir.Fd(), (*next_fd)->data(),
-                                         link.data(), link.size());
-        if (length <= 0)
-        {
-          if (errno == EACCES || errno == EPERM)
-          {
-            break;
-          }
-          continue;
-        }
-        const std::string_view target{link.data(),
-                                      static_cast<std::size_t>(length)};
-        if (!target.starts_with("socket:[") || !target.ends_with(']'))
-        {
-          continue;
-        }
-        const auto inode =
-            ParseNumber<std::uint64_t>(target.substr(8, target.size() - 9));
-        if (!inode)
-        {
-          continue;
-        }
-        const auto found = std::ranges::lower_bound(p_wanted, *inode);
-        if (found == p_wanted.end() || *found != *inode)
-        {
-          continue;
-        }
-        const auto idx = static_cast<std::size_t>(found - p_wanted.begin());
-        if (resolved[idx])
-        {
-          continue;
-        }
-        if (!pid_comm)
-        {
-          pid_comm = ReadProcessComm(*pid);
-          if (!pid_comm)
-          {
-            break;
-          }
-        }
-        StorePeerCache(*inode, static_cast<std::uint32_t>(*pid), *pid_comm,
-                       p_now);
-        resolved[idx] = true;
-        if (++resolved_count == p_wanted.size())
+        own_comm = ReadProcessComm(p_pid);
+        if (!own_comm)
         {
           return;
         }
       }
-      if (links_scanned > kMaxPeerScanLinks)
+      StorePeerCache(inode, static_cast<std::uint32_t>(p_pid), *own_comm,
+                     p_now);
+      pending_peers_[idx] = pending_peers_[--pending_peer_count_];
+    }
+    if (pending_peer_count_ == 0)
+    {
+      peer_fd_dir_.reset();
+      peer_proc_dir_.reset();
+      peer_fd_pid_ = 0;
+      peer_fd_comm_.reset();
+      peer_fd_links_ = 0;
+    }
+  }
+
+  // Advances one shared resumable /proc/<pid>/fd pass across all targets by
+  // at most max_entries_per_step_ /proc entries and max_links_per_step_
+  // readlinkat calls. Allocates nothing.
+  void StepPeerProcScan(Nanoseconds p_now)
+  {
+    if (pending_peer_count_ == 0)
+    {
+      peer_fd_dir_.reset();
+      peer_proc_dir_.reset();
+      peer_fd_pid_ = 0;
+      peer_fd_comm_.reset();
+      peer_fd_links_ = 0;
+      return;
+    }
+    if (!peer_proc_dir_)
+    {
+      if (has_peer_pass_ && p_now >= peer_pass_start_ &&
+          p_now < peer_next_pass_at_)
       {
-        break;
+        return;
+      }
+      peer_proc_dir_.emplace("/proc");
+      if (!*peer_proc_dir_)
+      {
+        peer_proc_dir_.reset();
+        return;
+      }
+      peer_pass_start_ = p_now;
+      for (std::size_t idx = 0; idx < pending_peer_count_; ++idx)
+      {
+        pending_peers_[idx].in_active_pass_ = true;
       }
     }
-    if (!truncated)
+    ++peer_scan_steps_;
+    std::size_t entries_this_step = 0;
+    std::size_t links_this_step = 0;
+    std::array<char, 64> link;
+    while (pending_peer_count_ > 0)
     {
-      for (std::size_t idx = 0; idx < p_wanted.size(); ++idx)
+      if (peer_fd_dir_)
       {
-        if (!resolved[idx])
+        while (pending_peer_count_ > 0)
         {
-          StorePeerCache(p_wanted[idx], 0, {}, p_now);
+          if (peer_fd_links_ >= peer_bounds_.max_links_per_proc_)
+          {
+            peer_fd_dir_.reset();
+            peer_fd_pid_ = 0;
+            peer_fd_comm_.reset();
+            peer_fd_links_ = 0;
+            break;
+          }
+          if (links_this_step >= peer_bounds_.max_links_per_step_)
+          {
+            return;
+          }
+          const auto next_fd = peer_fd_dir_->Next();
+          if (!next_fd || !*next_fd)
+          {
+            peer_fd_dir_.reset();
+            peer_fd_pid_ = 0;
+            peer_fd_comm_.reset();
+            peer_fd_links_ = 0;
+            break;
+          }
+          if (!ParseNumber<std::uint32_t>(**next_fd))
+          {
+            continue;
+          }
+          ++links_this_step;
+          ++peer_fd_links_;
+          const auto length = ::readlinkat(
+              peer_fd_dir_->Fd(), (*next_fd)->data(), link.data(), link.size());
+          if (length <= 0)
+          {
+            if (errno == EACCES || errno == EPERM)
+            {
+              peer_fd_dir_.reset();
+              peer_fd_pid_ = 0;
+              peer_fd_comm_.reset();
+              peer_fd_links_ = 0;
+              break;
+            }
+            continue;
+          }
+          const std::string_view target{link.data(),
+                                        static_cast<std::size_t>(length)};
+          if (!target.starts_with("socket:[") || !target.ends_with(']'))
+          {
+            continue;
+          }
+          const auto inode =
+              ParseNumber<std::uint64_t>(target.substr(8, target.size() - 9));
+          if (!inode || !IsPendingPeer(*inode))
+          {
+            continue;
+          }
+          if (!peer_fd_comm_)
+          {
+            peer_fd_comm_ = ReadProcessComm(peer_fd_pid_);
+            if (!peer_fd_comm_)
+            {
+              peer_fd_dir_.reset();
+              peer_fd_pid_ = 0;
+              peer_fd_links_ = 0;
+              break;
+            }
+          }
+          StorePeerCache(*inode, static_cast<std::uint32_t>(peer_fd_pid_),
+                         *peer_fd_comm_, p_now);
+          RemovePendingPeer(*inode);
+          if (pending_peer_count_ == 0)
+          {
+            peer_fd_dir_.reset();
+            peer_proc_dir_.reset();
+            peer_fd_pid_ = 0;
+            peer_fd_comm_.reset();
+            peer_fd_links_ = 0;
+            return;
+          }
         }
+        continue;
       }
+      if (entries_this_step >= peer_bounds_.max_entries_per_step_)
+      {
+        return;
+      }
+      const auto next_proc = peer_proc_dir_->Next();
+      if (!next_proc)
+      {
+        peer_proc_dir_.reset();
+        return;
+      }
+      if (!*next_proc)
+      {
+        ++peer_scan_passes_;
+        peer_proc_dir_.reset();
+        // Every inode queued before this pass began was not found anywhere in
+        // /proc; negatively cache it so unreadable or closed peers back off.
+        std::size_t idx = 0;
+        while (idx < pending_peer_count_)
+        {
+          if (pending_peers_[idx].in_active_pass_)
+          {
+            StorePeerCache(pending_peers_[idx].inode_, 0, {}, p_now);
+            pending_peers_[idx] = pending_peers_[--pending_peer_count_];
+          }
+          else
+          {
+            ++idx;
+          }
+        }
+        has_peer_pass_ = true;
+        peer_next_pass_at_ = peer_pass_start_ + peer_bounds_.pass_cooldown_;
+        return;
+      }
+      ++entries_this_step;
+      const auto pid = ParseNumber<int>(**next_proc);
+      if (!pid || *pid <= 0)
+      {
+        continue;
+      }
+      peer_fd_dir_.emplace(FixedString{"/proc/{}/fd", *pid}.CStr());
+      if (!*peer_fd_dir_)
+      {
+        peer_fd_dir_.reset();
+        continue;
+      }
+      peer_fd_pid_ = *pid;
+      peer_fd_comm_.reset();
+      peer_fd_links_ = 0;
     }
   }
 
   void ResolvePeerProcesses(int p_pid, bool p_use_cache, Nanoseconds p_now,
                             std::span<resource_wire::Socket> p_sockets)
   {
+    ResolvePendingFromOwnSockets(p_pid, p_now);
     std::array<std::uint64_t, resource_wire::kMaxSockets> peer_inodes{};
-    std::array<std::uint64_t, resource_wire::kMaxSockets> wanted{};
-    std::size_t wanted_count = 0;
     std::optional<std::array<char, 16>> self_comm;
     bool self_comm_checked = false;
+    bool has_unresolved = false;
 
     for (std::size_t index = 0; index < p_sockets.size(); ++index)
     {
@@ -1302,27 +1463,14 @@ class ResourceProbe final
         }
         continue;
       }
-      wanted[wanted_count++] = peer_inode;
+      EnqueuePendingPeer(peer_inode);
+      has_unresolved = true;
     }
 
-    if (wanted_count == 0)
+    if (has_unresolved || pending_peer_count_ > 0)
     {
-      return;
+      StepPeerProcScan(p_now);
     }
-    const bool scan_allowed = !has_peer_scan_ || p_now < last_peer_scan_at_ ||
-                              p_now - last_peer_scan_at_ >= kPeerScanCooldown;
-    if (!scan_allowed)
-    {
-      return;
-    }
-    auto wanted_span = std::span{wanted}.first(wanted_count);
-    std::ranges::sort(wanted_span);
-    const auto dup = std::ranges::unique(wanted_span);
-    const auto unique_wanted = wanted_span.first(
-        static_cast<std::size_t>(dup.begin() - wanted_span.begin()));
-    has_peer_scan_ = true;
-    last_peer_scan_at_ = p_now;
-    ScanProcForPeerInodes(p_pid, p_now, unique_wanted);
 
     for (std::size_t index = 0; index < p_sockets.size(); ++index)
     {
@@ -1337,6 +1485,47 @@ class ResourceProbe final
       {
         p_sockets[index].SetPeerProcess(cached->pid_, CommView(cached->comm_));
       }
+    }
+  }
+
+  // Optional peer-only dual-stack lookup (UDP6 for UDP4, TCP6 for TCP4).
+  // Failures are ignored so an already-complete socket sample is never lost.
+  void DumpPeerOnlyFamily(std::size_t p_family_index)
+  {
+    constexpr std::array<std::pair<int, int>, 4> kInetFamilies{
+        std::pair{AF_INET, IPPROTO_UDP}, std::pair{AF_INET6, IPPROTO_UDP},
+        std::pair{AF_INET, IPPROTO_TCP}, std::pair{AF_INET6, IPPROTO_TCP}};
+    if (p_family_index == 0 || p_family_index > kInetFamilies.size())
+    {
+      return;
+    }
+    if (!diag_)
+    {
+      auto opened = SocketDiag::Open(diag_buffer_);
+      if (!opened)
+      {
+        return;
+      }
+      diag_.emplace(std::move(*opened));
+    }
+    const auto [family, protocol] = kInetFamilies[p_family_index - 1];
+    ++diag_dumps_;
+    const auto dumped = diag_->DumpInetFiltered(
+        static_cast<std::uint8_t>(family), static_cast<std::uint8_t>(protocol),
+        [](std::uint64_t) noexcept
+        {
+          return false;
+        },
+        [](const resource_wire::Socket&) noexcept
+        {
+        },
+        [&](const InetPeerSummary& p_summary) noexcept
+        {
+          RecordPeerSummary(p_summary);
+        });
+    if (!dumped && dumped.error() != EAFNOSUPPORT && dumped.error() != ENOENT)
+    {
+      diag_.reset();
     }
   }
 
@@ -1644,24 +1833,7 @@ class ResourceProbe final
       {
         if (NeedsDualStackPeer(family_index, false))
         {
-          ++diag_dumps_;
-          if (auto dumped = diag_->DumpInetFiltered(
-                  static_cast<std::uint8_t>(family),
-                  static_cast<std::uint8_t>(protocol),
-                  [](std::uint64_t) noexcept
-                  {
-                    return false;
-                  },
-                  [](const resource_wire::Socket&) noexcept
-                  {
-                  },
-                  record_summary);
-              !dumped && dumped.error() != EAFNOSUPPORT &&
-              dumped.error() != ENOENT)
-          {
-            Fail(p_sample, "inet dump", dumped.error());
-            return;
-          }
+          DumpPeerOnlyFamily(family_index);
         }
         break;
       }
@@ -1725,11 +1897,7 @@ class ResourceProbe final
         if ((family == 2 || family == 4) && !socket_cache_[family].valid_ &&
             NeedsDualStackPeer(family, true))
         {
-          if (!DumpOrMatchFamily(family, p_options, p_sample, totals, matched,
-                                 used_cached_family))
-          {
-            return;
-          }
+          DumpPeerOnlyFamily(family);
         }
         break;
       }
@@ -1898,9 +2066,21 @@ class ResourceProbe final
   // Capacities are reserved once at startup.
   std::vector<InetPeerSummary> peer_index_;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> unix_peers_;
+  PeerScanBounds peer_bounds_{};
   std::array<PeerInodeEntry, kPeerCacheCapacity> peer_inode_cache_{};
-  Nanoseconds last_peer_scan_at_{0};
-  bool has_peer_scan_ = false;
+  std::array<PendingPeerInode, kMaxPendingPeerInodes> pending_peers_{};
+  std::size_t pending_peer_count_ = 0;
+  std::size_t pending_peer_evict_ = 0;
+  std::optional<Directory> peer_proc_dir_;
+  std::optional<Directory> peer_fd_dir_;
+  int peer_fd_pid_ = 0;
+  std::optional<std::array<char, 16>> peer_fd_comm_;
+  std::size_t peer_fd_links_ = 0;
+  Nanoseconds peer_pass_start_{0};
+  Nanoseconds peer_next_pass_at_{0};
+  bool has_peer_pass_ = false;
+  std::uint64_t peer_scan_steps_ = 0;
+  std::uint64_t peer_scan_passes_ = 0;
   FullestSockets fullest_;
   Nanoseconds started_{0};  // the sample's clock_ reading at its start
   std::array<std::optional<Nanoseconds>, 2> tcp_ages_{};  // this sample's

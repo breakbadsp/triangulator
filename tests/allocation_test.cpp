@@ -348,20 +348,24 @@ int main()
               "thread sample with reopened files");
     }
     host_memory.Refresh(Nanoseconds{0}, Nanoseconds{0});
-    const auto sample = probe.Sample(pid, host_memory);
-    Require(sample.sockets_.size() == resource_wire::kMaxSockets &&
-                resource_wire::HasFlag(sample.flags_,
-                                       resource_wire::Flags::SocketsTruncated),
-            "resource sample keeps the fullest sockets");
-    const bool found_peer = std::ranges::any_of(
-        sample.sockets_,
-        [&](const resource_wire::Socket& p_socket)
-        {
-          return resource_wire::HasFlag(
-                     p_socket.flags_,
-                     resource_wire::SocketFlags::PeerProcess) &&
-                 p_socket.peer_pid_ == static_cast<std::uint32_t>(peer_child);
-        });
+    bool found_peer = false;
+    for (int step = 0; step < 32 && !found_peer; ++step)
+    {
+      const auto sample = probe.Sample(pid, host_memory);
+      Require(sample.sockets_.size() == resource_wire::kMaxSockets &&
+                  resource_wire::HasFlag(
+                      sample.flags_, resource_wire::Flags::SocketsTruncated),
+              "resource sample keeps the fullest sockets");
+      found_peer = std::ranges::any_of(
+          sample.sockets_,
+          [&](const resource_wire::Socket& p_socket)
+          {
+            return resource_wire::HasFlag(
+                       p_socket.flags_,
+                       resource_wire::SocketFlags::PeerProcess) &&
+                   p_socket.peer_pid_ == static_cast<std::uint32_t>(peer_child);
+          });
+    }
     Require(found_peer, "peer process resolved without allocating");
     // Shared sock_diag cache: deterministic cycle refresh (miss + sort),
     // cache hit, and overflow + backoff + warning must allocate nothing.

@@ -234,7 +234,7 @@
 
 - Driver: judged
 - Test: Open the wire-format HTML through both README links. Select all protocols, encode headers, and test 1, 10, 11, and 56 threads. Drop summaries and region parts, set 50% loss, and pause/resume.
-- Expected: Headers are 48/64/64 B; rows are 112/160/64 B. TMON uses 1/1/2/6 chunks. TRES needs a summary; TVMA needs complete region parts and keeps its old layout when incomplete. Drops log once; no script errors occur.
+- Expected: Headers are 48/64/64 B; rows are 112/176/64 B. TMON uses 1/1/2/6 chunks. TRES needs a summary; TVMA needs complete region parts and keeps its old layout when incomplete. Drops log once; no script errors occur.
 
 ## QA-011: Memory zoom page size and units
 
