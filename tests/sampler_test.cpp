@@ -4362,42 +4362,42 @@ void TestResourceProbePeerProcess()
   Require(resolved_multi_step && tiny_probe.PeerScanSteps() > 1,
           "resumable scan eventually reaches and resolves high PID");
 
-  // 4) Negative caching & pass cooldown after a MULTI-STEP pass whose wall
-  // duration exceeds pass_cooldown_: cooldown must be measured from pass
-  // completion, not pass start.
-  ResourceProbe neg_probe{ResourceProbe::kSocketCacheCapacities,
-                          PeerScanBounds{.max_entries_per_step_ = 64,
-                                         .max_links_per_step_ = 64,
-                                         .max_links_per_proc_ = 0,
-                                         .cache_ttl_ = 2s,
-                                         .negative_cache_ttl_ = 6s,
-                                         .pass_cooldown_ = 6s}};
-  Nanoseconds neg_now = 400s;
-  while (neg_probe.PeerScanPasses() == 0 && neg_now < 500s)
+  // Advance past the cooldown between the first two steps even in a small
+  // PID namespace. Expire each guard first so neither can mask the other.
+  const auto check_rescan =
+      [&](Nanoseconds p_negative_ttl, Nanoseconds p_cooldown)
   {
-    const auto s = neg_probe.Sample(::getpid(), host,
-                                    ResourceSampleOptions{.now_ = neg_now});
-    Require(!has_child_peer(s, tcp_to_child.Get()),
-            "zero per-proc link cap leaves peer unresolved");
-    neg_now += 2s;
-  }
-  const auto pass_finished_at = neg_now - 2s;
-  Require(neg_probe.PeerScanPasses() == 1 && neg_probe.PeerScanSteps() > 1 &&
-              pass_finished_at - 400s >= 6s,
-          "multi-step unresolved pass outlasts pass_cooldown_");
-  const auto steps_after_neg = neg_probe.PeerScanSteps();
-  // Immediately after completion (+2 s, inside 6 s cooldown from completion):
-  // neither negative cache nor cooldown may start another pass.
-  static_cast<void>(neg_probe.Sample(
-      ::getpid(), host, ResourceSampleOptions{.now_ = pass_finished_at + 2s}));
-  Require(neg_probe.PeerScanSteps() == steps_after_neg,
-          "post-completion cooldown suppresses rescan even when pass outlasted "
-          "cooldown");
-  // Past completion + 6 s: both negative cache and cooldown expired.
-  static_cast<void>(neg_probe.Sample(
-      ::getpid(), host, ResourceSampleOptions{.now_ = pass_finished_at + 8s}));
-  Require(neg_probe.PeerScanSteps() > steps_after_neg,
-          "expired negative cache + post-completion cooldown allows next pass");
+    ResourceProbe probe{ResourceProbe::kSocketCacheCapacities,
+                        PeerScanBounds{.max_entries_per_step_ = 32,
+                                       .max_links_per_proc_ = 0,
+                                       .negative_cache_ttl_ = p_negative_ttl,
+                                       .pass_cooldown_ = p_cooldown}};
+    constexpr auto kStart = 400s;
+    Nanoseconds now = kStart;
+    for (int step = 0; step < 100 && probe.PeerScanPasses() == 0; ++step)
+    {
+      now = kStart + step * 8s;
+      const auto sample =
+          probe.Sample(::getpid(), host, ResourceSampleOptions{.now_ = now});
+      Require(!has_child_peer(sample, tcp_to_child.Get()),
+              "zero per-proc link cap leaves peer unresolved");
+    }
+    const auto steps = probe.PeerScanSteps();
+    Require(probe.PeerScanPasses() == 1 && steps > 1 && now - kStart > 6s,
+            "multi-step unresolved pass outlasts both backoffs");
+    static_cast<void>(probe.Sample(::getpid(), host,
+                                   ResourceSampleOptions{.now_ = now + 4s}));
+    Require(probe.PeerScanSteps() == steps,
+            p_negative_ttl < p_cooldown
+                ? "cooldown starts at pass completion and outlasts cache"
+                : "negative cache suppresses rescan after cooldown");
+    static_cast<void>(probe.Sample(::getpid(), host,
+                                   ResourceSampleOptions{.now_ = now + 8s}));
+    Require(probe.PeerScanSteps() > steps,
+            "expired negative cache and cooldown allow next pass");
+  };
+  check_rescan(2s, 6s);
+  check_rescan(6s, 2s);
 
   // 5) Dual-stack NeedsDualStackPeer test on a child process that has ONLY a
   // single TCP4 socket connected to the parent's dual-stack IPv6 [::] server
