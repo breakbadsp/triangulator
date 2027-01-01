@@ -234,7 +234,7 @@
 
 - Driver: judged
 - Test: Open the wire-format HTML through both README links. Select all protocols, encode headers, and test 1, 10, 11, and 56 threads. Drop summaries and region parts, set 50% loss, and pause/resume.
-- Expected: Headers are 48/64/64 B; rows are 112/160/64 B. TMON uses 1/1/2/6 chunks. TRES needs a summary; TVMA needs complete region parts and keeps its old layout when incomplete. Drops log once; no script errors occur.
+- Expected: Headers are 48/64/64 B; rows are 112/176/64 B. TMON uses 1/1/2/6 chunks. TRES needs a summary; TVMA needs complete region parts and keeps its old layout when incomplete. Drops log once; no script errors occur.
 
 ## QA-011: Memory zoom page size and units
 
@@ -1108,3 +1108,10 @@
 - Driver: judged
 - Test: On a live instrumented target, brush/zoom into a past window on the pipeline lanes, then click "Back to live". Hide the browser tab and inspect network activity, then return to the tab. Finally pause the sampler until stale, then stop the target process.
 - Expected: Zooming replaces the Live panel with a one-line "Live paused" bar and stops polling `/api/pipeline/live`; clicking "Back to live" resumes polling. Hiding the tab pauses `/api/pipeline/live` polling and unhiding resumes it. When stale or stopped, the Live panel freezes the last snapshot with a "No data for …" or "Stopped at …" status instead of mixing stale or empty data.
+
+## QA-172: Local process names in Fullest sockets and socket buffer assessments
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Monitor a target process A talking over TCP and Unix domain sockets to an unmonitored local process B running under the same user, without configuring `[endpoints]` for B. Stall reading on A (to fill Recv-Q) and stall reading on B (to fill Send-Q or trigger a zero peer window), then inspect Fullest sockets, socket notes, hover readouts, and the Summary Assessment. Also test a monitored target peer over a Unix socket.
+- Expected: Fullest sockets shows A's process name under the Socket column and B's process name and PID alongside the address/path in Local → peer. Socket notes and Summary Assessment findings name A when A is not reading fast enough (`A is not keeping up reading … → B (addr)`) and name B when B is not taking data (`B (addr) is not taking data`). A monitored target peer connected over a Unix socket links directly to its dashboard.

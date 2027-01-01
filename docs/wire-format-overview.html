@@ -134,8 +134,8 @@
     <tr><td class="mono" style="color:var(--tmon)">TMON v2</td><td>sampler</td><td>48 B</td>
         <td>112 B per thread, max 10/datagram</td>
         <td>chunk / chunks (u8): up to 255 datagrams = 2550 threads</td><td>every interval (100–5000 ms)</td></tr>
-    <tr><td class="mono" style="color:var(--tres)">TRES v1</td><td>sampler</td><td>64 B</td>
-        <td>part 0: 140×u64 + 128 B cgroup path (1248 B body; 1312 B with header). parts 1..: ≤6 sockets × 160 B</td>
+    <tr><td class="mono" style="color:var(--tres)">TRES v2</td><td>sampler</td><td>64 B</td>
+        <td>part 0: 140×u64 + 128 B cgroup path (1248 B body; 1312 B with header). parts 1..: ≤6 sockets × 176 B</td>
         <td>part / parts (u8): 1 + ⌈sockets/6⌉, ≤24 sockets so ≤5 parts</td><td>5 s default (1–60)</td></tr>
     <tr><td class="mono" style="color:var(--tvma)">TVMA v1</td><td>sampler</td><td>64 B</td>
         <td>part 0: 17×u64 (136 B body; 200 B with header). parts 1..: ≤20 regions × 64 B</td>
@@ -148,7 +148,7 @@
   collector can match streams and reject late datagrams from an old session.</p>
 </div>
 </main>
-<footer>Checked against repo source (wire.hpp v2, resource_wire.hpp v1, memory_wire.hpp v1).
+<footer>Checked against repo source (wire.hpp v2, resource_wire.hpp v2, memory_wire.hpp v1).
 If a header changes, update this file together with <code>tests/wire.py</code>.</footer>
 
 <script>
@@ -212,7 +212,7 @@ const FORMATS = {
     title:"TRES: resource sample (common/resource_wire.hpp)", color:C.TRES,
     header:[
       f("magic",0,4,"str","'TRES'","TRES"),
-      f("version",4,1,"u8","1",1),
+      f("version",4,1,"u8","2",2),
       f("kind",5,1,"u8","1 Summary, 2 Sockets",1),
       f("part",6,1,"u8","this part, 0 = summary",0),
       f("parts",7,1,"u8","total parts in the sample (≤5)",4),
@@ -228,10 +228,10 @@ const FORMATS = {
       f("flags",56,4,"u32","OtherNetNS 1, DescriptorsHidden 2, ScanTruncated 4, SockDiagFailed 8, SocketsTruncated 16",0),
       f("reserved_end",60,4,"zero","must be 0",0),
     ],
-    row:{name:"Socket row (parts 1..)", size:160, fields:[
+    row:{name:"Socket row (parts 1..)", size:176, fields:[
       f("kind",0,1,"u8","1 tcp4 2 tcp6 3 udp4 4 udp6 5-7 unix",1),
       f("state",1,1,"u8","Linux TCP_* numbering",1),
-      f("flags",2,2,"u16","Memory 1, TcpInfo 2, TcpLimited 4, PeerWindow 8",3),
+      f("flags",2,2,"u16","Memory 1, TcpInfo 2, TcpLimited 4, PeerWindow 8, PeerProcess 16",3),
       f("fd",4,4,"u32","file descriptor",17),
       f("inode",8,8,"u64","socket inode",884422n),
       f("local_address",16,16,"raw","network byte order; unix path shares 32 B",""),
@@ -243,7 +243,9 @@ const FORMATS = {
       f("last_data_recv/sent_ms",116,8,"raw","2 × u32",""),
       f("reserved",124,4,"zero","must be 0",0),
       f("busy/rwnd/sndbuf_us",128,24,"raw","3 × u64 TCP limited times",""),
-      f("reserved_end",152,8,"zero","must be 0",0),
+      f("peer_pid",152,4,"u32","same-host peer PID (0 unless PeerProcess flag set)",0),
+      f("peer_comm",156,16,"str","same-host peer comm, NUL-terminated",""),
+      f("reserved_end",172,4,"zero","must be 0",0),
     ]},
     summary:"Part 0 body: 140 × u64 (PSI, fds, process io, socket queues, TCP states, net_* counters, memory limits, cgroup files, interface counters, process Vm sizes, host memory) then 128 B NUL-terminated cgroup path = 1248 B body, 1312 B with the header. Unknown values are 0xFFFF…FFFF.",
     parts:"part / parts", unit:"sockets", per:6,
@@ -252,13 +254,13 @@ const FORMATS = {
       "parts = 1 + ⌈sockets/6⌉",
       "Build Header (same for all parts) and EncodeSummary: kind=1, part=0, count=140",
       "EncodeSockets for part 1..: kind=2, part=n, count=rows (copy 6 rows per part)",
-      "Each part sent by its own sendto(); length = 64 + rows×160 (summary 1312)"],
+      "Each part sent by its own sendto(); length = 64 + rows×176 (summary 1312)"],
     decode:[
       "Magic TRES → resource_wire::Decode",
       "Check version, known flags, reserved bytes zero, 0 < parts ≤ 5, part < parts",
       "pid, clocks nonzero; interval 1000..60000",
       "Summary: part==0, count==140, size==1312, cgroup NUL-terminated",
-      "Sockets: part≥1, 1≤count≤6, size==64+count×160; each row kind 1..7, known flags, reserved zero",
+      "Sockets: part≥1, 1≤count≤6, size==64+count×176; each row kind 1..7, known flags, PeerProcess/reserved valid",
       "ResourceMonitor assembles by sequence. It publishes when all parts arrive, or after 2 s with a summary. Missing socket parts mark it incomplete; a missing summary discards the sample."]
   },
   TVMA: {

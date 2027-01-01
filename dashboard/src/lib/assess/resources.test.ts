@@ -308,3 +308,63 @@ test("socket findings name monitored counterparties and configured endpoint labe
     titles.join("\n"),
   );
 });
+
+test("socket findings name local target and same-host peer processes", () => {
+  const sample = resources();
+  sample.sockets.top = [
+    {
+      kind: "tcp4",
+      state: "LISTEN",
+      listener: true,
+      local: "0.0.0.0:8080",
+      rx_queue: 9,
+      tx_queue: 10,
+      accept_fill_pct: 90,
+    },
+    {
+      kind: "tcp4",
+      state: "ESTAB",
+      listener: false,
+      local: "127.0.0.1:8080",
+      remote: "127.0.0.1:51000",
+      peer_process: { pid: 4001, name: "loadgen" },
+      rx_queue: 120000,
+      tx_queue: 0,
+      rx_fill_pct: 92,
+      tx_fill_pct: 0,
+      tcp: {},
+    },
+    {
+      kind: "tcp4",
+      state: "ESTAB",
+      listener: false,
+      local: "127.0.0.1:41000",
+      remote: "127.0.0.1:5432",
+      peer_process: { pid: 5678, name: "postgres" },
+      rx_queue: 0,
+      tx_queue: 500000,
+      rx_fill_pct: 0,
+      tx_fill_pct: 91,
+      tcp: {},
+    },
+  ];
+  const findings = assessResources(sample, NOW, "orders-api");
+  const titles = findings.map((item) => item.title);
+  assert.ok(
+    titles.includes(
+      "Accept backlog of orders-api (0.0.0.0:8080) is 90.0% full",
+    ),
+    titles.join("\n"),
+  );
+  assert.ok(
+    titles.includes(
+      "orders-api is not keeping up reading 127.0.0.1:8080 → loadgen (127.0.0.1:51000)",
+    ),
+    titles.join("\n"),
+  );
+  const stuck = findings.find(
+    (item) => item.title === "postgres (127.0.0.1:5432) is not taking data",
+  );
+  assert.ok(stuck, titles.join("\n"));
+  assert.match(stuck.detail, /waiting to be sent from orders-api/);
+});

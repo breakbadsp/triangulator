@@ -715,6 +715,15 @@ class ResourceMonitor
     if (resource_wire::IsUnix(p_socket.kind_))
     {
       result.Set("path", ReadName(p_socket.UnixPath()));
+      if (p_resolver != nullptr &&
+          resource_wire::HasFlag(p_socket.flags_, SocketFlags::PeerProcess))
+      {
+        if (const auto peer = p_resolver->ResolveSocketByPid(
+                p_self_key, p_self_host, p_socket.peer_pid_))
+        {
+          result.Set("counterparty", CounterpartyJson(*peer));
+        }
+      }
     }
     else
     {
@@ -735,6 +744,17 @@ class ResourceMonitor
         {
           result.Set("counterparty", CounterpartyJson(*peer));
         }
+      }
+    }
+    // Beside "counterparty", not inside it: dashboards before this field
+    // reject unknown counterparty.kind values in recordings after a rollback.
+    if (resource_wire::HasFlag(p_socket.flags_, SocketFlags::PeerProcess))
+    {
+      const auto peer_name = ReadName(p_socket.peer_comm_);
+      if (p_socket.peer_pid_ != 0 && !peer_name.empty())
+      {
+        result.Set("peer_process", JsonObject{{"pid", p_socket.peer_pid_},
+                                              {"name", peer_name}});
       }
     }
     if (resource_wire::HasFlag(p_socket.flags_, SocketFlags::Memory))
@@ -1280,6 +1300,18 @@ class ResourceMonitor
                          socket.remote_port_);
           text(",\"remote\":");
           fitted &= AppendJsonString(p_out, endpoint.View());
+        }
+      }
+      if (HasFlag(socket.flags_, SocketFlags::PeerProcess) &&
+          socket.peer_pid_ != 0)
+      {
+        FixedText<SanitizedSize(16)> peer_name;
+        ReadNameInto(socket.peer_comm_, peer_name);
+        if (!peer_name.View().empty())
+        {
+          number(",\"peer_pid\":", socket.peer_pid_);
+          text(",\"peer_comm\":");
+          fitted &= AppendJsonString(p_out, peer_name.View());
         }
       }
       number(",\"rx_queue\":", socket.rx_queue_);

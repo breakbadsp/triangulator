@@ -70,6 +70,17 @@ function validateCounterparty(value: unknown) {
   }
   throw Error("Invalid recorded socket counterparty.");
 }
+function validatePeerProcess(value: unknown) {
+  if (value == null) return;
+  if (
+    !object(value) ||
+    !number(value.pid) ||
+    value.pid <= 0 ||
+    typeof value.name !== "string" ||
+    !value.name
+  )
+    throw Error("Invalid recorded socket peer process.");
+}
 function sample(value: unknown) {
   if (value === undefined) return;
   if (!object(value) || typeof value.available !== "boolean")
@@ -129,6 +140,7 @@ function sample(value: unknown) {
           "local remote path",
         );
         validateCounterparty(row.counterparty);
+        validatePeerProcess(row.peer_process);
         if (
           row.tcp !== undefined &&
           (!object(row.tcp) || !numericTree(row.tcp))

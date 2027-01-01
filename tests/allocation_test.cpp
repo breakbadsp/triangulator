@@ -203,6 +203,31 @@ int main()
     sockets[2 * index] = FileDescriptor{pair[0]};
     sockets[2 * index + 1] = FileDescriptor{pair[1]};
   }
+  // One Unix socket whose peer lives in a separate child process so
+  // ScanProcForPeerInodes (/proc/<pid>/fd -> comm) runs in the 0-alloc window.
+  int peer_pair[2]{};
+  int peer_stop[2]{};
+  Require(
+      ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, peer_pair) == 0 &&
+          ::pipe2(peer_stop, O_CLOEXEC) == 0,
+      "peer socketpair");
+  const pid_t peer_child = ::fork();
+  Require(peer_child >= 0, "fork peer child");
+  if (peer_child == 0)
+  {
+    ::close(peer_pair[0]);
+    ::close(peer_stop[1]);
+    ::prctl(PR_SET_NAME, "alloc-peer", 0, 0, 0);
+    char stop = 0;
+    static_cast<void>(::read(peer_stop[0], &stop, 1));
+    ::_exit(0);
+  }
+  ::close(peer_pair[1]);
+  ::close(peer_stop[0]);
+  FileDescriptor peer_socket{peer_pair[0]};
+  FileDescriptor peer_stop_fd{peer_stop[1]};
+  const char peer_byte = 'p';
+  Require(::write(peer_socket.Get(), &peer_byte, 1) == 1, "rank peer socket");
   const int pid = ::getpid();
   // One cache keeps /proc files open. The other has no descriptor budget, so
   // its threads build their paths and reopen their files every tick.
@@ -323,11 +348,25 @@ int main()
               "thread sample with reopened files");
     }
     host_memory.Refresh(Nanoseconds{0}, Nanoseconds{0});
-    const auto sample = probe.Sample(pid, host_memory);
-    Require(sample.sockets_.size() == resource_wire::kMaxSockets &&
-                resource_wire::HasFlag(sample.flags_,
-                                       resource_wire::Flags::SocketsTruncated),
-            "resource sample keeps the fullest sockets");
+    bool found_peer = false;
+    for (int step = 0; step < 32 && !found_peer; ++step)
+    {
+      const auto sample = probe.Sample(pid, host_memory);
+      Require(sample.sockets_.size() == resource_wire::kMaxSockets &&
+                  resource_wire::HasFlag(
+                      sample.flags_, resource_wire::Flags::SocketsTruncated),
+              "resource sample keeps the fullest sockets");
+      found_peer = std::ranges::any_of(
+          sample.sockets_,
+          [&](const resource_wire::Socket& p_socket)
+          {
+            return resource_wire::HasFlag(
+                       p_socket.flags_,
+                       resource_wire::SocketFlags::PeerProcess) &&
+                   p_socket.peer_pid_ == static_cast<std::uint32_t>(peer_child);
+          });
+    }
+    Require(found_peer, "peer process resolved without allocating");
     // Shared sock_diag cache: deterministic cycle refresh (miss + sort),
     // cache hit, and overflow + backoff + warning must allocate nothing.
     const Nanoseconds sample_time = Nanoseconds{tick + 1} * 20'000'000'000;
@@ -384,6 +423,9 @@ int main()
                 tick);
   }
   const auto during = allocation_count - before;
+  peer_stop_fd.Reset();
+  int peer_status = 0;
+  ::waitpid(peer_child, &peer_status, 0);
   std::printf("heap allocations after startup: %zu\n", during);
   PIPE_SHUTDOWN();
   Require(pipemon_shm::ShmRing(pipemon::detail::g_header, 0)->read_idx_ > 0,

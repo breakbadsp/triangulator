@@ -18,6 +18,7 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -54,6 +55,17 @@ enum class SocketState : std::uint8_t
   return std::uint32_t{1} << std::to_underlying(p_state);
 }
 
+struct InetPeerSummary
+{
+  resource_wire::SocketKind kind_{};
+  std::uint8_t state_{};
+  std::uint16_t local_port_{};
+  std::uint16_t remote_port_{};
+  std::uint64_t inode_{};
+  std::array<std::uint8_t, 16> local_address_{};
+  std::array<std::uint8_t, 16> remote_address_{};
+};
+
 class SocketDiag
 {
  public:
@@ -88,14 +100,15 @@ class SocketDiag
   }
 
   // Calls p_visit(socket) for every TCP or UDP socket of p_family whose inode
-  // satisfies p_match(inode). Filtering before attribute decoding skips
-  // tcp_info and sk_meminfo parsing for sockets owned by other processes.
-  // TIME_WAIT and pending SYN_RECV entries belong to no descriptor and are
-  // skipped. Error: errno.
-  template <typename TMatch, typename TVisit>
+  // satisfies p_match(inode), and calls p_on_summary(summary) for every
+  // listening or connected socket seen in the dump (for local peer lookup).
+  // Filtering before attribute decoding skips tcp_info and sk_meminfo parsing
+  // for sockets owned by other processes. TIME_WAIT and pending SYN_RECV
+  // entries belong to no descriptor and are skipped. Error: errno.
+  template <typename TMatch, typename TVisit, typename THeaderVisit>
   [[nodiscard]] std::expected<void, int> DumpInetFiltered(
       std::uint8_t p_family, std::uint8_t p_protocol, TMatch&& p_match,
-      TVisit&& p_visit)
+      TVisit&& p_visit, THeaderVisit&& p_on_summary)
   {
     struct
     {
@@ -129,6 +142,24 @@ class SocketDiag
           }
           inet_diag_msg header{};
           std::memcpy(&header, p_payload.data(), sizeof(header));
+          const auto local_port = FromNetwork(header.id.idiag_sport);
+          const auto remote_port = FromNetwork(header.id.idiag_dport);
+          if (header.idiag_inode != 0 &&
+              (header.idiag_state == std::to_underlying(SocketState::Listen) ||
+               (local_port != 0 && remote_port != 0)))
+          {
+            InetPeerSummary summary;
+            summary.kind_ = kind;
+            summary.state_ = header.idiag_state;
+            summary.local_port_ = local_port;
+            summary.remote_port_ = remote_port;
+            summary.inode_ = header.idiag_inode;
+            std::memcpy(summary.local_address_.data(), header.id.idiag_src,
+                        ipv6 ? 16 : 4);
+            std::memcpy(summary.remote_address_.data(), header.id.idiag_dst,
+                        ipv6 ? 16 : 4);
+            p_on_summary(summary);
+          }
           if (!p_match(header.idiag_inode))
           {
             return true;
@@ -143,8 +174,8 @@ class SocketDiag
                       ipv6 ? 16 : 4);
           std::memcpy(socket.remote_address_.data(), header.id.idiag_dst,
                       ipv6 ? 16 : 4);
-          socket.local_port_ = FromNetwork(header.id.idiag_sport);
-          socket.remote_port_ = FromNetwork(header.id.idiag_dport);
+          socket.local_port_ = local_port;
+          socket.remote_port_ = remote_port;
           ForEachAttribute(
               p_payload.subspan(Align(sizeof(inet_diag_msg))),
               [&](std::uint16_t p_type, std::span<const std::byte> p_value)
@@ -161,6 +192,18 @@ class SocketDiag
           p_visit(socket);
           return true;
         });
+  }
+
+  template <typename TMatch, typename TVisit>
+  [[nodiscard]] std::expected<void, int> DumpInetFiltered(
+      std::uint8_t p_family, std::uint8_t p_protocol, TMatch&& p_match,
+      TVisit&& p_visit)
+  {
+    return DumpInetFiltered(p_family, p_protocol, std::forward<TMatch>(p_match),
+                            std::forward<TVisit>(p_visit),
+                            [](const InetPeerSummary&) noexcept
+                            {
+                            });
   }
 
   template <typename TVisit>
@@ -194,8 +237,8 @@ class SocketDiag
     message.header_.nlmsg_seq = ++sequence_;
     message.request_.sdiag_family = AF_UNIX;
     message.request_.udiag_states = ~0U;
-    message.request_.udiag_show =
-        UDIAG_SHOW_NAME | UDIAG_SHOW_RQLEN | UDIAG_SHOW_MEMINFO;
+    message.request_.udiag_show = UDIAG_SHOW_NAME | UDIAG_SHOW_PEER |
+                                  UDIAG_SHOW_RQLEN | UDIAG_SHOW_MEMINFO;
     return Dump(
         std::as_bytes(std::span{&message, 1}),
         [&](std::span<const std::byte> p_payload)
@@ -227,6 +270,7 @@ class SocketDiag
           }
           socket.state_ = header.udiag_state;
           socket.inode_ = header.udiag_ino;
+          std::uint64_t peer_inode = 0;
           ForEachAttribute(
               p_payload.subspan(Align(sizeof(unix_diag_msg))),
               [&](std::uint16_t p_type, std::span<const std::byte> p_value)
@@ -234,6 +278,13 @@ class SocketDiag
                 if (p_type == UNIX_DIAG_NAME)
                 {
                   ReadUnixName(p_value, socket);
+                }
+                else if (p_type == UNIX_DIAG_PEER &&
+                         p_value.size() >= sizeof(std::uint32_t))
+                {
+                  std::uint32_t peer = 0;
+                  std::memcpy(&peer, p_value.data(), sizeof(peer));
+                  peer_inode = peer;
                 }
                 else if (p_type == UNIX_DIAG_RQLEN &&
                          p_value.size() >= sizeof(unix_diag_rqlen))
@@ -248,7 +299,15 @@ class SocketDiag
                   ReadMemory(p_value, socket);
                 }
               });
-          p_visit(socket);
+          if constexpr (std::invocable<TVisit, const resource_wire::Socket&,
+                                       std::uint64_t>)
+          {
+            p_visit(socket, peer_inode);
+          }
+          else
+          {
+            p_visit(socket);
+          }
           return true;
         });
   }

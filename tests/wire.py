@@ -157,7 +157,7 @@ def decode_resource(data: bytes) -> ResourcePart:
     """Header and summary values (None when unavailable) of a resource datagram."""
     (magic, version, kind, part, parts, session, sequence, count, monotonic, wall,
      interval, pid, process_start, flags) = RESOURCE_HEADER.unpack_from(data)
-    if magic != b"TRES" or version != 1:
+    if magic != b"TRES" or version != 2:
         raise ValueError("not a resource datagram")
     values, cgroup = {}, ""
     if kind == RESOURCE_SUMMARY:

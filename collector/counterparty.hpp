@@ -332,7 +332,50 @@ class CounterpartyResolver final
         return TargetPeer(*best_listener, CounterpartyMatch::Listener, label);
       }
     }
+    // Pass 3: same-host peer PID resolved by the sampler (catches monitored
+    // targets whose active socket/listener fell out of their top-24 list).
+    if (resource_wire::HasFlag(p_socket.flags_,
+                               resource_wire::SocketFlags::PeerProcess))
+    {
+      if (const auto by_pid = ResolveSocketByPid(
+              p_self_key, p_self_host, p_socket.peer_pid_, p_remote_text))
+      {
+        return by_pid;
+      }
+    }
     return label_only;
+  }
+
+  // Matches a same-host peer PID (resolved by the sampler) against another
+  // monitored target on the same host (including Unix domain sockets).
+  [[nodiscard]] std::optional<Counterparty> ResolveSocketByPid(
+      std::string_view p_self_key, std::string_view p_self_host,
+      std::uint32_t p_peer_pid, std::string_view p_remote_text = {}) const
+  {
+    if (p_peer_pid == 0)
+    {
+      return std::nullopt;
+    }
+    const std::size_t self_host = HostIndex(p_self_host);
+    const TargetEntry* best = nullptr;
+    for (const auto& target : targets_)
+    {
+      if (target.pid_ != p_peer_pid || target.host_index_ != self_host ||
+          target.key_ == p_self_key)
+      {
+        continue;
+      }
+      if (best == nullptr || target.key_ < best->key_)
+      {
+        best = &target;
+      }
+    }
+    if (best == nullptr)
+    {
+      return std::nullopt;
+    }
+    return TargetPeer(*best, CounterpartyMatch::Connection,
+                      FindLabel(p_remote_text));
   }
 
   // Matches parent_pid against another monitored target on the same host.

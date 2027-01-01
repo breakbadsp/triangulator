@@ -23,22 +23,32 @@ export const stall = (entry?: PressureEntry) =>
   isNum(entry?.pct) ? entry.pct : entry?.avg10;
 export const counterpartyName = (item: ResourceSocket): string | null => {
   const peer = item.counterparty;
-  if (!peer) return null;
-  if (peer.kind === "target")
+  const proc = item.peer_process;
+  if (peer?.kind === "target")
     return peer.label && peer.label !== peer.id
       ? `${peer.id} (${peer.label})`
       : peer.id;
-  return peer.label;
+  if (peer?.kind === "label")
+    return proc && proc.name !== peer.label
+      ? `${peer.label} (${proc.name})`
+      : peer.label;
+  if (proc) return proc.name;
+  return null;
 };
 export const socketRemoteName = (item: ResourceSocket) => {
   const label = counterpartyName(item);
   if (item.remote) return label ? `${label} (${item.remote})` : item.remote;
+  if (item.path !== undefined && label)
+    return `${label} (${item.path || "unnamed"})`;
   return socketName(item);
 };
 export const socketName = (item: ResourceSocket) => {
-  if (item.path !== undefined) return item.path || "unnamed";
+  const label = counterpartyName(item);
+  if (item.path !== undefined) {
+    const base = item.path || "unnamed";
+    return label ? `${base} → ${label}` : base;
+  }
   if (item.remote) {
-    const label = counterpartyName(item);
     return label
       ? `${String(item.local)} → ${label} (${item.remote})`
       : `${String(item.local)} → ${item.remote}`;
@@ -52,7 +62,11 @@ export const movesData = (item: ResourceSocket) =>
   MOVES_DATA.has(item.state);
 export const peerWindowZero = (item: ResourceSocket) =>
   movesData(item) && item.tcp?.peer_window === 0;
-export function assessResources(r: Resources | null | undefined, now: number) {
+export function assessResources(
+  r: Resources | null | undefined,
+  now: number,
+  processName?: string | null,
+) {
   const findings: Finding[] = [];
   if (!r?.available) return findings;
   const add = (
@@ -136,6 +150,9 @@ export function assessResources(r: Resources | null | undefined, now: number) {
   const network = r.network || {},
     grew = (key: NetworkCounter) => network[key]?.delta || 0;
   const top = r.sockets?.top || [];
+  const reader = processName || "The app";
+  const localEndpoint = (addr: string | undefined) =>
+    processName && addr ? `${processName} (${addr})` : String(addr);
   const overflowing = top.filter(
     (item) => item.listener && (item.accept_fill_pct || 0) >= 80,
   );
@@ -144,7 +161,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
       "serious",
       `${String(grew("listen_drops") || grew("listen_overflows"))} incoming connections dropped`,
       (overflowing[0]
-        ? `Accept queue of ${String(overflowing[0].local)} is ${pct(overflowing[0].accept_fill_pct)} full. `
+        ? `Accept queue of ${localEndpoint(overflowing[0].local)} is ${pct(overflowing[0].accept_fill_pct)} full. `
         : "") +
         "A listener’s accept queue overflowed in the last interval (namespace-wide counter). The app is not accepting fast enough, or the backlog is too small.",
       grew("listen_drops") || grew("listen_overflows"),
@@ -152,7 +169,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
   else if (overflowing[0])
     add(
       "warning",
-      `Accept backlog of ${String(overflowing[0].local)} is ${pct(overflowing[0].accept_fill_pct)} full`,
+      `Accept backlog of ${localEndpoint(overflowing[0].local)} is ${pct(overflowing[0].accept_fill_pct)} full`,
       `${String(overflowing[0].rx_queue)} connections wait for accept() with a backlog of ${String(overflowing[0].tx_queue)}.`,
       overflowing[0].accept_fill_pct,
     );
@@ -163,7 +180,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
     const item = reading[0];
     add(
       (item.drops_delta || 0) > 0 ? "serious" : "warning",
-      `The app is not keeping up reading ${String(socketName(item))}`,
+      `${reader} is not keeping up reading ${String(socketName(item))}`,
       `Receive buffer ${pct(item.rx_fill_pct)} full with ${bytes(item.rx_queue)} unread` +
         ((item.drops_delta || 0) > 0
           ? `; ${String(item.drops_delta)} packet${(item.drops_delta ?? 0) > 1 ? "s" : ""} dropped.`
@@ -187,7 +204,7 @@ export function assessResources(r: Resources | null | undefined, now: number) {
     add(
       "warning",
       `${String(socketRemoteName(item))} is not taking data`,
-      `${bytes(item.tx_queue)} waiting to be sent` +
+      `${bytes(item.tx_queue)} waiting to be sent${processName ? ` from ${processName}` : ""}` +
         (peerWindowZero(item)
           ? "; the peer advertises a zero window, so it is not reading."
           : `; send buffer ${pct(item.tx_fill_pct)} full.`) +

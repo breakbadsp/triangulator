@@ -17,6 +17,7 @@ import {
   threadLabel,
 } from "../threads";
 import { endedTarget, exitReason } from "../exit";
+import { processNameOf } from "../target";
 import { emptySeries, ingest } from "../series";
 import type { Series } from "../series";
 import { assessResources } from "./resources";
@@ -489,7 +490,7 @@ export function assess(input: AssessInput) {
       );
   }
   findings.push(...lockHints(threads));
-  findings.push(...assessResources(live.resources, now));
+  findings.push(...assessResources(live.resources, now, processNameOf(live)));
   // Memory-map findings join too. One about the same topic as a finding above
   // (major faults) is not repeated: the more severe wording stays, with the
   // thread link of the one it replaces.

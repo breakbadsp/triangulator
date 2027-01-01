@@ -210,6 +210,11 @@ void TestResourceSocketsRoundTrip()
     socket.busy_us_ = 22;
     socket.rwnd_limited_us_ = std::numeric_limits<std::uint64_t>::max();
     socket.sndbuf_limited_us_ = 24;
+    if (index % 3 == 0)
+    {
+      socket.SetPeerProcess(static_cast<std::uint32_t>(4000 + index),
+                            "postgres");
+    }
   }
   const auto parts = resource_wire::PartCount(sockets.size());
   Require(parts == 3, "eight sockets take two socket parts");
@@ -248,7 +253,8 @@ void TestResourceRejectsOtherData()
     Require(!resource_wire::Decode(std::span{copy}.first(length)), p_message);
   };
   rejects(0, std::byte{'X'}, "wrong magic is rejected");
-  rejects(4, std::byte{2}, "wrong version is rejected");
+  rejects(4, std::byte{resource_wire::kVersion + 1},
+          "wrong version is rejected");
   rejects(5, std::byte{9}, "unknown part kind is rejected");
   rejects(6, std::byte{1}, "a part number past the count is rejected");
   rejects(7, std::byte{0}, "a zero part count is rejected");
@@ -275,14 +281,29 @@ void TestResourceRejectsOtherData()
   for (const auto& [offset, value] :
        {std::pair{std::size_t{64}, std::byte{0}},
         std::pair{std::size_t{64}, std::byte{8}},
+        std::pair{std::size_t{66}, std::byte{32}},
         std::pair{std::size_t{66}, std::byte{16}},
-        std::pair{std::size_t{64 + 124}, std::byte{1}}})
+        std::pair{std::size_t{64 + 124}, std::byte{1}},
+        std::pair{std::size_t{64 + 152}, std::byte{1}},
+        std::pair{std::size_t{64 + 156}, std::byte{'x'}},
+        std::pair{std::size_t{64 + 172}, std::byte{1}}})
   {
     auto copy = bytes;
     copy[offset] = value;
     Require(!resource_wire::Decode(std::span{copy}.first(socket_length)),
             "an invalid socket row is rejected");
   }
+  sockets[0].SetPeerProcess(99, "redis-server");
+  const auto peer_length =
+      resource_wire::EncodeSockets(bytes, ResourceHeader(2), sockets, 1);
+  Require(
+      resource_wire::Decode(std::span{bytes}.first(peer_length)).has_value(),
+      "socket with valid peer process decodes");
+  auto unterminated_peer = bytes;
+  unterminated_peer[64 + 171] = std::byte{'z'};
+  Require(
+      !resource_wire::Decode(std::span{unterminated_peer}.first(peer_length)),
+      "unterminated peer_comm is rejected");
 }
 
 memory_wire::Header MemoryHeader(std::uint8_t p_parts)
