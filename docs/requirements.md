@@ -132,3 +132,204 @@ answer these questions from the collected data:
   `top_threads`, `compare`, and the release file.
 - **Not in this series:** `list_sessions`, `correlate`, read-only SQL, the
   runbook, and the long-term tier.
+
+## Process performance
+
+These proposals cover two questions. What is limiting a process, even when
+it has triggered no incident? Did a change improve the same workload?
+Start with [existing recordings and their limits](measurement-limits.md).
+Keep analysis outside the collector receive loop and reuse the read-only
+Scout tools and dashboard rules from [REQ-0001](#req-0001-agent-access-to-incident-history).
+The order is proposed. Tool names, storage choices and thresholds are open.
+
+### REQ-0025: Give agents access to performance measurements
+
+Status: Owner decision. Brainstorm the first useful answer before implementation.
+
+**User question.** “What are my busiest threads doing now, and how did
+their CPU time, scheduling delays, switches and page faults look during
+yesterday's load test?” An agent should be able to answer without knowing
+the SQLite schema, fetching every recording or guessing what a value means.
+
+**Starting point.** Scout already has [live assessments and history
+tools](../README.md#ask-an-ai-agent). Historical queries cover CPU, run
+delay and read/write rates. Discovery inspects up to 64 recordings and
+64 session/thread pairs per window. A late-starting worker can be absent
+from the result. Replay snapshots, resource samples and memory summaries
+carry additional evidence at different cadences. Raw ticks are optional.
+
+**Questions for the first discussion**
+
+- Which question should one call answer? Compare a compact process summary
+  with drill-down by metric and thread against extending the existing
+  `timeseries` and `top_threads` calls alone. Sketch the answer on a
+  healthy process and on a busy one with incomplete recordings.
+- Which measurements deserve the first release? For each, identify its
+  source, scope, units, sampling interval, valid aggregation and availability
+  in live views, historical rollups and replay. Check older recordings too.
+- Can the existing read-only interfaces give adequate coverage and query
+  cost for a long window or a large thread pool? Identify what remains
+  unknowable before proposing new collection or storage.
+
+**Candidate scope**
+
+- Start with user/system CPU, runnable time spent waiting for CPU, scheduler
+  switches, major and minor faults, wait states and I/O. Distinguish
+  scheduler timeslices from voluntary switches in fallback mode. A missing
+  run-delay counter is unknown. Syscall byte counts include pipes, cached
+  files and sockets.
+- Show per-thread major fault rates separately from process-wide cumulative
+  minor and major counters. Derive a process rate only from distinct,
+  timestamped readings in the same lifetime. Never attribute process minor
+  faults to a specific thread or add overlapping fault sources together.
+- Assess what RSS, cgroup limits and throttling, host and cgroup pressure,
+  socket backlogs and optional pipeline measurements add. Keep each scope
+  visible so an agent can distinguish host conditions from process activity.
+
+**Acceptance examples**
+
+- In a test with known counter changes, an agent can identify the thread
+  with the highest observed switch rate and report process fault rates
+  with units, source, time range and coverage. One memory reading is
+  insufficient for a rate. Repeated snapshots of it add no observations.
+- A query across midnight preserves thread identity. A restart, reused
+  TID or counter reset never creates a rate across the boundary. Overlapping
+  rolling rates are never summed as independent event counts.
+- A window with invalid samples, partial access, throttling, missing history
+  or capped discovery names the affected metrics and omissions. Unknown
+  coverage stays unknown. Verify late workers beyond the discovery cap.
+- Replies stay within Scout's 16 KiB budget and indicate how to narrow a
+  query. Existing callers continue to work. Exercise the default deployment
+  with raw capture off and measure query cost on a large recording.
+
+### REQ-0026: Rank performance problems
+
+Status: Owner decision. Depends on REQ-0025.
+
+**User question.** “What should I investigate first, when did it start,
+and why do you think it matters?” Support a live interval, a historical
+interval and an optional known-good reference, even without an incident.
+
+- Reuse existing findings and stored episodes. Group related symptoms so
+  one period of CPU starvation does not occupy several ranks. Compare with
+  the reference over a comparable workload and identify affected threads.
+- Prioritize measured impact on the user's goal, then duration, recurrence
+  and breadth. When application timing is absent, explain which resource
+  observations support the order. Keep confidence separate from severity.
+- For each finding give the interval, measured values, baseline if known,
+  supporting and conflicting signals, plausible explanations, the next
+  discriminating check and a way to inspect the evidence. Separate host,
+  cgroup and application effects. Avoid adding parallel thread waits to
+  estimate elapsed time saved.
+- Decide which ranking rules must be reproducible in Scout and which
+  interpretation belongs in the agent. Keep the measurements inspectable.
+
+**Acceptance examples.** Sustained runnable delay on a critical worker
+during quota throttling and worsening latency ranks above a brief startup
+fault burst. High switch rates on healthy workers alone do not imply a
+problem. Major faults coinciding with memory pressure warrant investigation
+without proving a cause. A quiet complete interval and a gap in recording
+produce distinguishable answers.
+
+### REQ-0027: Select runs and save baselines
+
+Status: Owner decision. Uses REQ-0025 and the session discovery work in REQ-0001.
+
+**User question.** “Can I save just the steady part of this test and
+find it again after I restart with the optimized binary?”
+
+- Let users choose an existing process lifetime, then a scenario interval
+  within it. Show host, target, process start, observed bounds, executable
+  when available and gaps. Reuse session discovery. A sampler reconnect
+  may interrupt observation of the same process. Mark uncertain boundaries.
+- Allow a name, build label, workload description, concurrency, offered load,
+  work completed and goal metric. Distinguish user inputs from recorded
+  values. A reused path or PID cannot establish the binary version.
+- Keep startup, warm-up, measured work and shutdown distinct. Support a
+  fixed amount of work as well as a fixed-duration test. Mark the actual
+  measured interval and any samples that straddle its edges.
+- Decide what to retain when day files expire, where a user saves it,
+  storage bounds and deletion. Preserve enough evidence to reproduce the
+  comparison. Make any lost drill-down explicit. Keep Scout read-only.
+
+**Acceptance examples.** Save a range from an earlier recording without
+preparing the test in advance. Restart twice with the same executable
+path and select the intended run unambiguously. A range crossing a restart
+requires separation. After simulated data expiry the saved summary remains
+usable and clearly states which detail is still available.
+
+### REQ-0028: Compare equivalent work
+
+Status: Owner decision. Depends on REQ-0025 and REQ-0027.
+
+**User question.** “Did the new binary improve latency or reduce the cost
+of completing the same work? What got worse?”
+
+- Check workload mix, duration, completed work, errors, concurrency, CPU
+  affinity and quota, competing host load, warm-up and sampling coverage.
+  Show mismatches and missing context before drawing a conclusion.
+- Report both values, units, absolute and relative change, and which
+  direction serves the stated goal. Use time-weighted measurements where
+  the observed durations are known. Mark estimates and gaps. Report the
+  absolute change alone for a zero baseline.
+- Where reliable work counts exist, divide CPU seconds, switches, faults
+  and bytes by successful completions in the same interval. Separate rate,
+  total and per-operation cost. Without counts, describe resource changes
+  and state which efficiency claims are unsupported.
+- Compare throughput and latency when instrumented. Combine compatible
+  histograms before calculating percentiles. Show resolution, missing
+  events and sample counts. Never average per-second p99 values.
+- Match threads by stable role or configured group across runs. Show
+  added, removed or ambiguous groups. For repeated trials show spread
+  and flag changes within normal variation. A single pair describes the
+  observed difference and cannot establish repeatability.
+
+**Acceptance examples.** A run using 20% less CPU time for 20% fewer
+completions has unchanged CPU cost per completion. A faster run with
+higher peak RSS shows both outcomes. Missing work counts, a changed
+quota, a zero baseline and empty histogram buckets never yield a
+misleading win or invented percentage.
+
+### REQ-0029: Compare runs in the dashboard and through Scout
+
+Status: Owner decision. Depends on REQ-0027 and REQ-0028. Use REQ-0026
+for explanations when available.
+
+**User journey.** Select a recorded interval, choose **Save as baseline**,
+restart with a new build, repeat the scenario and choose **Compare with
+baseline**. Also allow selecting two past intervals after the fact.
+
+- Lead with the goal, both run labels, comparability warnings and the
+  most consequential improvements and regressions. Keep unchanged metrics
+  available. Show which figures came from user input.
+- Open a metric to overlay both runs by elapsed time from the selected
+  scenario start. Preserve gaps and unequal lengths. Let users inspect
+  thread groups and jump to the original recordings where available.
+- Give agents the same run selection, values, warnings and evidence in
+  bounded read-only replies. Decide whether to extend `compare` or add a
+  run-based query while preserving the current time-window behavior.
+
+**Acceptance examples.** A user completes the journey without typing Unix
+timestamps, PIDs or session IDs. An agent comparing the same pair reaches
+the same numerical result and sees the same caveats. Swapping the runs
+updates the reference and direction. Cover incomplete recordings and an
+unavailable baseline in dashboard help and manual QA cases.
+
+### REQ-0030: Evaluate gaps that need profiling
+
+Status: Owner decision. Revisit after trying REQ-0025 through REQ-0029.
+
+**Decision to make.** Which frequently unanswered questions justify
+collecting more evidence? Record examples where a diagnosis stops at a
+busy thread and the user needs a hot function, call stack or hardware
+counter such as instructions, cycles or cache misses.
+
+- Try a targeted external profile on the same workload. Check whether
+  linking its results to the selected run resolves the question.
+- Compare that workflow with optional collection only if a concrete gap
+  remains. Consider permissions, platform support, sampling bias, overhead,
+  data volume and compatibility with the sampler constraints.
+
+**Exit criterion.** For each gap, document what was learned and whether
+existing evidence, an external profile or a separately proposed change
+is justified. This evaluation authorizes no sampler changes.
