@@ -518,9 +518,18 @@ class PerformanceWorkflowTests(unittest.TestCase):
                 self.assertTrue(listed["truncated"])
                 self.assertLessEqual(listed["rows_scanned"], 100001)
                 self.assertEqual(len(listed["sessions"]), 3)
+                by_sid = {s["session"]: s for s in listed["sessions"]}
                 for s in listed["sessions"]:
                     self.assertIsNotNone(s["first_ts"])
                     self.assertIsNotNone(s["last_ts"])
+                # Newest day (session 1000) was fully scanned; oldest day
+                # (session 1002) exceeded the 100k-row cap and reports null +
+                # detail_truncated rather than misleading zero thread counts (R2-6).
+                self.assertFalse(by_sid["1000"]["detail_truncated"])
+                self.assertEqual(by_sid["1000"]["thread_lifetimes"], 200)
+                self.assertTrue(by_sid["1002"]["detail_truncated"])
+                self.assertIsNone(by_sid["1002"]["thread_lifetimes"])
+                self.assertIsNone(by_sid["1002"]["rollup_rows"])
                 self.assertLess(elapsed_ms, 2000.0, f"150k /api/sessions too slow: {elapsed_ms:.1f} ms")
             finally:
                 proc.terminate()

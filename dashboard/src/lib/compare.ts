@@ -991,41 +991,64 @@ export function compareRuns({
       detail: `Baseline drops: ${String(baseline.coverage.pipeline_ring_drops)}, candidate drops: ${String(candidate.coverage.pipeline_ring_drops)}. Histograms omit dropped trace events.`,
     });
   }
-  if (
-    baseline.coverage.rollup_truncated ||
-    candidate.coverage.rollup_truncated ||
-    baseline.coverage.resource_truncated ||
-    candidate.coverage.resource_truncated
-  ) {
+  const allRuns: readonly SavedBaseline[] = [
+    baseline,
+    candidate,
+    ...bTrials,
+    ...cTrials,
+  ];
+  const anyRollupTruncated = allRuns.some((r) => r.coverage.rollup_truncated);
+  const anyResourceTruncated = allRuns.some(
+    (r) => r.coverage.resource_truncated,
+  );
+  if (anyRollupTruncated || anyResourceTruncated) {
     warnings.push({
       code: "history_truncated",
       severity: "warning",
       title: "Stored history hit collector row limits",
-      detail: `Rollup truncated: baseline ${String(baseline.coverage.rollup_truncated)}, candidate ${String(candidate.coverage.rollup_truncated)}. Resource truncated: baseline ${String(baseline.coverage.resource_truncated)}, candidate ${String(candidate.coverage.resource_truncated)}. Narrow the window before trusting totals or per-operation costs.`,
+      detail: `Rollup truncated: baseline ${String(bTrials.some((r) => r.coverage.rollup_truncated))}, candidate ${String(cTrials.some((r) => r.coverage.rollup_truncated))}. Resource truncated: baseline ${String(bTrials.some((r) => r.coverage.resource_truncated))}, candidate ${String(cTrials.some((r) => r.coverage.resource_truncated))}. Narrow the window before trusting totals or per-operation costs.`,
     });
   }
 
-  const coverageRatio = (r: SavedBaseline) =>
-    r.window.duration_s > 0
-      ? Math.min(1, r.window.observed_duration_s / r.window.duration_s)
-      : 1;
-  const bCovRatio = coverageRatio(baseline);
-  const cCovRatio = coverageRatio(candidate);
-  const hasGap = (r: SavedBaseline) =>
-    r.coverage.largest_observation_gap_s !== null &&
-    r.coverage.largest_observation_gap_s >
-      Math.max(15, r.window.duration_s * 0.15);
+  // Active run span inside the selected window: using observed_first..observed_last
+  // (plus at least observed_duration_s for the final rollup bucket) still spans
+  // mid-run outages while not penalizing a fast run that finished early inside
+  // a wider manual or Scout window.
+  const runSpan = (r: SavedBaseline): number => {
+    if (
+      r.window.observed_first !== null &&
+      r.window.observed_last !== null &&
+      r.window.observed_last >= r.window.observed_first
+    ) {
+      const span = r.window.observed_last - r.window.observed_first;
+      const withSlack = Math.max(span, r.window.observed_duration_s);
+      return r.window.duration_s > 0
+        ? Math.min(r.window.duration_s, Math.max(withSlack, 1))
+        : Math.max(withSlack, 1);
+    }
+    return r.window.duration_s;
+  };
+  const coverageRatio = (r: SavedBaseline) => {
+    const span = runSpan(r);
+    return span > 0 ? Math.min(1, r.window.observed_duration_s / span) : 1;
+  };
+  const bCovRatio = Math.min(...bTrials.map(coverageRatio));
+  const cCovRatio = Math.min(...cTrials.map(coverageRatio));
+  const hasGap = (r: SavedBaseline) => {
+    const span = runSpan(r);
+    return (
+      r.coverage.largest_observation_gap_s !== null &&
+      r.coverage.largest_observation_gap_s > Math.max(15, span * 0.15)
+    );
+  };
   const partialCoverage =
-    bCovRatio < 0.85 ||
-    cCovRatio < 0.85 ||
-    hasGap(baseline) ||
-    hasGap(candidate);
+    bCovRatio < 0.85 || cCovRatio < 0.85 || allRuns.some(hasGap);
   if (partialCoverage) {
     warnings.push({
       code: "partial_observation_coverage",
       severity: "warning",
       title: "Partial observation coverage or recording gaps",
-      detail: `Observed coverage: baseline ${(bCovRatio * 100).toFixed(0)}% (max gap ${String(Math.round(baseline.coverage.largest_observation_gap_s ?? 0))} s), candidate ${(cCovRatio * 100).toFixed(0)}% (max gap ${String(Math.round(candidate.coverage.largest_observation_gap_s ?? 0))} s).`,
+      detail: `Minimum observed coverage: baseline ${(bCovRatio * 100).toFixed(0)}% (max gap ${String(Math.round(Math.max(...bTrials.map((r) => r.coverage.largest_observation_gap_s ?? 0))))} s), candidate ${(cCovRatio * 100).toFixed(0)}% (max gap ${String(Math.round(Math.max(...cTrials.map((r) => r.coverage.largest_observation_gap_s ?? 0))))} s).`,
     });
   }
 
@@ -1077,16 +1100,18 @@ export function compareRuns({
 
   // A. Per-operation cost metrics (ONLY when reliable work counts exist for both
   // runs AND monitoring coverage is complete enough to avoid dividing partial
-  // observed resources by whole-run work!).
-  const userWorkCoverageBlocked =
-    workBasis.source === "user_work_completed" &&
-    (bCovRatio < 0.85 ||
-      cCovRatio < 0.85 ||
-      baseline.coverage.rollup_truncated ||
-      candidate.coverage.rollup_truncated);
-  if (userWorkCoverageBlocked) {
+  // observed resources by whole-run work!). Applies across all trials and also
+  // blocks pipeline-work per-op costs when rollups were truncated (since rollup
+  // truncation caps CPU at 200k rows while pipeline history can stay complete).
+  const perOpCoverageBlocked =
+    anyRollupTruncated ||
+    (workBasis.source === "user_work_completed" &&
+      (bCovRatio < 0.85 || cCovRatio < 0.85));
+  if (perOpCoverageBlocked && workBasis.available) {
     unsupportedClaims.push(
-      "Per-operation resource costs were suppressed because observed monitoring covered less than 85% of the scenario window or hit rollup truncation; dividing partial resources by whole-run work would understate cost.",
+      anyRollupTruncated
+        ? "Per-operation resource costs were suppressed because rollup history hit the collector row limit in at least one run/trial; dividing truncated resource totals by complete work counts would understate cost."
+        : "Per-operation resource costs were suppressed because observed monitoring covered less than 85% of the active run span in at least one run/trial; dividing partial resources by whole-run work would understate cost.",
     );
   }
   if (
@@ -1099,11 +1124,12 @@ export function compareRuns({
         ? "derived_from_user_work"
         : "pipeline_histogram";
     const unitSuffix = `/${workBasis.unit}`;
-    // Throughput for whole-run user work uses the full scenario window duration,
-    // never the shorter observed duration during a monitoring outage.
+    // Throughput for whole-run user work uses the process's active span inside
+    // the window (spanning mid-run outages without penalizing a faster run that
+    // finished early inside a wider selected window).
     const throughputDur = (r: SavedBaseline) =>
       workBasis.source === "user_work_completed"
-        ? r.window.duration_s
+        ? runSpan(r)
         : r.window.observed_duration_s;
     const bRate =
       throughputDur(baseline) > 0
@@ -1126,22 +1152,23 @@ export function compareRuns({
       }),
     );
 
-    if (!userWorkCoverageBlocked) {
-      // If a minor edge gap exists (85%..98% observed), scale rate by full
-      // window duration and mark as estimate rather than understating totals.
-      const scaledTotal = (
+    if (!perOpCoverageBlocked) {
+      // If a minor gap exists (85%..98% observed), scale rollup-derived totals
+      // to the full active run span and mark as estimate. Never scale process
+      // counter deltas (minor faults, and process-counter major faults) because
+      // first-to-last counter deltas already span mid-run recording gaps.
+      const scaledRollupTotal = (
         r: SavedBaseline,
         totalVal: number | null,
       ): number | null => {
         if (totalVal === null) return null;
+        const span = runSpan(r);
         if (
           workBasis.source === "user_work_completed" &&
           r.window.observed_duration_s > 0 &&
-          r.window.duration_s > r.window.observed_duration_s
+          span > r.window.observed_duration_s
         ) {
-          return (
-            (totalVal / r.window.observed_duration_s) * r.window.duration_s
-          );
+          return (totalVal / r.window.observed_duration_s) * span;
         }
         return totalVal;
       };
@@ -1150,9 +1177,11 @@ export function compareRuns({
         r: SavedBaseline,
         totalPick: (x: SavedBaseline) => number | null,
         scale = 1,
+        rollupDerived = true,
       ): number | null => {
         const w = reliableWorkCount(r).count;
-        const t = scaledTotal(r, totalPick(r));
+        const rawTotal = totalPick(r);
+        const t = rollupDerived ? scaledRollupTotal(r, rawTotal) : rawTotal;
         return w && w > 0 && t !== null ? (t * scale) / w : null;
       };
 
@@ -1227,6 +1256,10 @@ export function compareRuns({
         baseline.metrics.total_major_faults !== null ||
         candidate.metrics.total_major_faults !== null
       ) {
+        // Only scale total_major_faults when it came from thread rollups rather
+        // than a first-to-last process counter delta (process_major_faults_per_s).
+        const isCounterDelta = (r: SavedBaseline) =>
+          r.metrics.process_major_faults_per_s !== null;
         metricRows.push(
           compareValueRow({
             key: "major_faults_per_work",
@@ -1234,10 +1267,22 @@ export function compareRuns({
             category: "efficiency",
             unit: `faults${unitSuffix}`,
             source: src,
-            baseline: perOp(baseline, (r) => r.metrics.total_major_faults),
-            candidate: perOp(candidate, (r) => r.metrics.total_major_faults),
+            baseline: perOp(
+              baseline,
+              (r) => r.metrics.total_major_faults,
+              1,
+              !isCounterDelta(baseline),
+            ),
+            candidate: perOp(
+              candidate,
+              (r) => r.metrics.total_major_faults,
+              1,
+              !isCounterDelta(candidate),
+            ),
             better: "lower",
-            isEstimate: perOpEstimate,
+            isEstimate:
+              perOpEstimate &&
+              (!isCounterDelta(baseline) || !isCounterDelta(candidate)),
           }),
         );
       }
@@ -1245,6 +1290,8 @@ export function compareRuns({
         baseline.metrics.total_minor_faults !== null &&
         candidate.metrics.total_minor_faults !== null
       ) {
+        // total_minor_faults is always a first-to-last process counter delta
+        // and already spans mid-run recording gaps, so never extrapolate it.
         metricRows.push(
           compareValueRow({
             key: "minor_faults_per_work",
@@ -1252,10 +1299,20 @@ export function compareRuns({
             category: "efficiency",
             unit: `faults${unitSuffix}`,
             source: src,
-            baseline: perOp(baseline, (r) => r.metrics.total_minor_faults),
-            candidate: perOp(candidate, (r) => r.metrics.total_minor_faults),
+            baseline: perOp(
+              baseline,
+              (r) => r.metrics.total_minor_faults,
+              1,
+              false,
+            ),
+            candidate: perOp(
+              candidate,
+              (r) => r.metrics.total_minor_faults,
+              1,
+              false,
+            ),
             better: "lower",
-            isEstimate: perOpEstimate,
+            isEstimate: false,
           }),
         );
       }
@@ -1438,7 +1495,7 @@ export function compareRuns({
       label: "Mean system CPU",
       category: "cpu",
       unit: "% of 1 core",
-      better: "lower",
+      better: "neutral",
       estimate: isEst,
     },
     {

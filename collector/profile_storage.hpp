@@ -122,6 +122,10 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
   std::map<std::pair<std::int64_t, std::int64_t>, ExitSummary> exits;
   bool read_error = false;
   bool truncated = false;
+  bool rollup_scan_truncated = false;
+  bool pipeline_scan_truncated = false;
+  std::optional<double> min_rollup_ts_scanned;
+  std::optional<double> min_pipeline_ts_scanned;
   std::size_t scanned_rows = 0;
   std::size_t resource_scanned = 0;
   std::size_t pipeline_scanned = 0;
@@ -333,6 +337,7 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
       if (scanned_rows >= kMaxSessionScanRows)
       {
         truncated = true;
+        rollup_scan_truncated = true;
       }
       else
       {
@@ -352,16 +357,20 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
             if (scanned_rows >= kMaxSessionScanRows)
             {
               truncated = true;
+              rollup_scan_truncated = true;
               break;
             }
             ++scanned_rows;
+            const double ts = ::sqlite3_column_double(statement->get(), 1);
+            min_rollup_ts_scanned = min_rollup_ts_scanned
+                                        ? std::min(*min_rollup_ts_scanned, ts)
+                                        : ts;
             const auto sid = ColumnText(statement->get(), 0);
             if (sid.empty() || !session_allowed(sid))
             {
               continue;
             }
             auto& entry = touch(sid);
-            const double ts = ::sqlite3_column_double(statement->get(), 1);
             update_bounds(entry, ts, ts);
             const auto tid = static_cast<std::int64_t>(
                 ::sqlite3_column_int64(statement->get(), 2));
@@ -458,10 +467,11 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
       if (pipeline_scanned >= kMaxSessionScanRows)
       {
         truncated = true;
+        pipeline_scan_truncated = true;
       }
       else if (auto statement =
                    Prepare(database->get(),
-                           "SELECT session FROM pipeline_stage_sample "
+                           "SELECT session, ts FROM pipeline_stage_sample "
                            "WHERE ts>=? AND ts<=? ORDER BY ts DESC LIMIT ?"))
       {
         const std::size_t pipe_budget = kMaxSessionScanRows - pipeline_scanned;
@@ -474,9 +484,14 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
           if (pipeline_scanned >= kMaxSessionScanRows)
           {
             truncated = true;
+            pipeline_scan_truncated = true;
             break;
           }
           ++pipeline_scanned;
+          const double ts = ::sqlite3_column_double(statement->get(), 1);
+          min_pipeline_ts_scanned = min_pipeline_ts_scanned
+                                        ? std::min(*min_pipeline_ts_scanned, ts)
+                                        : ts;
           const auto sid = ColumnText(statement->get(), 0);
           if (!sid.empty() && session_allowed(sid))
           {
@@ -578,26 +593,41 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
         !entry->host_.empty() && !entry->target_.empty()
             ? entry->host_ + "/" + entry->target_
             : std::string{};
-    out.emplace_back(
-        JsonObject{{"session", entry->session_},
-                   {"host", entry->host_},
-                   {"target", entry->target_},
-                   {"target_key", target_key},
-                   {"pid", entry->pid_},
-                   {"process_start", entry->process_start_},
-                   {"first_seen", Json(entry->first_seen_)},
-                   {"first_ts", Json(entry->first_ts_)},
-                   {"last_ts", Json(entry->last_ts_)},
-                   {"rollup_rows", entry->rollup_rows_},
-                   {"valid_rollups", entry->valid_rollups_},
-                   {"invalid_rollups", entry->invalid_rollups_},
-                   {"samples", entry->samples_},
-                   {"expected_samples", entry->expected_samples_},
-                   {"thread_lifetimes", entry->thread_lifetimes_},
-                   {"resource_samples", entry->resource_samples_},
-                   {"peak_rss_bytes", Json(entry->peak_rss_bytes_)},
-                   {"has_pipeline", entry->has_pipeline_},
-                   {"exit", std::move(exit_json)}});
+    const bool detail_truncated =
+        rollup_scan_truncated && (!entry->first_ts_ || !min_rollup_ts_scanned ||
+                                  *entry->first_ts_ <= *min_rollup_ts_scanned ||
+                                  entry->rollup_rows_ == 0);
+    const bool rollup_unscanned = detail_truncated && entry->rollup_rows_ == 0;
+    const bool pipe_unknown = !entry->has_pipeline_ &&
+                              pipeline_scan_truncated &&
+                              (!entry->first_ts_ || !min_pipeline_ts_scanned ||
+                               *entry->first_ts_ <= *min_pipeline_ts_scanned);
+    out.emplace_back(JsonObject{
+        {"session", entry->session_},
+        {"host", entry->host_},
+        {"target", entry->target_},
+        {"target_key", target_key},
+        {"pid", entry->pid_},
+        {"process_start", entry->process_start_},
+        {"first_seen", Json(entry->first_seen_)},
+        {"first_ts", Json(entry->first_ts_)},
+        {"last_ts", Json(entry->last_ts_)},
+        {"detail_truncated", detail_truncated},
+        {"rollup_rows",
+         rollup_unscanned ? Json(nullptr) : Json(entry->rollup_rows_)},
+        {"valid_rollups",
+         rollup_unscanned ? Json(nullptr) : Json(entry->valid_rollups_)},
+        {"invalid_rollups",
+         rollup_unscanned ? Json(nullptr) : Json(entry->invalid_rollups_)},
+        {"samples", entry->samples_},
+        {"expected_samples", entry->expected_samples_},
+        {"thread_lifetimes",
+         rollup_unscanned ? Json(nullptr) : Json(entry->thread_lifetimes_)},
+        {"resource_samples", entry->resource_samples_},
+        {"peak_rss_bytes", Json(entry->peak_rss_bytes_)},
+        {"has_pipeline",
+         pipe_unknown ? Json(nullptr) : Json(entry->has_pipeline_)},
+        {"exit", std::move(exit_json)}});
   }
   return JsonObject{{"sessions", std::move(out)},
                     {"window_s", p_window_s},

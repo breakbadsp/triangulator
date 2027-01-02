@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { rankProblems } from "./diagnosis";
-import { profile } from "./profile";
+import { fullRecordedProfile, profile } from "./profile";
 import { memorySummary, resources, view } from "./test-fixtures";
 
 function makeFrame(
@@ -449,4 +449,62 @@ test("reference deltas match process totals to process baselines instead of one 
     (m) => m.metric.startsWith("worker-") && m.metric.endsWith("cpu_pct"),
   );
   expect(threadCpu?.baseline_value).toBeUndefined();
+});
+
+test("healthy 1-hour window via 64-slot fullRecordedProfile and 30s live profile with in-progress bucket stay quiet_complete (R2-1)", async () => {
+  const start = 100_000;
+  const end = start + 3600;
+  const loaded = await fullRecordedProfile(
+    { start, end },
+    (path) => {
+      if (path.startsWith("/api/replay?")) {
+        const at = Number(new URL(path, "http://test").searchParams.get("at"));
+        const snapped = Math.max(start, Math.min(end - 1, Math.floor(at - 1)));
+        return Promise.resolve({
+          first: start,
+          last: end,
+          interval_s: 1,
+          snapshot: {
+            ...makeFrame(snapped),
+            recording_interval_s: 1,
+          },
+        });
+      }
+      return Promise.reject(Error("404"));
+    },
+    { includeRollups: false, includeResources: false, includePipeline: false },
+  );
+  expect(loaded.runs).toHaveLength(1);
+  const longRun = loaded.runs[0];
+  if (!longRun) throw Error("Expected longRun");
+  // 64 stratified snapshots across 3600 s are ~56 s apart — normal, not a gap!
+  expect(longRun.largest_observation_gap_s).toBeGreaterThan(40);
+  const longReport = rankProblems({
+    run: longRun,
+    window: { start, end },
+  });
+  expect(longReport.status).toBe("quiet_complete");
+  expect(longReport.coverage_notes.join(" ")).not.toContain("gap");
+
+  // 30 s live profile stopped after 25 s of closed 5 s rollups (one bucket open).
+  const liveFrames = Array.from({ length: 6 }, (_, i) =>
+    makeFrame(1000 + i * 5),
+  );
+  const baseLive = profile(liveFrames, { start: 1000, end: 1030 }).runs[0];
+  if (!baseLive) throw Error("Expected baseLive");
+  const liveWithRollups = {
+    ...baseLive,
+    rollups: {
+      ...baseLive.rollups,
+      available: true,
+      window_s: 5,
+      observed_timestamps: 5,
+      observed_duration_s: 25,
+    },
+  };
+  const liveReport = rankProblems({
+    run: liveWithRollups,
+    window: { start: 1000, end: 1030 },
+  });
+  expect(liveReport.status).toBe("quiet_complete");
 });

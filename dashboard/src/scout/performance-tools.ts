@@ -294,6 +294,7 @@ export function performanceTools(
           sessions: l.sessions.map((s) => s.session),
           first_ts: l.first_ts,
           last_ts: l.last_ts,
+          detail_truncated: l.detail_truncated,
           rollup_rows: l.rollup_rows,
           valid_rollups: l.valid_rollups,
           invalid_rollups: l.invalid_rollups,

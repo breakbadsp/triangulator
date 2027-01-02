@@ -89,6 +89,7 @@ export function PerformanceProfile({
 
   // Process lifetimes & saved baselines
   const [lifetimes, setLifetimes] = useState<ProcessLifetime[]>([]);
+  const [sessionsTruncated, setSessionsTruncated] = useState(false);
   const [selectedLifetimeId, setSelectedLifetimeId] = useState("");
   const [baselines, setBaselines] = useState<readonly SavedBaselineSummary[]>(
     [],
@@ -121,8 +122,10 @@ export function PerformanceProfile({
       try {
         const rawSessions = await getJson<unknown>("/api/sessions", signal);
         const parsed = parseSessions(rawSessions);
-        if (parsed && !signal.aborted)
+        if (parsed && !signal.aborted) {
           setLifetimes(groupProcessLifetimes(parsed.sessions));
+          setSessionsTruncated(parsed.truncated);
+        }
       } catch {
         // Sessions endpoint may be absent in unit-test mocks or older collectors.
       }
@@ -152,8 +155,10 @@ export function PerformanceProfile({
       try {
         const rawSessions = await getJson<unknown>("/api/sessions", signal);
         const parsed = parseSessions(rawSessions);
-        if (parsed && !signal.aborted)
+        if (parsed && !signal.aborted) {
           setLifetimes(groupProcessLifetimes(parsed.sessions));
+          setSessionsTruncated(parsed.truncated);
+        }
       } catch {
         // Sessions endpoint may be absent in unit-test mocks or older collectors.
       }
@@ -482,7 +487,11 @@ export function PerformanceProfile({
                         PID {lt.pid} ·{" "}
                         {lt.first_ts !== null ? date(lt.first_ts) : "?"} –{" "}
                         {lt.last_ts !== null ? clock(lt.last_ts) : "?"} ·{" "}
-                        {lt.thread_lifetimes} threads
+                        {lt.thread_lifetimes === null
+                          ? "threads unknown (scan truncated)"
+                          : lt.detail_truncated
+                            ? `${String(lt.thread_lifetimes)}+ threads (partial)`
+                            : `${String(lt.thread_lifetimes)} threads`}
                         {lt.sessions.length > 1
                           ? ` · ${String(lt.sessions.length)} sessions (reconnected)`
                           : ""}
@@ -516,6 +525,12 @@ export function PerformanceProfile({
                   </>
                 )}
             </div>
+          )}
+          {sessionsTruncated && (
+            <p className="profile-note">
+              Session discovery hit the collector scan cap; older runs show
+              unknown or partial thread counts until loaded.
+            </p>
           )}
           {chosenLifetime && chosenLifetime.reconnect_gaps.length > 0 && (
             <p className="profile-note">

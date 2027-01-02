@@ -435,3 +435,59 @@ test("Compare with baseline against a fixed_work baseline with unentered candida
   ).toBeGreaterThan(0);
   expect(screen.queryByText(/Test modes differ/)).toBeNull();
 });
+
+test("truncated session discovery shows unknown threads instead of 0 threads (R2-6)", async () => {
+  const fetch = vi.fn((url: string) => {
+    const parsed = new URL(url, "http://test");
+    if (parsed.pathname === "/api/sessions") {
+      return Promise.resolve(
+        Response.json({
+          window_s: 5,
+          truncated: true,
+          read_error: false,
+          sessions: [
+            {
+              session: "1002",
+              host: "app1",
+              target: "orders",
+              target_key: "app1/orders",
+              pid: 4100,
+              process_start: 500,
+              first_seen: 500,
+              first_ts: 500,
+              last_ts: 900,
+              detail_truncated: true,
+              rollup_rows: null,
+              valid_rollups: null,
+              invalid_rollups: null,
+              samples: 0,
+              expected_samples: 0,
+              thread_lifetimes: null,
+              resource_samples: 50,
+              peak_rss_bytes: 50 * 2 ** 20,
+              has_pipeline: null,
+              exit: null,
+            },
+          ],
+        }),
+      );
+    }
+    return Promise.resolve(
+      Response.json({ error: "not found" }, { status: 404 }),
+    );
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  render(
+    <PerformanceProfile
+      targetKey="app1/orders"
+      opened={1}
+      onInspect={vi.fn()}
+    />,
+  );
+  const lifetimeSelect = await screen.findByLabelText("Process lifetime");
+  const option = lifetimeSelect.querySelectorAll("option")[1];
+  expect(option?.textContent).toContain("threads unknown (scan truncated)");
+  expect(option?.textContent).not.toContain("0 threads");
+  expect(screen.getByText(/hit the collector scan cap/)).toBeTruthy();
+});

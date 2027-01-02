@@ -17,15 +17,16 @@ export interface SessionRecord {
   readonly first_seen: number | null;
   readonly first_ts: number | null;
   readonly last_ts: number | null;
-  readonly rollup_rows: number;
-  readonly valid_rollups: number;
-  readonly invalid_rollups: number;
+  readonly detail_truncated?: boolean;
+  readonly rollup_rows: number | null;
+  readonly valid_rollups: number | null;
+  readonly invalid_rollups: number | null;
   readonly samples: number;
   readonly expected_samples: number;
-  readonly thread_lifetimes: number;
+  readonly thread_lifetimes: number | null;
   readonly resource_samples: number;
   readonly peak_rss_bytes: number | null;
-  readonly has_pipeline: boolean;
+  readonly has_pipeline: boolean | null;
   readonly exit: SessionExitSummary | null;
 }
 
@@ -60,13 +61,14 @@ export interface ProcessLifetime {
   readonly sessions: readonly SessionRecord[];
   readonly first_ts: number | null;
   readonly last_ts: number | null;
-  readonly rollup_rows: number;
-  readonly valid_rollups: number;
-  readonly invalid_rollups: number;
-  readonly thread_lifetimes: number;
+  readonly detail_truncated: boolean;
+  readonly rollup_rows: number | null;
+  readonly valid_rollups: number | null;
+  readonly invalid_rollups: number | null;
+  readonly thread_lifetimes: number | null;
   readonly resource_samples: number;
   readonly peak_rss_bytes: number | null;
-  readonly has_pipeline: boolean;
+  readonly has_pipeline: boolean | null;
   readonly exit: SessionExitSummary | null;
   readonly reconnect_gaps: readonly ReconnectGap[];
   readonly boundary_uncertain: boolean;
@@ -456,15 +458,17 @@ export function parseSessions(raw: unknown): SessionsResponse | null {
       first_seen: numOrNull(item.first_seen),
       first_ts: numOrNull(item.first_ts),
       last_ts: numOrNull(item.last_ts),
-      rollup_rows: numOr(item.rollup_rows, 0),
-      valid_rollups: numOr(item.valid_rollups, 0),
-      invalid_rollups: numOr(item.invalid_rollups, 0),
+      detail_truncated: item.detail_truncated === true,
+      rollup_rows: numOrNull(item.rollup_rows),
+      valid_rollups: numOrNull(item.valid_rollups),
+      invalid_rollups: numOrNull(item.invalid_rollups),
       samples: numOr(item.samples, 0),
       expected_samples: numOr(item.expected_samples, 0),
-      thread_lifetimes: numOr(item.thread_lifetimes, 0),
+      thread_lifetimes: numOrNull(item.thread_lifetimes),
       resource_samples: numOr(item.resource_samples, 0),
       peak_rss_bytes: numOrNull(item.peak_rss_bytes),
-      has_pipeline: item.has_pipeline === true,
+      has_pipeline:
+        typeof item.has_pipeline === "boolean" ? item.has_pipeline : null,
       exit,
     });
   }
@@ -507,12 +511,13 @@ export function groupProcessLifetimes(
     let lastTs: number | null = null;
     let peakRss: number | null = null;
     let exit: SessionExitSummary | null = null;
-    let rollupRows = 0;
-    let validRollups = 0;
-    let invalidRollups = 0;
-    let threadLifetimes = 0;
+    let rollupRows: number | null = null;
+    let validRollups: number | null = null;
+    let invalidRollups: number | null = null;
+    let threadLifetimes: number | null = null;
     let resourceSamples = 0;
-    let hasPipeline = false;
+    let hasPipeline: boolean | null = false;
+    let detailTruncated = false;
     const gaps: ReconnectGap[] = [];
     for (let i = 0; i < ordered.length; i++) {
       const cur = ordered[i];
@@ -528,12 +533,19 @@ export function groupProcessLifetimes(
             ? cur.peak_rss_bytes
             : Math.max(peakRss, cur.peak_rss_bytes);
       if (cur.exit) exit = cur.exit;
-      rollupRows += cur.rollup_rows;
-      validRollups += cur.valid_rollups;
-      invalidRollups += cur.invalid_rollups;
-      threadLifetimes += cur.thread_lifetimes;
+      if (cur.detail_truncated) detailTruncated = true;
+      if (cur.rollup_rows !== null)
+        rollupRows = (rollupRows ?? 0) + cur.rollup_rows;
+      if (cur.valid_rollups !== null)
+        validRollups = (validRollups ?? 0) + cur.valid_rollups;
+      if (cur.invalid_rollups !== null)
+        invalidRollups = (invalidRollups ?? 0) + cur.invalid_rollups;
+      if (cur.thread_lifetimes !== null)
+        threadLifetimes = (threadLifetimes ?? 0) + cur.thread_lifetimes;
       resourceSamples += cur.resource_samples;
-      hasPipeline ||= cur.has_pipeline;
+      if (cur.has_pipeline === true) hasPipeline = true;
+      else if (cur.has_pipeline === null && hasPipeline !== true)
+        hasPipeline = null;
       if (i > 0) {
         const prev = ordered[i - 1];
         const prevEnd = prev?.last_ts ?? prev?.first_seen ?? null;
@@ -558,6 +570,7 @@ export function groupProcessLifetimes(
       sessions: ordered,
       first_ts: firstTs,
       last_ts: lastTs,
+      detail_truncated: detailTruncated,
       rollup_rows: rollupRows,
       valid_rollups: validRollups,
       invalid_rollups: invalidRollups,

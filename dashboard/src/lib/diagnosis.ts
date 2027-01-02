@@ -277,17 +277,24 @@ export function rankProblems({
     run.rollups.window_s ?? 5,
     5,
   );
+  // recordedProfile fetches at most 64 stratified snapshots across the window,
+  // so healthy long windows (e.g. 1 h) naturally space snapshots by ~winDur/64.
+  const replayStride = run.frames >= 2 && winDur > 0 ? winDur / 64 : 0;
   const snapshotGapThreshold = Math.max(
     expectedStep * 3,
+    replayStride * 2.5,
     Math.min(30, winDur * 0.15),
   );
   const snapshotGap =
     run.coverage.largest_observation_gap_s !== null &&
     run.coverage.largest_observation_gap_s > snapshotGapThreshold;
+  const rollupWindow = run.rollups.window_s ?? 5;
+  // Allow one rollup window of slack for an in-progress boundary bucket
+  // (e.g. a 30 s live profile stopped after 25 s of closed 5 s rollups).
   const rollupIncomplete =
     run.rollups.available &&
-    winDur > expectedStep * 2 &&
-    run.rollups.observed_duration_s < winDur * 0.85;
+    winDur > rollupWindow * 2 &&
+    run.rollups.observed_duration_s + rollupWindow < winDur * 0.85;
   const majorGap = snapshotGap || rollupIncomplete;
   const singleSnapshot =
     run.frames <= 1 && !run.coverage.rollup_available && run.threads.length > 0;
