@@ -67,6 +67,7 @@ export interface PipelineSeriesPoint {
 
 export interface PipelineHistory {
   readonly pipeline_name: string;
+  readonly session?: string | null;
   readonly bucket_s: number;
   readonly truncated: boolean;
   readonly ring_drops: number;
@@ -277,6 +278,7 @@ export function parsePipelineHistory(raw: unknown): PipelineHistory | null {
     }));
   return {
     pipeline_name: strField(raw, "pipeline_name"),
+    session: typeof raw.session === "string" ? raw.session : null,
     bucket_s: numField(raw, "bucket_s"),
     truncated: boolField(raw, "truncated"),
     ring_drops: numField(raw, "ring_drops"),

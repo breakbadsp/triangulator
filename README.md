@@ -486,18 +486,28 @@ reload.
 
 ## Performance profiles
 
-On a target page, select **Profile** → **Start profiling**, run the workload,
-then **End profiling**. Keep the tab open while timing the run. For a past
-run, enter local **From** and **To** times and select **View profile**.
-Select a finding or a thread peak to inspect its recording. Multiple process
-sessions appear separately.
+On a target page, select **Profile** to inspect a process lifetime, start a
+timed interval (**Start profiling** / **End profiling**), or choose local
+**From** and **To** bounds. The **Process lifetime** picker discovers recorded
+runs automatically from `/api/sessions` (grouping sampler reconnects while
+keeping restarts separate) and offers warm-up trimming.
 
-The profile uses existing recordings and leaves sampling unchanged. Up to
-64 observations span the interval. Means give each available reading equal
-weight. A peak is the highest observed value and brief events can be missed.
-Thread rates cover preceding work, which can start before the chosen range.
-Process fault rates need two distinct memory updates in the same session.
-A missing value appears as a dash. Recording must be enabled during the run.
+The profile combines bounded full-window 5 s `thread_rollup` summaries (which
+catch short-lived workers between snapshots and exclude invalid rows from
+means) with up to 64 `/api/replay` snapshots, `/api/resources` history, and
+optional `/api/pipeline/history` histograms. **Ranked diagnosis** groups
+related symptoms, keeps severity, confidence, and host/cgroup/application scope
+separate, and links to peak recordings.
+
+Choose **Save as baseline** to store a self-contained run summary, thread-group
+breakdown, histograms, elapsed-time overlay, and user-entered context (build
+label, workload, goal, completed work) under `data_dir/baselines/` outside
+day-file retention. After restarting with a new build and repeating the
+scenario, choose **Compare with baseline** (or compare any two saved runs in
+**Compare runs**) to inspect comparability warnings, per-operation cost vs raw
+rates/totals, multi-outcome improvements and regressions, elapsed-time
+overlays, and matched thread groups. Saved summaries stay usable after original
+recordings expire, with lost timeline drill-down marked explicitly.
 
 ## Ask an AI agent
 
@@ -526,23 +536,30 @@ the LLM. Triangulator holds no API key and calls no LLM. `make all`,
    From another machine, use `ssh collector-host node /path/to/tri-scout.mjs serve`
    as the command.
 
-`tri-scout serve` exposes eight read-only MCP tools:
+`tri-scout serve` exposes twelve read-only MCP tools:
 
 - **Live status:** `list_targets` and `status_now`. Ask, for example, "Is
   something wrong with my processes now?". `status_now` fetches stored resource
   samples (`/api/resources`) per target so its verdicts and findings match a
   process's **Summary** page (including RSS growth), and states data gaps.
-- **Performance profiles** use `performance_profile(target)` for live
-  measurements. Add `window: {start, end}` in Unix seconds for the dashboard
-  profile over a recorded interval, end exclusive. Use the exact key from
-  `list_targets`. Set `detail: true` for larger pages, pass `next_offset` as
-  `offset` for additional threads and `next_run` as `run` for another session.
-  Pass the offset unchanged with the same target, filter and sort. Live
-  pages use the original snapshot until a new live profile replaces it or
-  Scout disconnects. Filter by `tid` or order by a peak `metric` such as
-  `timeslices_per_s`.
-  A live snapshot gives cumulative process fault counters. Select an interval
-  with multiple memory updates for rates.
+- **Session discovery:** `list_sessions(target?, window?)` discovers process
+  lifetimes across day files, grouping sampler reconnects under one
+  `(host, target, pid, process_start)` while keeping restarts separate.
+- **Performance profiles & ranked diagnosis:** `performance_profile(target,
+  window?, session?, detail?, tid?, metric?, run?, offset?)` combines bounded
+  full-window thread rollups (including short-lived workers), up to 64 replay
+  snapshots, resource history, and optional pipeline histograms with explicit
+  coverage and affected-metric limits. `diagnose_performance(target, window?,
+  session?, goal?, reference_baseline_id?, reference_window?)` ranks grouped
+  performance problems using the same rules as the dashboard, incorporating
+  overlapping stored incidents when available.
+- **Saved baselines & run comparison:** `list_baselines(target?)` lists saved
+  baselines (read-only) with retention/drill-down availability.
+  `compare_runs(baseline, candidate, goal?, include_unchanged?)` compares saved
+  baselines, recorded windows, or repeated trial arrays using the exact
+  dashboard engine (comparability warnings first, separated rate/total/per-op
+  cost, compatible 96-bucket histogram merging, zero-baseline protection, and
+  matched thread groups).
 - **Recorded history:** `timeseries(target, thread?, metric, window, step?)`,
   `top_threads(target, metric, window, n)`, and `compare(target, window_a,
   window_b)`. Use an exact target key from `list_targets`. Windows use

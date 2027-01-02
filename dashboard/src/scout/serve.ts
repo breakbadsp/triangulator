@@ -1,3 +1,4 @@
+import { performanceTools } from "./performance-tools";
 import { profileTool } from "./profile-tool";
 // tri-scout serve: the MCP server on stdio. It reads the [scout] switch at
 // start and before each tool call, and sends only GET requests, one at a
@@ -91,8 +92,15 @@ function scoutTools(collectorUrl: () => string): Tool[] {
   };
   const now = () => Date.now() / 1000;
   return [
-    ...historyTools((path) => getJson(`${collectorUrl()}${path}`)),
+    ...historyTools((path) => getJson(`${collectorUrl()}${path}`), {
+      useRollupSummary: true,
+    }),
     profileTool((path) => getJson(`${collectorUrl()}${path}`), fleet),
+    ...performanceTools(
+      (path) => getJson(`${collectorUrl()}${path}`),
+      fleet,
+      storePath,
+    ),
     {
       name: "list_targets",
       description:

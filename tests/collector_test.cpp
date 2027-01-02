@@ -29,11 +29,13 @@
 #include <utility>
 #include <vector>
 
+#include "../collector/baselines.hpp"
 #include "../collector/engine.hpp"
 #include "../collector/exits.hpp"
 #include "../collector/ingest.hpp"
 #include "../collector/memory.hpp"
 #include "../collector/process.hpp"
+#include "../collector/profile_storage.hpp"
 #include "../collector/replay.hpp"
 #include "../collector/resources.hpp"
 #include "../collector/restore.hpp"
@@ -4797,6 +4799,274 @@ void TestPipelineLiveThreadsAndRecent()
           "threads older than active window are omitted");
 }
 
+void TestBaselineStoreCrudAndLimits()
+{
+  const auto dir =
+      std::filesystem::temp_directory_path() / "triangulator-baseline-test";
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+  std::filesystem::create_directories(dir);
+
+  BaselineStore store{dir};
+  Require(Field(store.List(), "baselines").AsArray().empty(),
+          "empty baseline store lists nothing");
+
+  const Json valid_payload{JsonObject{
+      {"name", "Before lock-free"},
+      {"target_key", "host1/orders"},
+      {"window", JsonObject{{"start", 1000.0}, {"end", 1300.0}}},
+      {"identity", JsonObject{{"session", "101"}, {"pid", 42}}},
+      {"user_context",
+       JsonObject{{"build_label", "git-a1"}, {"goal", "latency"}}},
+      {"metrics", JsonObject{{"cpu_pct", 120.5}}},
+      {"series",
+       JsonArray{JsonObject{{"elapsed_s", 0.0}, {"cpu_pct", 120.5}}}}}};
+
+  const auto saved = store.Save(DumpJson(valid_payload), 2000.0);
+  Require(saved.has_value(), "valid baseline saves");
+  const std::string id = Field(*saved, "id").AsString();
+  Require(IsValidBaselineId(id), "generated id is valid");
+
+  // List returns compact summary (no heavy series array) and filters by target.
+  const auto listed = store.List(std::string_view{"host1/orders"});
+  const auto& items = Field(listed, "baselines").AsArray();
+  Require(items.size() == 1, "one baseline listed for matching target");
+  Require(Field(items[0], "id").AsString() == id, "listed id matches");
+  Require(items[0].Find("series") == nullptr, "list omits heavy series");
+  Require(Field(store.List(std::string_view{"host1/other"}), "baselines")
+              .AsArray()
+              .empty(),
+          "filter excludes other targets");
+
+  // Full fetch preserves series and metadata.
+  const auto fetched = store.Get(id);
+  Require(fetched.has_value(), "saved baseline fetched by id");
+  Require(Field(*fetched, "series").AsArray().size() == 1,
+          "full baseline preserves series");
+
+  // Path traversal and malformed inputs are rejected.
+  Require(
+      !store.Get("../escape").has_value() &&
+          store.Get("../escape").error().kind_ == BaselineErrorKind::Invalid,
+      "traversal id rejected");
+  Require(!store.Save("{}", 2001.0).has_value(), "incomplete payload rejected");
+  const Json bad_window{
+      JsonObject{{"name", "Bad"},
+                 {"target_key", "host1/orders"},
+                 {"window", JsonObject{{"start", 200.0}, {"end", 100.0}}},
+                 {"identity", JsonObject{{"session", "101"}, {"pid", 42}}}}};
+  Require(!store.Save(DumpJson(bad_window), 2001.0).has_value(),
+          "inverted window rejected");
+
+  // Day-file pruning never deletes saved baselines.
+  Storage::PruneDirectory(dir, UtcDay(500000.0));
+  Require(store.Get(id).has_value(), "baseline survives day-file pruning");
+
+  // Delete removes the file cleanly; second delete returns NotFound.
+  const auto deleted = store.Delete(id);
+  Require(deleted.has_value() && Field(*deleted, "deleted").AsBool(),
+          "baseline deleted");
+  const auto missing = store.Delete(id);
+  Require(!missing.has_value() &&
+              missing.error().kind_ == BaselineErrorKind::NotFound,
+          "deleting missing baseline returns NotFound");
+
+  std::filesystem::remove_all(dir, ignored);
+}
+
+void TestSessionsAndRollupSummary()
+{
+  const auto dir = std::filesystem::temp_directory_path() /
+                   "triangulator-rollup-summary-test";
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+
+  auto storage = Storage::Create(dir, 7);
+  Require(storage.has_value(), "storage created");
+
+  // Span UTC midnight: day 1 (86390..86395) and day 2 (86405..86415).
+  // Session 101 and 102 share (pid=500, process_start=9999) -> reconnect.
+  // Session 201 has (pid=500, process_start=12345) -> restart with reused PID.
+  storage->RememberTarget(101, "app1", "orders", 500, 9999, 86390.0);
+  storage->RememberTarget(102, "app1", "orders", 500, 9999, 86410.0);
+  storage->RememberTarget(201, "app1", "orders", 500, 12345, 86420.0);
+
+  auto make_row =
+      [](double p_ts, std::string_view p_session, std::int64_t p_tid,
+         std::int64_t p_gen, std::string_view p_name, std::string_view p_group,
+         bool p_valid, std::optional<double> p_cpu,
+         std::optional<double> p_delay, std::optional<std::int64_t> p_switches,
+         std::optional<std::int64_t> p_faults)
+  {
+    RollupRow row;
+    row.ts_ = p_ts;
+    row.session_ = FixedText<24>{p_session};
+    row.tid_ = p_tid;
+    row.name_ = FixedText<SanitizedSize(kCommSize)>{p_name};
+    row.group_ = p_group;
+    row.cpu_pct_ = p_cpu;
+    row.user_pct_ = p_cpu ? std::optional{*p_cpu * 0.75} : std::nullopt;
+    row.system_pct_ = p_cpu ? std::optional{*p_cpu * 0.25} : std::nullopt;
+    row.run_delay_pct_ = p_delay;
+    row.sample_counts_ = SampleCountsText{R"({"running": 10})"};
+    row.timeslices_delta_ = p_switches;
+    row.samples_ = p_valid ? 10 : 2;
+    row.expected_samples_ = 10.0;
+    row.valid_ = p_valid;
+    row.generation_ = p_gen;
+    row.read_bps_ = p_valid ? std::optional{1000.0} : std::nullopt;
+    row.write_bps_ = p_valid ? std::optional{500.0} : std::nullopt;
+    row.major_faults_delta_ = p_faults;
+    return row;
+  };
+
+  // Day 1: steady worker (tid 10, gen 1) + short-lived worker (tid 99,
+  // valid=0).
+  Require(storage
+              ->Rollup(make_row(86390.0, "101", 10, 1, "worker-1", "workers",
+                                true, 60.0, 10.0, 500, 2))
+              .has_value(),
+          "insert day1 worker");
+  Require(storage
+              ->Rollup(make_row(86395.0, "101", 99, 1, "ephemeral", "workers",
+                                false, std::nullopt, std::nullopt, std::nullopt,
+                                std::nullopt))
+              .has_value(),
+          "insert short-lived invalid worker");
+
+  // Day 2: same worker continues across midnight, plus TID reuse collision at
+  // ts=86405.
+  Require(storage
+              ->Rollup(make_row(86400.0, "101", 10, 1, "worker-1", "workers",
+                                true, 80.0, 20.0, 700, 0))
+              .has_value(),
+          "insert day2 worker");
+  Require(storage
+              ->Rollup(make_row(86405.0, "101", 10, 1, "worker-1", "workers",
+                                true, 50.0, 5.0, 100, 0))
+              .has_value(),
+          "insert collision gen 1");
+  Require(storage
+              ->Rollup(make_row(86405.0, "101", 10, 2, "worker-1", "workers",
+                                true, 90.0, 5.0, 100, 0))
+              .has_value(),
+          "insert collision gen 2");
+
+  // Session 102: fallback mode (run_delay_pct = nullopt -> voluntary switches).
+  Require(storage
+              ->Rollup(make_row(86410.0, "102", 10, 1, "worker-1", "workers",
+                                true, 40.0, std::nullopt, 250, 0))
+              .has_value(),
+          "insert fallback session");
+  // Session 201: 10 sequential non-overlapping recycled worker lifetimes at
+  // 50% CPU each -> per-timestamp group aggregate must average 50%, not 500%.
+  for (int idx = 0; idx < 10; ++idx)
+  {
+    Require(storage
+                ->Rollup(make_row(86420.0 + idx * 5.0, "201", 100 + idx, 1,
+                                  std::format("pool-{}", idx), "pool", true,
+                                  50.0, 2.0, 100, 0))
+                .has_value(),
+            "insert sequential recycled worker");
+  }
+  // Pipeline stage rows for sessions 101 and 201 in the same window verify
+  // session-scoped PipelineHistory filtering (R1-4).
+  PipelineStageRow pipe_101;
+  pipe_101.ts_ = 86400.0;
+  pipe_101.session_ = "101";
+  pipe_101.pipeline_name_ = "orders";
+  pipe_101.stage_id_ = 1;
+  pipe_101.name_ = "match";
+  pipe_101.enqueued_delta_ = 1000;
+  pipe_101.exited_delta_ = 1000;
+  Require(storage->PipelineStage(pipe_101).has_value(), "insert pipe 101");
+  PipelineStageRow pipe_201 = pipe_101;
+  pipe_201.ts_ = 86420.0;
+  pipe_201.session_ = "201";
+  pipe_201.enqueued_delta_ = 7000;
+  pipe_201.exited_delta_ = 7000;
+  Require(storage->PipelineStage(pipe_201).has_value(), "insert pipe 201");
+
+  Require(storage->Flush(86480.0).has_value(), "flush day files");
+  Require(storage->Close().has_value(), "close storage");
+
+  const TargetFilter filter{"app1", "orders", "", false};
+  const auto listed = ListSessions(dir, 86380.0, 86480.0, 5.0, filter);
+  const auto& sessions = Field(listed, "sessions").AsArray();
+  Require(sessions.size() == 3, "three sessions discovered across midnight");
+
+  const auto summary =
+      RollupSummary(dir, 86390.0, 86475.0, 5.0, std::nullopt, 200, 20, filter);
+  const auto& sum_sessions = Field(summary, "sessions").AsArray();
+  Require(sum_sessions.size() == 3, "rollup summary keeps sessions separate");
+
+  // Find sessions 101, 102, and 201.
+  const Json* s101 = nullptr;
+  const Json* s102 = nullptr;
+  const Json* s201 = nullptr;
+  for (const auto& entry : sum_sessions)
+  {
+    if (Field(entry, "session").AsString() == "101")
+    {
+      s101 = &entry;
+    }
+    if (Field(entry, "session").AsString() == "102")
+    {
+      s102 = &entry;
+    }
+    if (Field(entry, "session").AsString() == "201")
+    {
+      s201 = &entry;
+    }
+  }
+  Require(s101 != nullptr && s102 != nullptr && s201 != nullptr,
+          "found sessions 101, 102, and 201");
+  Require(Field(*s101, "short_lived_threads").AsInt() == 1,
+          "short-lived worker counted in session 101");
+  Require(Field(*s101, "excluded_transition_timestamps").AsInt() == 1,
+          "TID-reuse collision timestamp excluded from process totals");
+  Require(Field(*s101, "observed_timestamps").AsInt() == 2,
+          "two clean timestamps averaged");
+  RequireNear(
+      Field(Field(Field(*s101, "totals"), "cpu_pct"), "mean").AsNumber(), 70.0,
+      "session 101 mean cpu excludes collision timestamp");
+  Require(Field(*s101, "timeslices_total").AsInt() == 1200,
+          "schedstat timeslices totaled");
+  Require(Field(*s101, "voluntary_switches_total").AsInt() == 0,
+          "normal mode has zero voluntary fallback total");
+
+  // Session 102 fallback mode routes switches to voluntary_switches_total.
+  Require(Field(*s102, "timeslices_total").AsInt() == 0,
+          "fallback mode does not populate schedstat timeslices");
+  Require(Field(*s102, "voluntary_switches_total").AsInt() == 250,
+          "fallback mode populates voluntary switches");
+  Require(Field(Field(*s102, "totals"), "run_delay_pct").IsNull(),
+          "fallback mode leaves run_delay_pct null");
+
+  // Session 201 sequential recycled pool workers: 10 lifetimes at 50% CPU each
+  // running one at a time -> role group mean is 50%, not 500%.
+  const auto& s201_groups = Field(*s201, "groups").AsArray();
+  Require(s201_groups.size() == 1, "one role group in session 201");
+  Require(Field(s201_groups[0], "role").AsString() == "pool:pool",
+          "role key combines group and stripped family");
+  Require(Field(s201_groups[0], "thread_lifetimes").AsInt() == 10,
+          "all 10 recycled lifetimes counted");
+  RequireNear(Field(Field(Field(s201_groups[0], "metrics"), "cpu_pct"), "mean")
+                  .AsNumber(),
+              50.0, "sequential lifetimes do not sum across time");
+
+  // Session-filtered PipelineHistory returns only session 101's 1000 exits.
+  const auto pipe_only_101 = PipelineHistory(dir, 86380.0, 86480.0, 5.0, filter,
+                                             std::string_view{"101"});
+  Require(Field(pipe_only_101, "session").AsString() == "101",
+          "pipeline history echoes session filter");
+  const auto& p_stages = Field(pipe_only_101, "stages").AsArray();
+  Require(p_stages.size() == 1 && Field(p_stages[0], "exited").AsInt() == 1000,
+          "pipeline history excludes session 201 exits");
+
+  std::filesystem::remove_all(dir, ignored);
+}
+
 int main()
 {
   try
@@ -4874,6 +5144,8 @@ int main()
     TestPipelineRowsFollowSeconds();
     TestPipelineBuckets();
     TestPipelineLiveThreadsAndRecent();
+    TestBaselineStoreCrudAndLimits();
+    TestSessionsAndRollupSummary();
     std::puts(
         "C++ collector tests passed (decoding, classification, ticks, "
         "sessions, rollups, storage, health, resource samples, memory map, "

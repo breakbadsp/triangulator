@@ -48,9 +48,20 @@ static_assert(std::string_view{CPPHTTPLIB_VERSION} == "0.64.0");
 // The complete request head on the wire: request line, field lines and the
 // empty line that ends them.
 inline constexpr std::size_t kMaxRequestHeadBytes = 65536;
-// The largest request body. A full list of watch rules (64 rules with
-// 15-byte prefixes, each byte possibly a six-byte \u escape) is under 8 KiB.
+// The largest request body for normal routes. A full list of watch rules (64
+// rules with 15-byte prefixes, each byte possibly a six-byte \u escape) is
+// under 8 KiB. Saved baselines carry a 120-point overlay and optional 96-bucket
+// pipeline histograms, so POST /api/baselines uses kMaxBaselineBodyBytes.
 inline constexpr std::size_t kMaxRequestBodyBytes = 16384;
+inline constexpr std::size_t kMaxBaselineBodyBytes = 256 * 1024;
+
+[[nodiscard]] inline std::size_t MaxBodyBytesFor(
+    std::string_view p_method, std::string_view p_path) noexcept
+{
+  return p_method == "POST" && p_path == "/api/baselines"
+             ? kMaxBaselineBodyBytes
+             : kMaxRequestBodyBytes;
+}
 inline constexpr std::size_t kMaxConnections = 64;
 // One total deadline for reading a request and another for writing the
 // response.
@@ -267,7 +278,7 @@ class HttpServer final : public httplib::Server
     set_keep_alive_max_count(1);
     set_read_timeout(kNetworkTimeout);
     set_write_timeout(kNetworkTimeout);
-    set_payload_max_length(kMaxRequestBodyBytes);
+    set_payload_max_length(kMaxBaselineBodyBytes);
     set_pre_routing_handler(
         [](const httplib::Request& p_request, httplib::Response& p_response)
         {
@@ -277,9 +288,9 @@ class HttpServer final : public httplib::Server
             p_response.status = httplib::StatusCode::BadRequest_400;
             return HandlerResponse::Handled;
           }
-          // The library checks the limit only while it reads the body.
+          // Enforce route-specific body limits before reading the body.
           if (p_request.get_header_value_u64("Content-Length") >
-              kMaxRequestBodyBytes)
+              MaxBodyBytesFor(p_request.method, p_request.path))
           {
             p_response.status = httplib::StatusCode::PayloadTooLarge_413;
             return HandlerResponse::Handled;

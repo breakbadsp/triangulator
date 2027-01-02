@@ -1131,3 +1131,31 @@
 - Driver: judged
 - Test: Call performance_profile for an exact live target key and then the QA-173 window. Request detail, follow next_offset and next_run, select one TID and order by the available switch metric.
 - Expected: Results stay within 16 KiB and show the source, sessions, sampling limits, per-thread measurements, process counters and resource context. The recorded values agree with the dashboard. A single memory update has no rate. Fallback voluntary switches have no run-delay reading.
+
+## QA-175: Ranked performance diagnosis and short-lived worker coverage
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Record a process experiencing sustained runnable delay under cgroup CPU quota throttling alongside a brief startup major-fault burst and a short-lived worker that starts and exits between replay snapshots. Inspect Profile -> Inspect & diagnose. Repeat on a quiet interval with steady high context switches on healthy workers, and on a window with a large recording gap.
+- Expected: Short-lived workers discovered in `thread_rollup` appear with explicit invalid-rollup/short-lived reporting rather than vanishing silently. Sustained runnable delay under quota throttling ranks above the brief startup fault burst with `cgroup` scope, separate severity and confidence, supporting/conflicting signals, plausible explanations, and a next check with peak drill-down. High switch rates on healthy workers alone do not create a problem. Quiet complete intervals and intervals with recording gaps produce distinct statuses.
+
+## QA-176: Process lifetime selection, saved baselines, and retention expiry
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Restart a monitored process twice with the same executable path (reusing the same target key). Open Profile -> Process lifetime picker without typing Unix timestamps, PIDs, or session IDs, select one run, optionally skip warm-up, and choose Save as baseline with a name, build label, workload description, goal, and completed work count. Try selecting a range that crosses a restart. Delete or age out day files past retention (or simulate expiry) and reopen Saved baselines.
+- Expected: Each process lifetime is selectable unambiguously by PID, start/observed bounds, and exit state; sampler-reconnect sessions for one process show reconnect gaps. A range crossing a restart prompts selecting one session separately. Saved baselines distinguish user inputs from recorded metrics, survive day-file expiry, and explicitly mark lost timeline drill-down while keeping the saved summary, histograms, and overlay usable. Deleting a baseline removes it cleanly.
+
+## QA-177: Equivalent-work run comparison and elapsed-time overlay in the dashboard
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Save a baseline, restart the process with a modified build (or load a second recorded interval), repeat the scenario, and choose Compare with baseline. Test four cases: (1) 20% less CPU for 20% fewer user-reported completions, (2) faster pipeline latency with higher peak RSS, (3) missing work counts, changed cgroup quota, and a zero baseline metric, and (4) deleting or requesting an unavailable baseline. Click Swap baseline & candidate, switch overlay metrics, and check thread groups.
+- Expected: Comparability warnings appear before conclusions. Case 1 reports unchanged CPU cost per completion despite lower raw CPU. Case 2 highlights both the latency improvement and the peak RSS regression. Case 3 states unsupported efficiency claims, warns of the quota change, and shows absolute change without a fabricated percentage for zero baselines. Swapping updates the reference, signs, direction, and added/removed thread groups. The elapsed-time overlay aligns both runs from 0 s while keeping gaps broken and unequal lengths intact. Unavailable baselines show an explicit error.
+
+## QA-178: Scout read-only diagnosis, sessions, baselines, and run comparison parity
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Enable `tri-scout` and call `list_sessions`, `diagnose_performance`, `list_baselines`, and `compare_runs` against the runs from QA-176 and QA-177 (including an expired baseline and a multi-session window without `session`). Inspect HTTP requests at the collector.
+- Expected: Scout sends only read-only GET requests, never writes baselines, and keeps every reply within 16 KiB. `compare_runs` produces the exact same numerical deltas, relative percentages, comparability warnings, and thread-group matches as the dashboard for the same pair. A multi-session window without `session` asks the caller to pick one session. Expired baselines remain comparable with explicit drill-down expiry status.

@@ -71,8 +71,12 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
   useEffect(() => {
     captureRules(watchRules.rules);
   }, [captureRules, watchRules.rules]);
-  // Selecting the Settings tab reads the rules again, as before.
+  // Selecting the Settings or Profile tab loads its metadata on demand.
   const [settingsOpened, openSettings] = useReducer(
+    (count: number) => count + 1,
+    0,
+  );
+  const [profileOpened, openProfile] = useReducer(
     (count: number) => count + 1,
     0,
   );
@@ -218,6 +222,7 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
               }
               onSelect={(id) => {
                 if (id === "collector-settings") openSettings();
+                if (id === "performance-profile") openProfile();
               }}
             />
             <GraphToolbar />
@@ -319,6 +324,9 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
               now={now}
             />
             <PerformanceProfile
+              targetKey={page.key}
+              replayBounds={display.bounds}
+              opened={profileOpened}
               recordedAt={
                 mode.kind === "recorded" ? view?.recorded_at : undefined
               }
