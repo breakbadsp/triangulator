@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { profile, recordedProfile } from "./profile";
+import { fullRecordedProfile, profile, recordedProfile } from "./profile";
 import { view, memorySummary, resources } from "./test-fixtures";
 
 function frame(
@@ -162,4 +162,142 @@ test("a window boundary cannot turn one stopped thread into a stopped process", 
     expect.objectContaining({ title: "1 stopped thread", level: "warning" }),
   );
   expect(run?.findings.map((f) => f.title)).not.toContain("Process is stopped");
+});
+
+test("fullRecordedProfile merges rollup-discovered short-lived workers and resource history", async () => {
+  const snap = frame(1000, 100, 1000, "101", 1);
+  const result = await fullRecordedProfile(
+    { start: 1000, end: 1100 },
+    (path) => {
+      if (path.startsWith("/api/replay?")) {
+        return Promise.resolve({
+          first: 1000,
+          last: 1100,
+          interval_s: 1,
+          snapshot: snap,
+        });
+      }
+      if (path.startsWith("/api/rollups/summary?")) {
+        return Promise.resolve({
+          start: 1000,
+          end: 1100,
+          window_s: 5,
+          bucket_s: 5,
+          rows_read: 40,
+          truncated: false,
+          read_error: false,
+          sessions: [
+            {
+              session: "101",
+              host: "h1",
+              target: "app",
+              pid: 1,
+              process_start: 500,
+              first_ts: 1000,
+              last_ts: 1095,
+              window_s: 5,
+              observed_timestamps: 20,
+              observed_duration_s: 100,
+              excluded_transition_timestamps: 0,
+              valid_rows: 20,
+              invalid_rows: 1,
+              samples: 202,
+              expected_samples: 210,
+              missing_samples: 8,
+              timeslices_total: 4000,
+              voluntary_switches_total: 0,
+              major_faults_total: 0,
+              thread_lifetimes_total: 2,
+              thread_lifetimes_returned: 2,
+              short_lived_threads: 1,
+              threads_truncated: false,
+              discovery_capped: false,
+              totals: {
+                cpu_pct: { mean: 55, peak: 80, at: 1050, n: 20 },
+              },
+              groups: [],
+              series: [
+                {
+                  ts: 1000,
+                  elapsed_s: 0,
+                  bucket_s: 5,
+                  valid_timestamps: 1,
+                  valid_rows: 1,
+                  invalid_rows: 0,
+                  max_active_threads: 2,
+                  cpu_pct: 55,
+                  user_pct: 40,
+                  system_pct: 15,
+                  run_delay_pct: 2,
+                  read_bps: 100,
+                  write_bps: 50,
+                  timeslices_delta: 200,
+                  voluntary_switches_delta: 0,
+                  major_faults_delta: 0,
+                },
+              ],
+              threads: [
+                {
+                  tid: 1,
+                  generation: 1,
+                  name: "worker",
+                  group: "workers",
+                  first_ts: 1000,
+                  last_ts: 1095,
+                  valid_rows: 20,
+                  invalid_rows: 0,
+                  short_lived: false,
+                  samples: 200,
+                  expected_samples: 200,
+                  timeslices_total: 4000,
+                  voluntary_switches_total: 0,
+                  major_faults_total: 0,
+                  states: [{ name: "running", n: 100 }],
+                  metrics: {
+                    cpu_pct: { mean: 55, peak: 80, at: 1050, n: 20 },
+                  },
+                },
+                {
+                  tid: 99,
+                  generation: 1,
+                  name: "ephemeral-job",
+                  group: "jobs",
+                  first_ts: 1040,
+                  last_ts: 1040,
+                  valid_rows: 0,
+                  invalid_rows: 1,
+                  short_lived: true,
+                  samples: 2,
+                  expected_samples: 10,
+                  timeslices_total: 0,
+                  voluntary_switches_total: 0,
+                  major_faults_total: 0,
+                  states: [{ name: "running", n: 2 }],
+                  metrics: {},
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (path.startsWith("/api/resources?")) {
+        return Promise.resolve({
+          rows: [
+            { ts: 1000, pid: 1, elapsed_s: 2, rss_bytes: 50 * 2 ** 20 },
+            { ts: 1050, pid: 1, elapsed_s: 2, rss_bytes: 75 * 2 ** 20 },
+          ],
+          truncated: false,
+          read_error: false,
+        });
+      }
+      return Promise.reject(Error("404"));
+    },
+  );
+  expect(result.runs).toHaveLength(1);
+  const run = result.runs[0];
+  expect(run?.threads.some((t) => t.tid === 99 && t.short_lived)).toBe(true);
+  expect(run?.coverage.rollup_available).toBe(true);
+  expect(run?.coverage.short_lived_threads).toBe(1);
+  expect(run?.context.rss_bytes?.peak).toBe(75 * 2 ** 20);
+  expect(run?.observed_thread_sums.cpu_pct?.mean).toBe(55);
 });

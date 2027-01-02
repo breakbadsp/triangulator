@@ -133,3 +133,195 @@
 .performance-profile td button:hover {
   text-decoration: underline;
 }
+.profile-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+}
+.profile-tabs button {
+  padding: 6px 12px;
+  border-radius: 6px;
+}
+.profile-tabs button.active {
+  background: var(--accent-wash);
+  color: var(--accent-ink);
+  border-color: var(--accent-ink);
+  font-weight: 600;
+}
+.profile-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.warn-badge {
+  color: var(--warning);
+  border-color: var(--warning);
+}
+.baseline-badge {
+  color: var(--muted);
+}
+.candidate-badge {
+  color: var(--accent-ink);
+  border-color: var(--accent-ink);
+}
+.profile-ranked {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0 18px;
+}
+.ranked-card {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.ranked-card p {
+  margin: 6px 0 0;
+}
+.ranked-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ranked-head button {
+  margin-left: auto;
+}
+.ranked-head .critical {
+  color: var(--critical);
+}
+.ranked-head .serious {
+  color: var(--serious);
+}
+.ranked-head .warning {
+  color: var(--warning);
+}
+.baseline-save-form {
+  display: block;
+  padding: 14px;
+  margin: 12px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.baseline-save-form h4 {
+  margin: 0 0 6px;
+}
+.baseline-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+.baseline-grid label {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  font-size: 13px;
+}
+.baseline-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.compare-pair,
+.compare-headlines {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.compare-run-card,
+.compare-headline-box,
+.compare-warnings,
+.compare-overlay {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.compare-run-head,
+.compare-drill {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.compare-warnings {
+  margin: 12px 0;
+}
+.compare-warnings h4,
+.compare-headline-box h4,
+.compare-overlay h4 {
+  margin: 0 0 8px;
+}
+.compare-warnings ul,
+.compare-headline-box ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.sev-blocker strong {
+  color: var(--critical);
+}
+.sev-warning strong {
+  color: var(--warning);
+}
+.verdict-improved {
+  color: var(--good);
+  font-weight: 600;
+}
+.verdict-regressed {
+  color: var(--critical);
+  font-weight: 600;
+}
+.verdict-unchanged {
+  color: var(--muted);
+}
+.compare-svg {
+  width: 100%;
+  max-width: 720px;
+  height: auto;
+  display: block;
+}
+.overlay-axis {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.overlay-label {
+  fill: var(--muted);
+  font-size: 11px;
+}
+.overlay-path-baseline {
+  stroke: var(--muted);
+  stroke-width: 2;
+  stroke-dasharray: 5 3;
+}
+.overlay-path-candidate {
+  stroke: var(--accent-ink);
+  stroke-width: 2.2;
+}
+.overlay-key {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  vertical-align: middle;
+  margin-right: 4px;
+}
+.baseline-line {
+  border-top: 2px dashed var(--muted);
+}
+.candidate-line {
+  border-top: 2px solid var(--accent-ink);
+}

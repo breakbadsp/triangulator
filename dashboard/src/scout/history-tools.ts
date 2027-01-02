@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { parseRollupSummary } from "../api/performance";
 import { object, parseReplay } from "../api/replay";
 import type { Tool } from "./mcp";
 import { LIMITS, ToolError } from "./tools";
@@ -91,40 +92,72 @@ async function history(
   get: (path: string) => Promise<unknown>,
   target: string,
   window: Window,
+  useRollupSummary = false,
 ) {
   const pairs = new Map<string, { session: string; tid: number }>();
-  let at = window.start;
   let recordings = 0;
   let discoveryLimited = false;
-  // The history API needs a session and TID. Recorded views supply these keys.
-  for (; recordings < MAX_RECORDINGS; recordings++) {
-    const replay = parseReplay(
-      await get(
-        `/api/replay?${new URLSearchParams({ target, at: String(at), direction: recordings === 0 ? "at" : "next" })}`,
-      ),
-    );
-    const view = replay.snapshot;
-    if (!view) {
-      if (recordings === 0) {
-        at = Math.max(0, window.start - 0.001);
-        continue;
+  let usedRollupDiscovery = false;
+  if (useRollupSummary) {
+    try {
+      const summary = parseRollupSummary(
+        await get(
+          `/api/rollups/summary?${new URLSearchParams({ target, start: String(window.start), end: String(window.end), limit: "256", buckets: "1" })}`,
+        ),
+      );
+      if (summary) {
+        usedRollupDiscovery = true;
+        discoveryLimited = summary.truncated;
+        for (const s of summary.sessions) {
+          discoveryLimited ||= s.threads_truncated || s.discovery_capped;
+          if (!/^\d+$/.test(s.session)) continue;
+          for (const t of s.threads) {
+            const key = JSON.stringify([s.session, t.tid]);
+            if (pairs.has(key)) continue;
+            if (pairs.size >= 256) {
+              discoveryLimited = true;
+              continue;
+            }
+            pairs.set(key, { session: s.session, tid: t.tid });
+          }
+        }
       }
-      break;
+    } catch {
+      // Older collector or mock without /api/rollups/summary: fall back to replay.
     }
-    if (view.recorded_at >= window.end) break;
-    if (recordings > 0 && view.recorded_at <= at)
-      throw new ToolError("The collector recording cursor did not advance.");
-    at = view.recorded_at;
-    const session = view.health.session;
-    if (!session || !/^\d+$/.test(session)) continue;
-    for (const thread of view.threads) {
-      const key = JSON.stringify([session, thread.tid]);
-      if (pairs.has(key)) continue;
-      if (pairs.size >= MAX_THREADS) {
-        discoveryLimited = true;
-        continue;
+  }
+  if (!usedRollupDiscovery) {
+    let at = window.start;
+    // The history API needs a session and TID. Recorded views supply these keys.
+    for (; recordings < MAX_RECORDINGS; recordings++) {
+      const replay = parseReplay(
+        await get(
+          `/api/replay?${new URLSearchParams({ target, at: String(at), direction: recordings === 0 ? "at" : "next" })}`,
+        ),
+      );
+      const view = replay.snapshot;
+      if (!view) {
+        if (recordings === 0) {
+          at = Math.max(0, window.start - 0.001);
+          continue;
+        }
+        break;
       }
-      pairs.set(key, { session, tid: thread.tid });
+      if (view.recorded_at >= window.end) break;
+      if (recordings > 0 && view.recorded_at <= at)
+        throw new ToolError("The collector recording cursor did not advance.");
+      at = view.recorded_at;
+      const session = view.health.session;
+      if (!session || !/^\d+$/.test(session)) continue;
+      for (const thread of view.threads) {
+        const key = JSON.stringify([session, thread.tid]);
+        if (pairs.has(key)) continue;
+        if (pairs.size >= MAX_THREADS) {
+          discoveryLimited = true;
+          continue;
+        }
+        pairs.set(key, { session, tid: thread.tid });
+      }
     }
   }
   const lifetimes = new Map<string, Lifetime>();
@@ -208,7 +241,11 @@ export const windowSchema = {
   },
 };
 
-export function historyTools(get: (path: string) => Promise<unknown>): Tool[] {
+export function historyTools(
+  get: (path: string) => Promise<unknown>,
+  options: { useRollupSummary?: boolean } = {},
+): Tool[] {
+  const useRollupSummary = options.useRollupSummary === true;
   return ["timeseries", "top_threads", "compare"].map((name) => ({
     name,
     description: `${name}: historical rollup means for cpu_pct, run_delay_pct, read_bps, write_bps. Threads have opaque lifetime tokens. Coverage and sampler throttling can be unknown; state all gaps. Means weight rollup rows equally. At most 16 KiB, 100 time points or 20 ranked threads. Discovery inspects at most 64 recordings and 64 session/thread pairs.`,
@@ -269,7 +306,7 @@ export function historyTools(get: (path: string) => Promise<unknown>): Tool[] {
       const other = name === "compare" ? windowInput(args.window_b) : null;
       // The collector answers for a target with stored data even before its
       // sampler registers again after a restart, and 404 for an unknown key.
-      const a = await history(get, args.target, window);
+      const a = await history(get, args.target, window, useRollupSummary);
       // Stored transition rows do not establish duration or overlap.
       // Sum only one sampler session and one lifetime per TID at each timestamp.
       const totals = (lifetimes: Lifetime[]) => {
@@ -313,7 +350,7 @@ export function historyTools(get: (path: string) => Promise<unknown>): Tool[] {
         return [...rows.values()].map((item) => item.row);
       };
       if (other) {
-        const b = await history(get, args.target, other);
+        const b = await history(get, args.target, other, useRollupSummary);
         const ra = totals(a.lifetimes),
           rb = totals(b.lifetimes);
         return bounded(

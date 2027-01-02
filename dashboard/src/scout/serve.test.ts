@@ -174,6 +174,10 @@ test("status_now gives the target page assessment with data completeness, using 
     "top_threads",
     "compare",
     "performance_profile",
+    "list_sessions",
+    "diagnose_performance",
+    "list_baselines",
+    "compare_runs",
     "list_targets",
     "status_now",
     "list_incidents",
@@ -438,16 +442,16 @@ test("historical performance profiles use exact target replay and report missing
   expect(JSON.parse(resultText(run.replies[0]))).toMatchObject({
     source: "sampled replay",
     recordings: 1,
-    coverage: "unknown",
     minor_faults: { n: 1, per_s: null },
     observed_thread_sums: { voluntary_switches_per_s: { mean: 100 } },
   });
-  expect(requests).toHaveLength(2);
+  expect(
+    requests.filter((path) => path.startsWith("GET /api/replay?")),
+  ).toHaveLength(2);
   expect(
     requests.every(
       (path) =>
-        path.startsWith("GET /api/replay?") &&
-        path.includes("target=host%2Forders"),
+        path.startsWith("GET /api/") && path.includes("target=host%2Forders"),
     ),
   ).toBe(true);
 });

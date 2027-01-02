@@ -24,11 +24,13 @@
 
 #include "../common/fd.hpp"
 #include "../sampler/parsing.hpp"
+#include "baselines.hpp"
 #include "config.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
 #include "log.hpp"
 #include "peer.hpp"
+#include "profile_storage.hpp"
 #include "replay.hpp"
 #include "restore.hpp"
 #include "shared_state.hpp"
@@ -282,6 +284,7 @@ class DashboardServer
       : config_(p_config),
         state_(p_state),
         watches_(std::move(p_watches)),
+        baselines_(p_config.data_dir_),
         server_(
             [this](const httplib::Request& p_request,
                    httplib::Response& p_response)
@@ -320,6 +323,7 @@ class DashboardServer
   const Config& config_;
   SharedState& state_;
   std::shared_ptr<WatchSettings> watches_;
+  BaselineStore baselines_;
   HttpServer server_;
 
   static void Respond(httplib::Response& p_response, int p_code,
@@ -383,7 +387,8 @@ class DashboardServer
   {
     const auto& path = p_request.path_;
     if (path != "/api/targets" && path != "/api/targets/retained/remove" &&
-        path != "/api/watches" && path != "/api/watches/reset")
+        path != "/api/watches" && path != "/api/watches/reset" &&
+        path != "/api/baselines" && path != "/api/baselines/delete")
     {
       Respond(p_response, 501, "Unsupported method", "text/plain");
       return;
@@ -392,6 +397,16 @@ class DashboardServer
     {
       RespondJson(p_response, 403,
                   JsonObject{{"error", "dashboard request required"}});
+      return;
+    }
+    if (path == "/api/baselines")
+    {
+      SaveBaseline(p_response, p_request.body_);
+      return;
+    }
+    if (path == "/api/baselines/delete")
+    {
+      DeleteBaseline(p_response, p_request.body_);
       return;
     }
     if (path == "/api/targets/retained/remove")
@@ -541,9 +556,15 @@ class DashboardServer
   void Get(httplib::Response& p_response, const Request& p_request)
   {
     const auto& path = p_request.path_;
+    if (path == "/api/baselines")
+    {
+      BaselinesRoute(p_response, p_request);
+      return;
+    }
     if (path == "/api/replay" || path == "/api/history" ||
         path == "/api/resources" || path == "/api/pipeline/history" ||
-        path == "/api/pipeline/spans" || path == "/api/pipeline/trace")
+        path == "/api/pipeline/spans" || path == "/api/pipeline/trace" ||
+        path == "/api/sessions" || path == "/api/rollups/summary")
     {
       const auto stored = StoredTargetFor(p_request);
       if (!stored)
@@ -557,6 +578,14 @@ class DashboardServer
       else if (path == "/api/history")
       {
         History(p_response, p_request, *stored);
+      }
+      else if (path == "/api/sessions")
+      {
+        SessionsRoute(p_response, p_request, *stored);
+      }
+      else if (path == "/api/rollups/summary")
+      {
+        RollupsSummaryRoute(p_response, p_request, *stored);
       }
       else if (path == "/api/pipeline/history")
       {
@@ -1043,6 +1072,140 @@ class DashboardServer
                 JsonObject{{"rows", std::move(rows)},
                            {"limit", 2000},
                            {"truncated", truncated}});
+  }
+
+  void SessionsRoute(httplib::Response& p_response, const Request& p_request,
+                     const StoredTarget& p_target)
+  {
+    const double now = WallNow();
+    const double max_span =
+        static_cast<double>(config_.retention_days_) * 86400.0;
+    const double end = QueryNumber(p_request.query_, "end", now);
+    const double start =
+        QueryNumber(p_request.query_, "start", std::max(0.0, end - max_span));
+    if (!std::isfinite(start) || !std::isfinite(end) ||
+        !(0 <= start && start <= end && end <= 253402214400.0) ||
+        end - start > max_span + 60.0)
+    {
+      RespondJson(p_response, 400,
+                  JsonObject{{"error", "a valid time range is required"}});
+      return;
+    }
+    const auto result = collector::ListSessions(
+        config_.data_dir_, start, end, config_.window_s_,
+        QueryValue(p_request.query_, "target") ? p_target.filter_
+                                               : std::nullopt);
+    RespondJson(p_response, 200, result);
+  }
+
+  void RollupsSummaryRoute(httplib::Response& p_response,
+                           const Request& p_request,
+                           const StoredTarget& p_target)
+  {
+    const double end = QueryNumber(p_request.query_, "end", WallNow());
+    const double start = QueryNumber(p_request.query_, "start", end - 900.0);
+    const double max_span =
+        static_cast<double>(config_.retention_days_) * 86400.0;
+    if (!std::isfinite(start) || !std::isfinite(end) ||
+        !(0 <= start && start < end && end <= 253402214400.0) ||
+        end - start > max_span)
+    {
+      RespondJson(
+          p_response, 400,
+          JsonObject{{"error", "a valid [start, end) range is required"}});
+      return;
+    }
+    std::optional<std::string> session;
+    if (const auto session_text = QueryValue(p_request.query_, "session"))
+    {
+      session = PythonInteger(*session_text);
+      if (!session)
+      {
+        RespondJson(p_response, 400,
+                    JsonObject{{"error", "session must be an integer"}});
+        return;
+      }
+    }
+    const double limit_num = QueryNumber(p_request.query_, "limit", 200.0);
+    const double buckets_num = QueryNumber(p_request.query_, "buckets", 60.0);
+    if (!std::isfinite(limit_num) || limit_num < 1 ||
+        !std::isfinite(buckets_num) || buckets_num < 1)
+    {
+      RespondJson(p_response, 400,
+                  JsonObject{{"error", "limit and buckets must be >= 1"}});
+      return;
+    }
+    const auto limit = static_cast<std::size_t>(
+        std::min<double>(limit_num, static_cast<double>(kMaxReturnedThreads)));
+    const auto buckets = static_cast<std::size_t>(
+        std::min<double>(buckets_num, static_cast<double>(kMaxSummaryBuckets)));
+    const auto result = collector::RollupSummary(
+        config_.data_dir_, start, end, config_.window_s_,
+        session ? std::optional<std::string_view>{*session} : std::nullopt,
+        limit, buckets,
+        QueryValue(p_request.query_, "target") ? p_target.filter_
+                                               : std::nullopt);
+    RespondJson(p_response, 200, result);
+  }
+
+  void BaselinesRoute(httplib::Response& p_response, const Request& p_request)
+  {
+    if (const auto id = QueryValue(p_request.query_, "id"))
+    {
+      const auto found = baselines_.Get(*id);
+      if (!found)
+      {
+        RespondBaselineError(p_response, found.error());
+        return;
+      }
+      RespondJson(p_response, 200, *found);
+      return;
+    }
+    const auto target = QueryValue(p_request.query_, "target");
+    RespondJson(
+        p_response, 200,
+        baselines_.List(target ? std::optional<std::string_view>{*target}
+                               : std::nullopt));
+  }
+
+  void SaveBaseline(httplib::Response& p_response, std::string_view p_body)
+  {
+    const auto saved = baselines_.Save(p_body, WallNow());
+    if (!saved)
+    {
+      RespondBaselineError(p_response, saved.error());
+      return;
+    }
+    RespondJson(p_response, 201, *saved);
+  }
+
+  void DeleteBaseline(httplib::Response& p_response, std::string_view p_body)
+  {
+    const auto parsed = ParseJson(p_body);
+    const auto* id =
+        parsed && parsed->IsObject() ? parsed->Find("id") : nullptr;
+    if (!id || !id->IsString() || id->AsString().empty())
+    {
+      RespondJson(p_response, 400, JsonObject{{"error", "id is required"}});
+      return;
+    }
+    const auto deleted = baselines_.Delete(id->AsString());
+    if (!deleted)
+    {
+      RespondBaselineError(p_response, deleted.error());
+      return;
+    }
+    RespondJson(p_response, 200, *deleted);
+  }
+
+  static void RespondBaselineError(httplib::Response& p_response,
+                                   const BaselineError& p_error)
+  {
+    const int code = p_error.kind_ == BaselineErrorKind::Invalid        ? 400
+                     : p_error.kind_ == BaselineErrorKind::NotFound     ? 404
+                     : p_error.kind_ == BaselineErrorKind::LimitReached ? 409
+                                                                        : 500;
+    RespondJson(p_response, code, JsonObject{{"error", p_error.message_}});
   }
 };
 

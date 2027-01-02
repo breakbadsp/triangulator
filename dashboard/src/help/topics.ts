@@ -42,10 +42,11 @@ const topics = {
     sourceDetail: "Filters hide rows and marks. They send no request.",
   },
   profile: {
-    title: "Performance profile",
-    source: "Recorded process snapshots from `/api/replay`",
+    title: "Performance profile, diagnosis & run comparison",
+    source:
+      "Collector `/api/rollups/summary`, `/api/replay`, `/api/resources`, `/api/pipeline/history`, `/api/sessions`, and `/api/baselines`",
     sourceDetail:
-      "The dashboard samples up to 64 distinct recordings, averaging each available thread rate across observations. CPU uses task stat ticks. Run delay and timeslices use schedstat, voluntary switches use status fallback, and syscall bytes use task io. Process faults use changes in /proc/PID/stat counters between distinct memory updates. RSS, pressure and quota readings come from the recorded resource samples. Peaks open the corresponding recording.",
+      "The dashboard combines bounded full-window 5 s `thread_rollup` summaries (catching short-lived workers between snapshots, excluding invalid rows from means) with up to 64 `/api/replay` snapshots, `/api/resources` history, and optional `/api/pipeline/history` 96-bucket histograms. Ranked diagnosis groups related symptoms and keeps severity, confidence, and host/cgroup/application scope separate. Saved baselines live under `data_dir/baselines/` outside day-file retention so summaries, thread groups, histograms, and elapsed-time overlays remain comparable after recordings expire, while noting lost timeline drill-down. Run comparison checks comparability first, separates rates, totals, and per-operation costs (only when completed work counts exist), combines compatible histograms before computing percentiles, and avoids percentages on zero baselines.",
   },
   timeline: {
     title: "Timeline and recorded views",
