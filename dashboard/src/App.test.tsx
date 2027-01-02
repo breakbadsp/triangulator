@@ -429,6 +429,29 @@ test.each([
   expect(
     await screen.findByRole("heading", { name: title }, { timeout: 2000 }),
   ).toBeDefined();
+  const pair = document.querySelectorAll("#pipeline, #performance-profile");
+  expect(Array.from(pair, (section) => section.id)).toEqual([
+    "pipeline",
+    "performance-profile",
+  ]);
+  let top = 200;
+  for (const [i, section] of pair.entries()) {
+    vi.spyOn(section, "getClientRects").mockReturnValue(
+      Object.assign([new DOMRect()], { item: () => null }),
+    );
+    vi.spyOn(section, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, i === 0 ? -100 : top),
+    );
+  }
+  for (const name of ["Pipeline", "Profile"]) {
+    fireEvent.scroll(window);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("link", { name }).getAttribute("aria-current"),
+      ).toBe("location");
+    });
+    top = 0;
+  }
 });
 
 // Old test 2950: the thread fragment must not discard the selected target.
@@ -1026,6 +1049,7 @@ test("dashboard has one source button per section and none on labels or controls
   const ids = [
     "overview",
     "timeline",
+    "performance-profile",
     "threads-section",
     "resources",
     "memory-map",

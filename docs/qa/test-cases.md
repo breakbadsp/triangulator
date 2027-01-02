@@ -10,6 +10,8 @@
 
 | Case ID | Status | Tested package version | Run | Evidence |
 | --- | --- | --- | --- | --- |
+| QA-174 | NOT_RUN | - | - | - |
+| QA-173 | NOT_RUN | - | - | - |
 | QA-171 | NOT_RUN | - | - | - |
 | QA-170 | NOT_RUN | - | - | - |
 | QA-169 | NOT_RUN | - | - | - |
@@ -1115,3 +1117,17 @@
 - Driver: judged
 - Test: Monitor a target process A talking over TCP and Unix domain sockets to an unmonitored local process B running under the same user, without configuring `[endpoints]` for B. Stall reading on A (to fill Recv-Q) and stall reading on B (to fill Send-Q or trigger a zero peer window), then inspect Fullest sockets, socket notes, hover readouts, and the Summary Assessment. Also test a monitored target peer over a Unix socket.
 - Expected: Fullest sockets shows A's process name under the Socket column and B's process name and PID alongside the address/path in Local → peer. Socket notes and Summary Assessment findings name A when A is not reading fast enough (`A is not keeping up reading … → B (addr)`) and name B when B is not taking data (`B (addr) is not taking data`). A monitored target peer connected over a Unix socket links directly to its dashboard.
+
+## QA-173: Performance profile over a live or recorded interval
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: With replay and memory summaries enabled, open Profile on a target, start profiling, run a workload through several memory updates and end profiling. Open a peak and inspect its recorded thread. Reopen the interval from the time controls, then try an empty range and a range across a restart. Open the source help.
+- Expected: The timer marks the interval without changing sampling. The report shows the sampled range, warnings, thread means and peaks, process faults and resource context. Missing readings stay unknown. The same interval reproduces the measurements. Empty history is explicit and sessions are separate. Source help explains the readings.
+
+## QA-174: Scout live and recorded performance profiles
+
+- Status: NOT_RUN
+- Driver: judged
+- Test: Call performance_profile for an exact live target key and then the QA-173 window. Request detail, follow next_offset and next_run, select one TID and order by the available switch metric.
+- Expected: Results stay within 16 KiB and show the source, sessions, sampling limits, per-thread measurements, process counters and resource context. The recorded values agree with the dashboard. A single memory update has no rate. Fallback voluntary switches have no run-delay reading.

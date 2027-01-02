@@ -41,6 +41,12 @@ const topics = {
     source: "Past assessments already checked in this page",
     sourceDetail: "Filters hide rows and marks. They send no request.",
   },
+  profile: {
+    title: "Performance profile",
+    source: "Recorded process snapshots from `/api/replay`",
+    sourceDetail:
+      "The dashboard samples up to 64 distinct recordings, averaging each available thread rate across observations. CPU uses task stat ticks. Run delay and timeslices use schedstat, voluntary switches use status fallback, and syscall bytes use task io. Process faults use changes in /proc/PID/stat counters between distinct memory updates. RSS, pressure and quota readings come from the recorded resource samples. Peaks open the corresponding recording.",
+  },
   timeline: {
     title: "Timeline and recorded views",
     source: "Collector /api/replay snapshots and /api/resources rollups",
