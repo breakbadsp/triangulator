@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="docs/what-triangulator-monitors.md"><strong>What it monitors</strong></a> ·
   <a href="#quick-start">Start</a> ·
   <a href="#two-host-setup">Two hosts</a> ·
   <a href="#dashboard-tour">Tour</a> ·
@@ -16,7 +17,9 @@
 
 Monitor a Linux process, its threads, CPU demand, wait channels, memory, and sockets.
 Inspect live activity or return to a recorded moment.
-One sampler monitors several targets on each host. See the
+One sampler monitors several targets on each host. See
+[**What Triangulator monitors**](docs/what-triangulator-monitors.md) for
+monitored signals, Linux sources, detection rules, and limitations, and
 [multi-target decisions](docs/multi-target-design.md).
 
 ## Dashboard tour
@@ -733,6 +736,7 @@ recorded execution result.
 
 ## Documentation
 
+- [**What Triangulator monitors**](docs/what-triangulator-monitors.md) — monitored signals, Linux sources, detection rules, triangulation playbooks, measured cost, and limitations.
 - [Design decisions](docs/design-decisions.md), [multi-target decisions](docs/multi-target-design.md), [collector decisions](docs/collector-reference.md), and [HTTP server](docs/http-server.md).
 - [Measurement limits](docs/measurement-limits.md), [C++ standards](docs/cpp-coding-standards.md), [mutation testing](docs/mutation-testing.md), and [self-hosted CI runner](docs/self-hosted-runner.md).
 - [Sampler](sampler/README.md), [collector](collector/README.md), [pipeline SDK](sdk/README.md), [alerting](alerting/README.md), and [configuration](config/).
