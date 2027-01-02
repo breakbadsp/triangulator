@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   metrics,
   profile,
@@ -18,11 +19,22 @@ export function profileTool(
   get: (path: string) => Promise<unknown>,
   fleet: () => Promise<Fleet>,
 ): Tool {
+  // Retain only the latest live summary for this stdio connection. A numeric
+  // offset into a newly sampled ranking could silently skip a worker.
+  let saved:
+    | {
+        id: string;
+        query: string;
+        data: Profile;
+        access?: string;
+        throttled?: boolean;
+      }
+    | undefined;
   const integer = { type: "integer", minimum: 0 };
   return {
     name: "performance_profile",
     description:
-      "Inspect live performance or a recorded window [start,end) in Unix seconds. Includes CPU, scheduling, waits, faults, I/O, resource context and dashboard findings. Overview shows the busiest threads. Use detail for pages, tid for focus, metric to order by peak. Follow next_run across sessions. Historical profiles sample at most 64 recordings. Narrow the window for finer detail.",
+      "Inspect live performance or a recorded window [start,end) in Unix seconds. Includes CPU, scheduling, waits, faults, I/O, resource context and dashboard findings. Overview shows the busiest threads. Pass next_offset unchanged as offset with the same target, tid and metric. Another live profile replaces the saved snapshot. Use detail for pages, tid for focus, metric to order by peak. Follow next_run across sessions. Historical profiles sample at most 64 recordings. Narrow the window for finer detail.",
     inputSchema: {
       type: "object",
       required: ["target"],
@@ -37,7 +49,7 @@ export function profileTool(
         tid: integer,
         metric: { type: "string", enum: metrics },
         run: integer,
-        offset: integer,
+        offset: { oneOf: [integer, { type: "string" }] },
       },
     },
     async run(args) {
@@ -49,7 +61,6 @@ export function profileTool(
       )
         throw new ToolError("Provide an exact target key.");
       const run = index(args.run),
-        offset = index(args.offset),
         tid = args.tid === undefined ? undefined : index(args.tid);
       const metric = metrics.find((m) => m === args.metric);
       if (args.metric !== undefined && !metric)
@@ -58,7 +69,10 @@ export function profileTool(
         throw new ToolError("detail must be boolean.");
       let data: Profile;
       let access, throttled;
+      let offset = 0;
+      let snapshotId: string | undefined;
       if (args.window !== undefined) {
+        offset = index(args.offset);
         data = await recordedProfile(
           windowInput(args.window),
           (path) =>
@@ -66,20 +80,52 @@ export function profileTool(
           1,
         );
       } else {
-        const live = await fleet();
-        const view = live.views.get(target),
-          info = live.targets.find((t) => t.key === target);
-        if (!view || !info)
-          throw new ToolError(
-            "No readable view for this key. Check list_targets.",
+        const query = JSON.stringify([target, tid, metric]);
+        if (args.offset !== undefined && args.offset !== 0) {
+          const [id, position] =
+            typeof args.offset === "string" ? args.offset.split(":") : [];
+          if (
+            !saved ||
+            id !== saved.id ||
+            query !== saved.query ||
+            !position ||
+            !/^[1-9]\d*$/.test(position) ||
+            args.offset !== id + ":" + position
+          )
+            throw new ToolError(
+              "Live page expired or query changed. Start again without offset.",
+            );
+          offset = index(Number(position));
+        } else {
+          const live = await fleet();
+          const view = live.views.get(target),
+            info = live.targets.find((t) => t.key === target);
+          if (!view || !info)
+            throw new ToolError(
+              "No readable view for this key. Check list_targets.",
+            );
+          data = profile(
+            info.status === "live" && !info.archived
+              ? [
+                  {
+                    ...view,
+                    recorded_at: view.recorded_at ?? Date.now() / 1000,
+                  },
+                ]
+              : [],
           );
-        access = info.access;
-        throttled = info.throttled;
-        data = profile(
-          info.status === "live" && !info.archived
-            ? [{ ...view, recorded_at: view.recorded_at ?? Date.now() / 1000 }]
-            : [],
-        );
+          saved = {
+            id: randomUUID(),
+            query,
+            data,
+            access: info.access,
+            throttled: info.throttled,
+          };
+        }
+        data = saved.data;
+        snapshotId = saved.id;
+        access = saved.access;
+        throttled = saved.throttled;
       }
       const common = {
         target,
@@ -125,7 +171,12 @@ export function profileTool(
           thread_count: threads.length,
           matches: matches.length,
           offset,
-          next_offset: next < matches.length ? next : null,
+          next_offset:
+            next < matches.length
+              ? snapshotId
+                ? snapshotId + ":" + String(next)
+                : next
+              : null,
           threads: page,
         });
         if (Buffer.byteLength(text) <= LIMITS.bytes) return text;

@@ -192,16 +192,9 @@ function summarize(frames: Frame[], window?: ProfileWindow) {
       for (const [key, value] of Object.entries(values))
         if (isNum(value)) context[key] = add(context[key], value, at);
     }
-    const observed = {
-      ...frame,
-      threads: current,
-      memory: m && inside(m.updated) && m.pid === pid ? m : undefined,
-      resources:
-        r && inside(r.updated) && r.pid === pid && r.session === session
-          ? r
-          : undefined,
-    };
-    for (const item of fleetAssessment(observed, at)?.findings ?? []) {
+    // Whole-process findings need the same full view as replay. Filtering
+    // the numeric samples first can leave just one stopped thread.
+    for (const item of fleetAssessment(frame, at)?.findings ?? []) {
       if (item.level === "info") continue;
       const key = item.key ?? item.title;
       const previous = findings.get(key);

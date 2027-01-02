@@ -43,7 +43,7 @@ export async function serve(options: ServeOptions): Promise<number> {
     return DISABLED;
   }
   let collectorUrl = config.collectorUrl;
-  const tools = scoutTools(() => collectorUrl);
+  let tools = scoutTools(() => collectorUrl);
   // One message at a time: a tool call finishes before the next message
   // starts, so tri-scout never has more than one request open at the
   // collector.
@@ -69,7 +69,10 @@ export async function serve(options: ServeOptions): Promise<number> {
         log(reason);
         return DISABLED;
       }
-      collectorUrl = current.collectorUrl;
+      if (current.collectorUrl !== collectorUrl) {
+        collectorUrl = current.collectorUrl;
+        tools = scoutTools(() => collectorUrl);
+      }
     }
     const reply = await handle(message, tools, VERSION);
     if (reply) write(output, reply);

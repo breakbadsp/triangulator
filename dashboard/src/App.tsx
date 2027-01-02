@@ -305,6 +305,19 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
               }}
               past={past}
             />
+            <Pipeline
+              available={Boolean(view?.pipeline_available)}
+              context={context}
+              state={pipeline}
+              live={pipelineLive}
+              osThreads={view?.threads ?? []}
+              onOpenThread={(thread) => {
+                openThread(thread, session);
+              }}
+              samplerSilent={Boolean(view?.health.sampler_silent)}
+              ended={pipelineStopped}
+              now={now}
+            />
             <PerformanceProfile
               recordedAt={
                 mode.kind === "recorded" ? view?.recorded_at : undefined
@@ -319,19 +332,6 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
                   }
                 });
               }}
-            />
-            <Pipeline
-              available={Boolean(view?.pipeline_available)}
-              context={context}
-              state={pipeline}
-              live={pipelineLive}
-              osThreads={view?.threads ?? []}
-              onOpenThread={(thread) => {
-                openThread(thread, session);
-              }}
-              samplerSilent={Boolean(view?.health.sampler_silent)}
-              ended={pipelineStopped}
-              now={now}
             />
             <Threads
               view={view}

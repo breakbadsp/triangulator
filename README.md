@@ -537,7 +537,10 @@ the LLM. Triangulator holds no API key and calls no LLM. `make all`,
   profile over a recorded interval, end exclusive. Use the exact key from
   `list_targets`. Set `detail: true` for larger pages, pass `next_offset` as
   `offset` for additional threads and `next_run` as `run` for another session.
-  Filter by `tid` or order by a peak `metric` such as `timeslices_per_s`.
+  Pass the offset unchanged with the same target, filter and sort. Live
+  pages use the original snapshot until a new live profile replaces it or
+  Scout disconnects. Filter by `tid` or order by a peak `metric` such as
+  `timeslices_per_s`.
   A live snapshot gives cumulative process fault counters. Select an interval
   with multiple memory updates for rates.
 - **Recorded history:** `timeseries(target, thread?, metric, window, step?)`,

@@ -130,3 +130,36 @@ test("stratified replay reaches late workers beyond 64 recordings, excludes edge
     }),
   );
 });
+
+test("a window boundary cannot turn one stopped thread into a stopped process", () => {
+  const item = frame(86391);
+  const run = profile(
+    [
+      {
+        ...item,
+        threads: [
+          {
+            name: "active",
+            tid: 1,
+            generation: 0,
+            state: "running",
+            last_sample: 86389,
+          },
+          {
+            name: "paused",
+            tid: 2,
+            generation: 0,
+            state: "stopped",
+            last_sample: 86391,
+          },
+        ],
+      },
+    ],
+    window,
+  ).runs[0];
+  expect(run?.threads.map((t) => t.tid)).toEqual([2]);
+  expect(run?.findings).toContainEqual(
+    expect.objectContaining({ title: "1 stopped thread", level: "warning" }),
+  );
+  expect(run?.findings.map((f) => f.title)).not.toContain("Process is stopped");
+});

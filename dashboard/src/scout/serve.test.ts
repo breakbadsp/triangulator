@@ -337,42 +337,75 @@ test("live performance profiles page and focus on workers within the byte limit"
     write_bps: 50,
     major_faults_per_s: 0,
   }));
+  const current = { ...busy, threads };
   const { port, requests } = await collector({
     list: {
       targets: [target("orders", { access: "limited", throttled: true })],
     },
-    live: { orders: { ...busy, threads } },
+    live: { orders: current },
+  });
+  const input = new PassThrough(),
+    output = new PassThrough();
+  const running = serve({
+    input,
+    output,
+    configPath: config(enabled(port)),
+    log: () => undefined,
   });
   const query = (id: number, args: object) =>
-    call(id, "performance_profile", { target: "orders", ...args });
-  const run = await session(config(enabled(port)), [
-    query(1, {}),
-    query(2, { detail: true, offset: 3 }),
-    query(3, { tid: 4 }),
-    query(4, { metric: "timeslices_per_s" }),
-    query(5, { window: { start: 100, end: 100 } }),
-  ]);
-  const read = (i: number) =>
-    JSON.parse(resultText(run.replies[i])) as {
+    new Promise<Reply>((resolve) => {
+      output.once("data", (chunk: Buffer) => {
+        resolve(JSON.parse(chunk.toString()) as Reply);
+      });
+      input.write(
+        call(id, "performance_profile", { target: "orders", ...args }) + "\n",
+      );
+    });
+  const read = (reply: Reply) =>
+    JSON.parse(resultText(reply)) as {
       threads: { tid: number }[];
-      next_offset: number;
+      next_offset: string;
     };
-  expect(read(0)).toMatchObject({
+  const first = read(await query(1, {}));
+  expect(first.next_offset).toEqual(expect.any(String));
+  const offset = first.next_offset;
+  current.threads = current.threads.map((t) => ({
+    ...t,
+    cpu_pct: 100 - t.cpu_pct,
+  }));
+  const second = await query(2, { detail: true, offset });
+  expect(read(second).threads[0]?.tid).toBe(97);
+  expect(Buffer.byteLength(resultText(second))).toBeLessThanOrEqual(16384);
+  current.health = { ...busy.health, session: "after-restart" };
+  expect(read(await query(3, { offset }))).toMatchObject({
+    session: "s1",
+    threads: [{ tid: 97 }, { tid: 96 }, { tid: 95 }],
+  });
+  expect((await query(4, { offset, metric: "read_bps" })).result?.isError).toBe(
+    true,
+  );
+  const replacement = read(await query(5, { tid: 4 }));
+  expect(replacement).toMatchObject({
+    session: "after-restart",
+    threads: [{ tid: 4 }],
+  });
+  expect((await query(6, { offset })).result?.isError).toBe(true);
+  expect(
+    read(await query(7, { metric: "timeslices_per_s" })).threads[0]?.tid,
+  ).toBe(1);
+  expect(
+    (await query(8, { window: { start: 100, end: 100 } })).result?.isError,
+  ).toBe(true);
+  input.end();
+  expect(await running).toBe(0);
+  expect(requests).toEqual(Array<string>(3).fill("GET /api/fleet"));
+  expect(first).toMatchObject({
     source: "live fleet",
     thread_count: 100,
     access: "limited",
     sampler_throttled: true,
-    next_offset: 3,
   });
-  expect(read(0).threads[0]?.tid).toBe(100);
-  expect(read(1).threads[0]?.tid).toBe(97);
-  expect(Buffer.byteLength(resultText(run.replies[1]))).toBeLessThanOrEqual(
-    16384,
-  );
-  expect(read(2).threads.map((t) => t.tid)).toEqual([4]);
-  expect(read(3).threads[0]?.tid).toBe(1);
-  expect(run.replies[4]?.result?.isError).toBe(true);
-  expect(requests).toEqual(Array<string>(4).fill("GET /api/fleet"));
+  expect(first.threads[0]?.tid).toBe(100);
 });
 
 test("historical performance profiles use exact target replay and report missing memory baselines", async () => {
