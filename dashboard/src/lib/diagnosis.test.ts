@@ -246,3 +246,207 @@ test("quiet complete interval and a recording gap produce distinguishable diagno
   expect(gapReport.status).toBe("quiet_with_gaps");
   expect(gapReport.coverage_notes.join(" ")).toContain("gap");
 });
+
+test("mid-sized recording gap and incomplete rollup coverage are flagged as quiet_with_gaps", () => {
+  // 290 s outage inside a 600 s window (< 50% of window, but far above 5 s cadence).
+  const before = Array.from({ length: 30 }, (_, i) => makeFrame(1000 + i * 5));
+  const after = Array.from({ length: 30 }, (_, i) => makeFrame(1440 + i * 5));
+  const midGapRun = profile([...before, ...after], {
+    start: 1000,
+    end: 1600,
+  }).runs[0];
+  if (!midGapRun) throw Error("Expected midGapRun");
+  const midReport = rankProblems({
+    run: midGapRun,
+    window: { start: 1000, end: 1600 },
+  });
+  expect(midReport.status).toBe("quiet_with_gaps");
+  expect(midReport.summary).not.toContain("no major gaps");
+  expect(midReport.coverage_notes.join(" ")).toContain("295 s");
+
+  // Rollup-only run with null snapshot gap but only 300 s observed out of 600 s.
+  const rollupOnlyRun = {
+    ...midGapRun,
+    frames: 0,
+    largest_observation_gap_s: null,
+    coverage: {
+      ...midGapRun.coverage,
+      replay_snapshots: 0,
+      largest_observation_gap_s: null,
+      rollup_available: true,
+      rollup_valid_rows: 60,
+    },
+    rollups: {
+      ...midGapRun.rollups,
+      available: true,
+      window_s: 5,
+      observed_timestamps: 60,
+      observed_duration_s: 300,
+    },
+  };
+  const rollupReport = rankProblems({
+    run: rollupOnlyRun,
+    window: { start: 1000, end: 1600 },
+  });
+  expect(rollupReport.status).toBe("quiet_with_gaps");
+  expect(rollupReport.coverage_notes.join(" ")).toContain("300 s of 600 s");
+});
+
+test("reference deltas match process totals to process baselines instead of one thread to the whole process", () => {
+  const frames = Array.from({ length: 10 }, (_, i) => {
+    const at = 1000 + i * 5;
+    return makeFrame(at, {
+      throttled: 40,
+      cgroupCpuPsi: 35,
+      threads: Array.from({ length: 10 }, (_, t) => ({
+        tid: 100 + t,
+        generation: 1,
+        name: `worker-${String(t)}`,
+        group: "workers",
+        cpu_pct: 40,
+        run_delay_pct: 30,
+        switches_per_s: 200,
+        major_faults_per_s: 0,
+        state: "running",
+        last_sample: at,
+      })),
+    });
+  });
+  const run = profile(frames, { start: 1000, end: 1050 }).runs[0];
+  if (!run) throw Error("Expected run");
+  // Baseline: 10 workers at 10% run_delay (process 100%) and 20% cpu (process 200%).
+  const reference = {
+    id: "ref-1",
+    schema_version: 1,
+    created_at: 900,
+    name: "Before",
+    target_key: "app/orders",
+    identity: {
+      host: "app",
+      target: "orders",
+      session: "s0",
+      pid: 1,
+      process_start: 100,
+      started_at: 100,
+      executable: "/bin/app",
+      command: "/bin/app",
+      cpus_allowed: "0-3",
+      cgroup_quota_us: 100000,
+      cgroup_period_us: 100000,
+      cgroup_memory_max_bytes: null,
+    },
+    window: {
+      start: 500,
+      end: 550,
+      observed_first: 500,
+      observed_last: 550,
+      duration_s: 50,
+      observed_duration_s: 50,
+      straddles_start: false,
+      straddles_end: false,
+    },
+    user_context: {
+      build_label: "v1",
+      workload: null,
+      goal: "latency" as const,
+      test_mode: null,
+      concurrency: null,
+      offered_load: null,
+      work_completed: null,
+      work_unit: null,
+      errors: null,
+      phases: null,
+    },
+    metrics: {
+      cpu_pct: 200,
+      user_pct: 160,
+      system_pct: 40,
+      run_delay_pct: 100,
+      timeslices_per_s: 1000,
+      voluntary_switches_per_s: null,
+      major_faults_per_s: 0,
+      read_bps: 0,
+      write_bps: 0,
+      total_cpu_s: 100,
+      total_switches: 50000,
+      total_voluntary_switches: null,
+      total_major_faults: 0,
+      total_minor_faults: 0,
+      total_read_bytes: 0,
+      total_write_bytes: 0,
+      process_minor_faults_per_s: 0,
+      process_major_faults_per_s: 0,
+      peak_rss_bytes: 100,
+      mean_rss_bytes: 100,
+      peak_swap_bytes: 0,
+      cgroup_throttled_pct: 5,
+      host_cpu_pressure_pct: 0,
+      host_memory_pressure_pct: 0,
+      host_io_pressure_pct: 0,
+      cgroup_cpu_pressure_pct: 5,
+      cgroup_memory_pressure_pct: 0,
+      cgroup_io_pressure_pct: 0,
+      tcp_rx_queue_peak: 0,
+      tcp_tx_queue_peak: 0,
+      storage_read_bps: 0,
+      storage_write_bps: 0,
+      active_threads_mean: 10,
+      thread_lifetimes: 10,
+      weighting: "rollup_time_weighted" as const,
+      switch_source: "schedstat" as const,
+    },
+    coverage: {
+      replay_snapshots: 10,
+      largest_observation_gap_s: 5,
+      rollup_valid_rows: 10,
+      rollup_invalid_rows: 0,
+      rollup_missing_samples: 0,
+      rollup_truncated: false,
+      short_lived_threads: 0,
+      resource_readings: 10,
+      resource_truncated: false,
+      peak_packet_loss_pct: 0,
+      pipeline_ring_drops: 0,
+      unknowns: [],
+    },
+    groups: [],
+    series: [],
+    pipeline: null,
+  };
+  const report = rankProblems({
+    run,
+    window: { start: 1000, end: 1050 },
+    goal: "latency",
+    reference,
+  });
+  const cpuProb = report.problems.find(
+    (p) => p.category === "cpu_starvation_or_throttling",
+  );
+  expect(cpuProb).toBeDefined();
+  const procDelay = cpuProb?.measured_values.find(
+    (m) => m.metric === "process run_delay_pct",
+  );
+  expect(procDelay).toMatchObject({
+    value: 300,
+    baseline_value: 100,
+    delta: 200,
+  });
+  const procCpu = cpuProb?.measured_values.find(
+    (m) => m.metric === "process cpu_pct",
+  );
+  expect(procCpu).toMatchObject({
+    value: 400,
+    baseline_value: 200,
+    delta: 200,
+  });
+  // Per-thread rows must not carry a mismatched whole-process baseline.
+  const threadDelay = cpuProb?.measured_values.find(
+    (m) => m.metric.startsWith("worker-") && m.metric.endsWith("run_delay_pct"),
+  );
+  expect(threadDelay?.value).toBe(30);
+  expect(threadDelay?.baseline_value).toBeUndefined();
+  const threadCpu = cpuProb?.measured_values.find(
+    (m) => m.metric.startsWith("worker-") && m.metric.endsWith("cpu_pct"),
+  );
+  expect(threadCpu?.baseline_value).toBeUndefined();
+});

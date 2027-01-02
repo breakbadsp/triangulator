@@ -812,7 +812,11 @@ export function compareRuns({
       detail: `Baseline "${baseline.user_context.offered_load}" vs candidate "${candidate.user_context.offered_load}".`,
     });
   }
-  if (baseline.user_context.test_mode !== candidate.user_context.test_mode) {
+  if (
+    baseline.user_context.test_mode !== null &&
+    candidate.user_context.test_mode !== null &&
+    baseline.user_context.test_mode !== candidate.user_context.test_mode
+  ) {
     warnings.push({
       code: "test_mode_mismatch",
       severity: "warning",
@@ -988,6 +992,44 @@ export function compareRuns({
     });
   }
   if (
+    baseline.coverage.rollup_truncated ||
+    candidate.coverage.rollup_truncated ||
+    baseline.coverage.resource_truncated ||
+    candidate.coverage.resource_truncated
+  ) {
+    warnings.push({
+      code: "history_truncated",
+      severity: "warning",
+      title: "Stored history hit collector row limits",
+      detail: `Rollup truncated: baseline ${String(baseline.coverage.rollup_truncated)}, candidate ${String(candidate.coverage.rollup_truncated)}. Resource truncated: baseline ${String(baseline.coverage.resource_truncated)}, candidate ${String(candidate.coverage.resource_truncated)}. Narrow the window before trusting totals or per-operation costs.`,
+    });
+  }
+
+  const coverageRatio = (r: SavedBaseline) =>
+    r.window.duration_s > 0
+      ? Math.min(1, r.window.observed_duration_s / r.window.duration_s)
+      : 1;
+  const bCovRatio = coverageRatio(baseline);
+  const cCovRatio = coverageRatio(candidate);
+  const hasGap = (r: SavedBaseline) =>
+    r.coverage.largest_observation_gap_s !== null &&
+    r.coverage.largest_observation_gap_s >
+      Math.max(15, r.window.duration_s * 0.15);
+  const partialCoverage =
+    bCovRatio < 0.85 ||
+    cCovRatio < 0.85 ||
+    hasGap(baseline) ||
+    hasGap(candidate);
+  if (partialCoverage) {
+    warnings.push({
+      code: "partial_observation_coverage",
+      severity: "warning",
+      title: "Partial observation coverage or recording gaps",
+      detail: `Observed coverage: baseline ${(bCovRatio * 100).toFixed(0)}% (max gap ${String(Math.round(baseline.coverage.largest_observation_gap_s ?? 0))} s), candidate ${(cCovRatio * 100).toFixed(0)}% (max gap ${String(Math.round(candidate.coverage.largest_observation_gap_s ?? 0))} s).`,
+    });
+  }
+
+  if (
     baseline.coverage.rollup_invalid_rows > 0 ||
     candidate.coverage.rollup_invalid_rows > 0 ||
     (baseline.coverage.peak_packet_loss_pct ?? 0) > 1 ||
@@ -1033,7 +1075,20 @@ export function compareRuns({
     pick: (r: SavedBaseline) => number | null,
   ) => list.map(pick).filter(isNum);
 
-  // A. Per-operation cost metrics (ONLY when reliable work counts exist for both!)
+  // A. Per-operation cost metrics (ONLY when reliable work counts exist for both
+  // runs AND monitoring coverage is complete enough to avoid dividing partial
+  // observed resources by whole-run work!).
+  const userWorkCoverageBlocked =
+    workBasis.source === "user_work_completed" &&
+    (bCovRatio < 0.85 ||
+      cCovRatio < 0.85 ||
+      baseline.coverage.rollup_truncated ||
+      candidate.coverage.rollup_truncated);
+  if (userWorkCoverageBlocked) {
+    unsupportedClaims.push(
+      "Per-operation resource costs were suppressed because observed monitoring covered less than 85% of the scenario window or hit rollup truncation; dividing partial resources by whole-run work would understate cost.",
+    );
+  }
   if (
     workBasis.available &&
     workBasis.baseline_count &&
@@ -1044,159 +1099,19 @@ export function compareRuns({
         ? "derived_from_user_work"
         : "pipeline_histogram";
     const unitSuffix = `/${workBasis.unit}`;
-    const perOp = (
-      r: SavedBaseline,
-      totalPick: (x: SavedBaseline) => number | null,
-      scale = 1,
-    ): number | null => {
-      const w = reliableWorkCount(r).count;
-      const t = totalPick(r);
-      return w && w > 0 && t !== null ? (t * scale) / w : null;
-    };
-
-    metricRows.push(
-      compareValueRow({
-        key: "cpu_ms_per_work",
-        label: `CPU cost per ${workBasis.unit}`,
-        category: "efficiency",
-        unit: `ms${unitSuffix}`,
-        source: src,
-        baseline: perOp(baseline, (r) => r.metrics.total_cpu_s, 1000),
-        candidate: perOp(candidate, (r) => r.metrics.total_cpu_s, 1000),
-        baselineValues: vals(bTrials, (r) =>
-          perOp(r, (x) => x.metrics.total_cpu_s, 1000),
-        ),
-        candidateValues: vals(cTrials, (r) =>
-          perOp(r, (x) => x.metrics.total_cpu_s, 1000),
-        ),
-        better: "lower",
-        isEstimate: isEst,
-      }),
-    );
-    if (
-      baseline.metrics.total_switches !== null &&
-      candidate.metrics.total_switches !== null
-    ) {
-      metricRows.push(
-        compareValueRow({
-          key: "switches_per_work",
-          label: `Scheduler timeslices per ${workBasis.unit}`,
-          category: "efficiency",
-          unit: `timeslices${unitSuffix}`,
-          source: src,
-          baseline: perOp(baseline, (r) => r.metrics.total_switches),
-          candidate: perOp(candidate, (r) => r.metrics.total_switches),
-          baselineValues: vals(bTrials, (r) =>
-            perOp(r, (x) => x.metrics.total_switches),
-          ),
-          candidateValues: vals(cTrials, (r) =>
-            perOp(r, (x) => x.metrics.total_switches),
-          ),
-          better: "lower",
-          isEstimate: isEst,
-        }),
-      );
-    }
-    if (
-      baseline.metrics.total_voluntary_switches !== null &&
-      candidate.metrics.total_voluntary_switches !== null
-    ) {
-      metricRows.push(
-        compareValueRow({
-          key: "voluntary_switches_per_work",
-          label: `Voluntary switches per ${workBasis.unit}`,
-          category: "efficiency",
-          unit: `switches${unitSuffix}`,
-          source: src,
-          baseline: perOp(baseline, (r) => r.metrics.total_voluntary_switches),
-          candidate: perOp(
-            candidate,
-            (r) => r.metrics.total_voluntary_switches,
-          ),
-          better: "lower",
-          isEstimate: isEst,
-        }),
-      );
-    }
-    if (
-      baseline.metrics.total_major_faults !== null ||
-      candidate.metrics.total_major_faults !== null
-    ) {
-      metricRows.push(
-        compareValueRow({
-          key: "major_faults_per_work",
-          label: `Major faults per ${workBasis.unit}`,
-          category: "efficiency",
-          unit: `faults${unitSuffix}`,
-          source: src,
-          baseline: perOp(baseline, (r) => r.metrics.total_major_faults),
-          candidate: perOp(candidate, (r) => r.metrics.total_major_faults),
-          better: "lower",
-          isEstimate: isEst,
-        }),
-      );
-    }
-    if (
-      baseline.metrics.total_minor_faults !== null &&
-      candidate.metrics.total_minor_faults !== null
-    ) {
-      metricRows.push(
-        compareValueRow({
-          key: "minor_faults_per_work",
-          label: `Process minor faults per ${workBasis.unit}`,
-          category: "efficiency",
-          unit: `faults${unitSuffix}`,
-          source: src,
-          baseline: perOp(baseline, (r) => r.metrics.total_minor_faults),
-          candidate: perOp(candidate, (r) => r.metrics.total_minor_faults),
-          better: "lower",
-        }),
-      );
-    }
-    if (
-      baseline.metrics.total_read_bytes !== null &&
-      candidate.metrics.total_read_bytes !== null
-    ) {
-      metricRows.push(
-        compareValueRow({
-          key: "read_bytes_per_work",
-          label: `Syscall read bytes per ${workBasis.unit}`,
-          category: "efficiency",
-          unit: `B${unitSuffix}`,
-          source: src,
-          baseline: perOp(baseline, (r) => r.metrics.total_read_bytes),
-          candidate: perOp(candidate, (r) => r.metrics.total_read_bytes),
-          better: "lower",
-          isEstimate: isEst,
-        }),
-      );
-    }
-    if (
-      baseline.metrics.total_write_bytes !== null &&
-      candidate.metrics.total_write_bytes !== null
-    ) {
-      metricRows.push(
-        compareValueRow({
-          key: "write_bytes_per_work",
-          label: `Syscall write bytes per ${workBasis.unit}`,
-          category: "efficiency",
-          unit: `B${unitSuffix}`,
-          source: src,
-          baseline: perOp(baseline, (r) => r.metrics.total_write_bytes),
-          candidate: perOp(candidate, (r) => r.metrics.total_write_bytes),
-          better: "lower",
-          isEstimate: isEst,
-        }),
-      );
-    }
-    // Throughput from work completed / observed duration
+    // Throughput for whole-run user work uses the full scenario window duration,
+    // never the shorter observed duration during a monitoring outage.
+    const throughputDur = (r: SavedBaseline) =>
+      workBasis.source === "user_work_completed"
+        ? r.window.duration_s
+        : r.window.observed_duration_s;
     const bRate =
-      baseline.window.observed_duration_s > 0
-        ? workBasis.baseline_count / baseline.window.observed_duration_s
+      throughputDur(baseline) > 0
+        ? workBasis.baseline_count / throughputDur(baseline)
         : null;
     const cRate =
-      candidate.window.observed_duration_s > 0
-        ? workBasis.candidate_count / candidate.window.observed_duration_s
+      throughputDur(candidate) > 0
+        ? workBasis.candidate_count / throughputDur(candidate)
         : null;
     metricRows.push(
       compareValueRow({
@@ -1210,6 +1125,177 @@ export function compareRuns({
         better: "higher",
       }),
     );
+
+    if (!userWorkCoverageBlocked) {
+      // If a minor edge gap exists (85%..98% observed), scale rate by full
+      // window duration and mark as estimate rather than understating totals.
+      const scaledTotal = (
+        r: SavedBaseline,
+        totalVal: number | null,
+      ): number | null => {
+        if (totalVal === null) return null;
+        if (
+          workBasis.source === "user_work_completed" &&
+          r.window.observed_duration_s > 0 &&
+          r.window.duration_s > r.window.observed_duration_s
+        ) {
+          return (
+            (totalVal / r.window.observed_duration_s) * r.window.duration_s
+          );
+        }
+        return totalVal;
+      };
+      const perOpEstimate = isEst || bCovRatio < 0.98 || cCovRatio < 0.98;
+      const perOp = (
+        r: SavedBaseline,
+        totalPick: (x: SavedBaseline) => number | null,
+        scale = 1,
+      ): number | null => {
+        const w = reliableWorkCount(r).count;
+        const t = scaledTotal(r, totalPick(r));
+        return w && w > 0 && t !== null ? (t * scale) / w : null;
+      };
+
+      metricRows.push(
+        compareValueRow({
+          key: "cpu_ms_per_work",
+          label: `CPU cost per ${workBasis.unit}`,
+          category: "efficiency",
+          unit: `ms${unitSuffix}`,
+          source: src,
+          baseline: perOp(baseline, (r) => r.metrics.total_cpu_s, 1000),
+          candidate: perOp(candidate, (r) => r.metrics.total_cpu_s, 1000),
+          baselineValues: vals(bTrials, (r) =>
+            perOp(r, (x) => x.metrics.total_cpu_s, 1000),
+          ),
+          candidateValues: vals(cTrials, (r) =>
+            perOp(r, (x) => x.metrics.total_cpu_s, 1000),
+          ),
+          better: "lower",
+          isEstimate: perOpEstimate,
+        }),
+      );
+      if (
+        baseline.metrics.total_switches !== null &&
+        candidate.metrics.total_switches !== null
+      ) {
+        metricRows.push(
+          compareValueRow({
+            key: "switches_per_work",
+            label: `Scheduler timeslices per ${workBasis.unit}`,
+            category: "efficiency",
+            unit: `timeslices${unitSuffix}`,
+            source: src,
+            baseline: perOp(baseline, (r) => r.metrics.total_switches),
+            candidate: perOp(candidate, (r) => r.metrics.total_switches),
+            baselineValues: vals(bTrials, (r) =>
+              perOp(r, (x) => x.metrics.total_switches),
+            ),
+            candidateValues: vals(cTrials, (r) =>
+              perOp(r, (x) => x.metrics.total_switches),
+            ),
+            better: "lower",
+            isEstimate: perOpEstimate,
+          }),
+        );
+      }
+      if (
+        baseline.metrics.total_voluntary_switches !== null &&
+        candidate.metrics.total_voluntary_switches !== null
+      ) {
+        metricRows.push(
+          compareValueRow({
+            key: "voluntary_switches_per_work",
+            label: `Voluntary switches per ${workBasis.unit}`,
+            category: "efficiency",
+            unit: `switches${unitSuffix}`,
+            source: src,
+            baseline: perOp(
+              baseline,
+              (r) => r.metrics.total_voluntary_switches,
+            ),
+            candidate: perOp(
+              candidate,
+              (r) => r.metrics.total_voluntary_switches,
+            ),
+            better: "lower",
+            isEstimate: perOpEstimate,
+          }),
+        );
+      }
+      if (
+        baseline.metrics.total_major_faults !== null ||
+        candidate.metrics.total_major_faults !== null
+      ) {
+        metricRows.push(
+          compareValueRow({
+            key: "major_faults_per_work",
+            label: `Major faults per ${workBasis.unit}`,
+            category: "efficiency",
+            unit: `faults${unitSuffix}`,
+            source: src,
+            baseline: perOp(baseline, (r) => r.metrics.total_major_faults),
+            candidate: perOp(candidate, (r) => r.metrics.total_major_faults),
+            better: "lower",
+            isEstimate: perOpEstimate,
+          }),
+        );
+      }
+      if (
+        baseline.metrics.total_minor_faults !== null &&
+        candidate.metrics.total_minor_faults !== null
+      ) {
+        metricRows.push(
+          compareValueRow({
+            key: "minor_faults_per_work",
+            label: `Process minor faults per ${workBasis.unit}`,
+            category: "efficiency",
+            unit: `faults${unitSuffix}`,
+            source: src,
+            baseline: perOp(baseline, (r) => r.metrics.total_minor_faults),
+            candidate: perOp(candidate, (r) => r.metrics.total_minor_faults),
+            better: "lower",
+            isEstimate: perOpEstimate,
+          }),
+        );
+      }
+      if (
+        baseline.metrics.total_read_bytes !== null &&
+        candidate.metrics.total_read_bytes !== null
+      ) {
+        metricRows.push(
+          compareValueRow({
+            key: "read_bytes_per_work",
+            label: `Syscall read bytes per ${workBasis.unit}`,
+            category: "efficiency",
+            unit: `B${unitSuffix}`,
+            source: src,
+            baseline: perOp(baseline, (r) => r.metrics.total_read_bytes),
+            candidate: perOp(candidate, (r) => r.metrics.total_read_bytes),
+            better: "lower",
+            isEstimate: perOpEstimate,
+          }),
+        );
+      }
+      if (
+        baseline.metrics.total_write_bytes !== null &&
+        candidate.metrics.total_write_bytes !== null
+      ) {
+        metricRows.push(
+          compareValueRow({
+            key: "write_bytes_per_work",
+            label: `Syscall write bytes per ${workBasis.unit}`,
+            category: "efficiency",
+            unit: `B${unitSuffix}`,
+            source: src,
+            baseline: perOp(baseline, (r) => r.metrics.total_write_bytes),
+            candidate: perOp(candidate, (r) => r.metrics.total_write_bytes),
+            better: "lower",
+            isEstimate: perOpEstimate,
+          }),
+        );
+      }
+    }
   }
 
   // B. Pipeline histograms (compatible bucket merging!)
@@ -1311,10 +1397,10 @@ export function compareRuns({
   }
 
   // C. Process Rates, Totals, Memory, Scheduling, I/O, and Context
-  // Note: Without completed work counts, raw CPU rate/total is "neutral" so
-  // lower CPU from doing less work is NEVER called an automatic win!
-  const cpuDir: BetterDirection =
-    hasBothWork || effectiveGoal === "cpu_cost" ? "lower" : "neutral";
+  // Without completed work counts, raw CPU rate and total stay strictly
+  // neutral even when goal === "cpu_cost" so doing less work is NEVER called
+  // an improvement. When work counts exist, cpu_ms_per_work is the efficiency
+  // verdict and raw CPU rate/total remain neutral context.
   const coreSpecs: readonly {
     key: keyof SavedBaseline["metrics"];
     label: string;
@@ -1328,7 +1414,7 @@ export function compareRuns({
       label: "Mean CPU rate",
       category: "cpu",
       unit: "% of 1 core",
-      better: hasBothWork ? "neutral" : cpuDir,
+      better: "neutral",
       estimate: isEst,
     },
     {
@@ -1336,7 +1422,7 @@ export function compareRuns({
       label: "Total CPU time",
       category: "cpu",
       unit: "CPU-s",
-      better: hasBothWork ? "neutral" : "neutral",
+      better: "neutral",
       estimate: isEst,
     },
     {

@@ -7,6 +7,7 @@ import {
   parseSessions,
   type GoalMetric,
   type ProcessLifetime,
+  type RunUserContext,
   type SavedBaseline,
   type SavedBaselineSummary,
   type TestMode,
@@ -230,10 +231,16 @@ export function PerformanceProfile({
     return parseSavedBaseline(raw);
   }
 
+  const [currentUserContext, setCurrentUserContext] = useState<RunUserContext>({
+    goal: "general",
+    test_mode: null,
+  });
+
   async function compareCurrentWithBaseline(
     baselineId: string,
     currentRun: ProfileRun,
     currentWindow: ProfileWindow,
+    userContext: RunUserContext = currentUserContext,
   ) {
     setCompareLoading(true);
     setCompareError(null);
@@ -246,7 +253,7 @@ export function PerformanceProfile({
           targetKey: targetKey || base.target_key,
           run: currentRun,
           window: currentWindow,
-          userContext: { goal, test_mode: "fixed_duration" },
+          userContext: { ...userContext, goal },
         },
         `current:${currentRun.session}`,
       );
@@ -576,11 +583,14 @@ export function PerformanceProfile({
                     onSaved={(saved) => {
                       setBaselines((prev) => [saved, ...prev]);
                     }}
-                    onCompareWith={(baselineId) => {
+                    onContextChange={setCurrentUserContext}
+                    onCompareWith={(baselineId, userContext) => {
+                      setCurrentUserContext(userContext);
                       void compareCurrentWithBaseline(
                         baselineId,
                         selected,
                         state.window,
+                        userContext,
                       );
                     }}
                     onInspect={onInspect}
@@ -650,7 +660,7 @@ export function PerformanceProfile({
                         targetKey: targetKey || "default",
                         run: selected,
                         window: state.window,
-                        userContext: { goal, test_mode: "fixed_duration" },
+                        userContext: { ...currentUserContext, goal },
                       },
                       `current:${selected.session}`,
                     ),
@@ -805,6 +815,7 @@ function Report({
   onGoalChange,
   baselines,
   onSaved,
+  onContextChange,
   onCompareWith,
   onInspect,
 }: {
@@ -815,19 +826,21 @@ function Report({
   onGoalChange: (goal: GoalMetric) => void;
   baselines: readonly SavedBaselineSummary[];
   onSaved: (saved: SavedBaselineSummary) => void;
-  onCompareWith: (baselineId: string) => void;
+  onContextChange: (context: RunUserContext) => void;
+  onCompareWith: (baselineId: string, context: RunUserContext) => void;
   onInspect: Inspect;
 }) {
   const [sort, setSort] = useState<Metric>("cpu_pct");
   const [filter, setFilter] = useState("");
   const [limit, setLimit] = useState(25);
   const [saveOpen, setSaveOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
   const [saveName, setSaveName] = useState(
     () => `PID ${String(run.pid)} · ${date(window.start)}`,
   );
   const [buildLabel, setBuildLabel] = useState("");
   const [workload, setWorkload] = useState("");
-  const [testMode, setTestMode] = useState<TestMode>("fixed_duration");
+  const [testMode, setTestMode] = useState<TestMode | "">("");
   const [concurrency, setConcurrency] = useState("");
   const [offeredLoad, setOfferedLoad] = useState("");
   const [workCompleted, setWorkCompleted] = useState("");
@@ -838,6 +851,45 @@ function Report({
   const [compareBaselineId, setCompareBaselineId] = useState(
     () => baselines[0]?.id ?? "",
   );
+
+  const buildCurrentContext = useCallback((): RunUserContext => {
+    const parseOptNum = (s: string) => {
+      if (!s.trim()) return null;
+      const n = Number(s);
+      return Number.isFinite(n) ? n : null;
+    };
+    return {
+      build_label: buildLabel.trim() || null,
+      workload: workload.trim() || null,
+      goal,
+      test_mode: testMode === "" ? null : testMode,
+      concurrency: parseOptNum(concurrency),
+      offered_load: offeredLoad.trim() || null,
+      work_completed: parseOptNum(workCompleted),
+      work_unit: workCompleted.trim() ? workUnit.trim() || "ops" : null,
+      errors: parseOptNum(errorsCount),
+      phases: {
+        measured_start: window.start,
+        measured_end: window.end,
+      },
+    };
+  }, [
+    buildLabel,
+    workload,
+    goal,
+    testMode,
+    concurrency,
+    offeredLoad,
+    workCompleted,
+    workUnit,
+    errorsCount,
+    window.start,
+    window.end,
+  ]);
+
+  useEffect(() => {
+    onContextChange(buildCurrentContext());
+  }, [buildCurrentContext, onContextChange]);
 
   const diagnosis = useMemo(
     () => rankProblems({ run, window, goal }),
@@ -870,32 +922,13 @@ function Report({
     if (!saveName.trim()) return;
     setSaving(true);
     setSaveStatus(null);
-    const parseOptNum = (s: string) => {
-      if (!s.trim()) return null;
-      const n = Number(s);
-      return Number.isFinite(n) ? n : null;
-    };
     try {
       const payload = buildBaselinePayload({
         name: saveName,
         targetKey,
         run,
         window,
-        userContext: {
-          build_label: buildLabel.trim() || null,
-          workload: workload.trim() || null,
-          goal,
-          test_mode: testMode,
-          concurrency: parseOptNum(concurrency),
-          offered_load: offeredLoad.trim() || null,
-          work_completed: parseOptNum(workCompleted),
-          work_unit: workCompleted.trim() ? workUnit.trim() || "ops" : null,
-          errors: parseOptNum(errorsCount),
-          phases: {
-            measured_start: window.start,
-            measured_end: window.end,
-          },
-        },
+        userContext: buildCurrentContext(),
       });
       const reply = await postJson<{ id: string; baseline: SavedBaseline }>(
         "/api/baselines",
@@ -913,6 +946,123 @@ function Report({
     }
   }
 
+  const contextFields = (
+    <div className="baseline-grid">
+      <label>
+        Build label (user input)
+        <input
+          type="text"
+          placeholder="e.g. git:a1b2c3 or v2.1"
+          value={buildLabel}
+          onChange={(e) => {
+            setBuildLabel(e.target.value);
+          }}
+        />
+      </label>
+      <label>
+        Workload description (user input)
+        <input
+          type="text"
+          placeholder="e.g. 10k req/s steady load"
+          value={workload}
+          onChange={(e) => {
+            setWorkload(e.target.value);
+          }}
+        />
+      </label>
+      <label>
+        Goal metric
+        <select
+          value={goal}
+          onChange={(e) => {
+            onGoalChange(e.target.value as GoalMetric);
+          }}
+        >
+          <option value="general">General</option>
+          <option value="latency">Latency</option>
+          <option value="throughput">Throughput</option>
+          <option value="cpu_cost">CPU cost</option>
+          <option value="memory">Memory</option>
+        </select>
+      </label>
+      <label>
+        Test mode
+        <select
+          value={testMode}
+          onChange={(e) => {
+            const v = e.target.value;
+            setTestMode(v === "fixed_duration" || v === "fixed_work" ? v : "");
+          }}
+        >
+          <option value="">Unspecified</option>
+          <option value="fixed_duration">Fixed duration</option>
+          <option value="fixed_work">Fixed amount of work</option>
+        </select>
+      </label>
+      <label>
+        Concurrency (user input)
+        <input
+          type="number"
+          min="1"
+          step="any"
+          placeholder="e.g. 16"
+          value={concurrency}
+          onChange={(e) => {
+            setConcurrency(e.target.value);
+          }}
+        />
+      </label>
+      <label>
+        Offered load (user input)
+        <input
+          type="text"
+          placeholder="e.g. 5000 req/s"
+          value={offeredLoad}
+          onChange={(e) => {
+            setOfferedLoad(e.target.value);
+          }}
+        />
+      </label>
+      <label>
+        Work completed (user input)
+        <input
+          type="number"
+          min="0"
+          step="any"
+          placeholder="e.g. 50000"
+          value={workCompleted}
+          onChange={(e) => {
+            setWorkCompleted(e.target.value);
+          }}
+        />
+      </label>
+      <label>
+        Work unit
+        <input
+          type="text"
+          placeholder="requests"
+          value={workUnit}
+          onChange={(e) => {
+            setWorkUnit(e.target.value);
+          }}
+        />
+      </label>
+      <label>
+        Errors (user input)
+        <input
+          type="number"
+          min="0"
+          step="1"
+          placeholder="0"
+          value={errorsCount}
+          onChange={(e) => {
+            setErrorsCount(e.target.value);
+          }}
+        />
+      </label>
+    </div>
+  );
+
   return (
     <>
       <div className="profile-controls">
@@ -921,9 +1071,21 @@ function Report({
           className="primary"
           onClick={() => {
             setSaveOpen((prev) => !prev);
+            setContextOpen(false);
           }}
         >
           {saveOpen ? "Close baseline form" : "Save as baseline"}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setContextOpen((prev) => !prev);
+            setSaveOpen(false);
+          }}
+        >
+          {contextOpen
+            ? "Hide run context"
+            : "Set run context (build / work count)"}
         </button>
         {baselines.length > 0 && (
           <>
@@ -947,7 +1109,7 @@ function Report({
               type="button"
               onClick={() => {
                 const id = compareBaselineId || baselines[0]?.id;
-                if (id) onCompareWith(id);
+                if (id) onCompareWith(id, buildCurrentContext());
               }}
             >
               Compare with baseline
@@ -957,6 +1119,16 @@ function Report({
       </div>
 
       {saveStatus && <p role="status">{saveStatus}</p>}
+      {contextOpen && !saveOpen && (
+        <div className="baseline-save-form">
+          <h4>Run context (user input for Compare with baseline)</h4>
+          <p className="profile-note">
+            Kept separate from recorded metrics. Enter work completed here so
+            Compare with baseline computes per-operation efficiency.
+          </p>
+          {contextFields}
+        </div>
+      )}
       {saveOpen && (
         <form
           className="baseline-save-form"
@@ -983,117 +1155,8 @@ function Report({
                 }}
               />
             </label>
-            <label>
-              Build label (user input)
-              <input
-                type="text"
-                placeholder="e.g. git:a1b2c3 or v2.1"
-                value={buildLabel}
-                onChange={(e) => {
-                  setBuildLabel(e.target.value);
-                }}
-              />
-            </label>
-            <label>
-              Workload description (user input)
-              <input
-                type="text"
-                placeholder="e.g. 10k req/s steady load"
-                value={workload}
-                onChange={(e) => {
-                  setWorkload(e.target.value);
-                }}
-              />
-            </label>
-            <label>
-              Goal metric
-              <select
-                value={goal}
-                onChange={(e) => {
-                  onGoalChange(e.target.value as GoalMetric);
-                }}
-              >
-                <option value="general">General</option>
-                <option value="latency">Latency</option>
-                <option value="throughput">Throughput</option>
-                <option value="cpu_cost">CPU cost</option>
-                <option value="memory">Memory</option>
-              </select>
-            </label>
-            <label>
-              Test mode
-              <select
-                value={testMode}
-                onChange={(e) => {
-                  setTestMode(e.target.value as TestMode);
-                }}
-              >
-                <option value="fixed_duration">Fixed duration</option>
-                <option value="fixed_work">Fixed amount of work</option>
-              </select>
-            </label>
-            <label>
-              Concurrency (user input)
-              <input
-                type="number"
-                min="1"
-                step="any"
-                placeholder="e.g. 16"
-                value={concurrency}
-                onChange={(e) => {
-                  setConcurrency(e.target.value);
-                }}
-              />
-            </label>
-            <label>
-              Offered load (user input)
-              <input
-                type="text"
-                placeholder="e.g. 5000 req/s"
-                value={offeredLoad}
-                onChange={(e) => {
-                  setOfferedLoad(e.target.value);
-                }}
-              />
-            </label>
-            <label>
-              Work completed (user input)
-              <input
-                type="number"
-                min="0"
-                step="any"
-                placeholder="e.g. 50000"
-                value={workCompleted}
-                onChange={(e) => {
-                  setWorkCompleted(e.target.value);
-                }}
-              />
-            </label>
-            <label>
-              Work unit
-              <input
-                type="text"
-                placeholder="requests"
-                value={workUnit}
-                onChange={(e) => {
-                  setWorkUnit(e.target.value);
-                }}
-              />
-            </label>
-            <label>
-              Errors (user input)
-              <input
-                type="number"
-                min="0"
-                step="1"
-                placeholder="0"
-                value={errorsCount}
-                onChange={(e) => {
-                  setErrorsCount(e.target.value);
-                }}
-              />
-            </label>
           </div>
+          {contextFields}
           <div className="profile-controls">
             <button type="submit" className="primary" disabled={saving}>
               {saving ? "Saving…" : "Confirm save baseline"}

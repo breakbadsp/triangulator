@@ -1607,7 +1607,8 @@ struct ResourceHistoryResult
 [[nodiscard]] inline Json PipelineHistory(
     const std::filesystem::path& p_directory, double p_start, double p_end,
     double p_bucket_s,
-    const std::optional<TargetFilter>& p_target = std::nullopt)
+    const std::optional<TargetFilter>& p_target = std::nullopt,
+    std::optional<std::string_view> p_session = std::nullopt)
 {
   struct MergedStage
   {
@@ -1690,6 +1691,7 @@ struct ResourceHistoryResult
             "sla_breaches, "
             "wait_max_ns, svc_max_ns, wait_sum_ns, svc_sum_ns, wait_buckets, "
             "svc_buckets FROM pipeline_stage_sample WHERE ts>=? AND ts<=?"} +
+        (p_session ? " AND session=?" : "") +
         (p_target ? TargetPredicate(mapped) : "") + " ORDER BY ts LIMIT ?";
     auto statement = Prepare(database->get(), sql);
     if (!statement)
@@ -1699,6 +1701,10 @@ struct ResourceHistoryResult
     auto* query = statement->get();
     Binder binder{query};
     binder.Add(p_start).Add(p_end);
+    if (p_session)
+    {
+      binder.Add(*p_session);
+    }
     if (p_target)
     {
       BindTarget(binder, *p_target, mapped);
@@ -1849,16 +1855,18 @@ struct ResourceHistoryResult
         {"svc_max_ns", static_cast<std::int64_t>(tb.svc_max_ns_)}});
   }
 
-  return JsonObject{{"available", !stages_json.empty()},
-                    {"pipeline_name", pipeline_name},
-                    {"start", p_start},
-                    {"end", p_end},
-                    {"bucket_s", bucket_s},
-                    {"truncated", truncated},
-                    {"ring_drops", static_cast<std::int64_t>(ring_drops)},
-                    {"bucket_edges", BucketEdgesJson()},
-                    {"stages", std::move(stages_json)},
-                    {"series", std::move(series_json)}};
+  return JsonObject{
+      {"available", !stages_json.empty()},
+      {"pipeline_name", pipeline_name},
+      {"session", p_session ? Json(std::string{*p_session}) : Json(nullptr)},
+      {"start", p_start},
+      {"end", p_end},
+      {"bucket_s", bucket_s},
+      {"truncated", truncated},
+      {"ring_drops", static_cast<std::int64_t>(ring_drops)},
+      {"bucket_edges", BucketEdgesJson()},
+      {"stages", std::move(stages_json)},
+      {"series", std::move(series_json)}};
 }
 
 // Loads the p_limit longest stored spans of the range, in time order, for the

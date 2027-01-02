@@ -367,23 +367,43 @@ void TestHeadAndBodyLimits()
   Require(Body(Exchange(server.Port(), with_body)) ==
               "POST /head peer=127.0.0.1 body=10",
           "body after a head at the limit rejected");
-  auto post = [](std::size_t p_bytes)
+  auto post = [](std::string_view p_path, std::size_t p_bytes)
   {
     return std::format(
-        "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: "
+        "POST {} HTTP/1.1\r\nHost: t\r\nContent-Length: "
         "{}\r\n\r\n{}",
-        p_bytes, std::string(p_bytes, 'b'));
+        p_path, p_bytes, std::string(p_bytes, 'b'));
   };
   const TestServer body_server;
   const auto accepted =
-      Exchange(body_server.Port(), post(kMaxRequestBodyBytes));
+      Exchange(body_server.Port(), post("/", kMaxRequestBodyBytes));
   Require(Body(accepted) == std::format("POST / peer=127.0.0.1 body={}",
                                         kMaxRequestBodyBytes),
           "body at the limit rejected");
-  Require(
-      HasStatus(Exchange(body_server.Port(), post(kMaxRequestBodyBytes + 1)),
-                413),
-      "body over the limit not 413");
+  Require(HasStatus(
+              Exchange(body_server.Port(), post("/", kMaxRequestBodyBytes + 1)),
+              413),
+          "body over the limit not 413");
+  // POST /api/baselines allows up to kMaxBaselineBodyBytes (256 KiB), while
+  // other routes keep the 16 KiB limit.
+  const auto baseline_mid =
+      Exchange(body_server.Port(), post("/api/baselines", 50000));
+  Require(Body(baseline_mid) == "POST /api/baselines peer=127.0.0.1 body=50000",
+          "baseline body over 16 KiB rejected");
+  const auto baseline_max = Exchange(
+      body_server.Port(), post("/api/baselines", kMaxBaselineBodyBytes));
+  Require(Body(baseline_max) ==
+              std::format("POST /api/baselines peer=127.0.0.1 body={}",
+                          kMaxBaselineBodyBytes),
+          "baseline body at 256 KiB rejected");
+  Require(HasStatus(Exchange(body_server.Port(),
+                             post("/api/baselines", kMaxBaselineBodyBytes + 1)),
+                    413),
+          "baseline body over 256 KiB not 413");
+  Require(HasStatus(Exchange(body_server.Port(),
+                             post("/api/watches", kMaxRequestBodyBytes + 1)),
+                    413),
+          "non-baseline route body over 16 KiB not 413");
 }
 
 // A form-urlencoded body is held to the same 16 KiB limit as any

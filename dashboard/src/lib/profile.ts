@@ -213,61 +213,33 @@ export function roleKey(
   return { role, group: normalizedGroup, family: fam };
 }
 
-function groupsFromThreads(
-  threads: readonly ProfileThreadRow[],
+function groupsFromRollups(
+  groups: readonly RollupSessionSummary["groups"][number][],
 ): SavedGroupMetricRow[] {
-  const byRole = new Map<
-    string,
-    {
-      role: string;
-      group: string;
-      family: string;
-      lifetimes: number;
-      sums: Partial<Record<Metric, number>>;
-      counts: Partial<Record<Metric, number>>;
-    }
-  >();
-  for (const t of threads) {
-    const { role, group, family: fam } = roleKey(t.group, t.name);
-    let entry = byRole.get(role);
-    if (!entry) {
-      entry = {
+  return groups
+    .map((g) => {
+      const normalizedGroup =
+        g.group && g.group !== "ungrouped" ? g.group : "ungrouped";
+      const fam = g.family || g.role || g.group || "unnamed";
+      const role =
+        g.role ||
+        (normalizedGroup !== "ungrouped" ? `${normalizedGroup}:${fam}` : fam);
+      return {
         role,
-        group,
+        group: normalizedGroup,
         family: fam,
-        lifetimes: 0,
-        sums: {},
-        counts: {},
+        thread_lifetimes: g.thread_lifetimes,
+        cpu_pct: g.metrics.cpu_pct?.mean ?? null,
+        run_delay_pct: g.metrics.run_delay_pct?.mean ?? null,
+        timeslices_per_s: g.metrics.timeslices_per_s?.mean ?? null,
+        voluntary_switches_per_s:
+          g.metrics.voluntary_switches_per_s?.mean ?? null,
+        major_faults_per_s: g.metrics.major_faults_per_s?.mean ?? null,
+        read_bps: g.metrics.read_bps?.mean ?? null,
+        write_bps: g.metrics.write_bps?.mean ?? null,
       };
-      byRole.set(role, entry);
-    }
-    entry.lifetimes++;
-    for (const key of metrics) {
-      const stat = t.metrics[key];
-      if (!stat) continue;
-      entry.sums[key] = (entry.sums[key] ?? 0) + stat.mean;
-      entry.counts[key] = (entry.counts[key] ?? 0) + 1;
-    }
-  }
-  return Array.from(byRole.values(), (g) => ({
-    role: g.role,
-    group: g.group,
-    family: g.family,
-    thread_lifetimes: g.lifetimes,
-    cpu_pct: g.counts.cpu_pct ? (g.sums.cpu_pct ?? 0) : null,
-    run_delay_pct: g.counts.run_delay_pct ? (g.sums.run_delay_pct ?? 0) : null,
-    timeslices_per_s: g.counts.timeslices_per_s
-      ? (g.sums.timeslices_per_s ?? 0)
-      : null,
-    voluntary_switches_per_s: g.counts.voluntary_switches_per_s
-      ? (g.sums.voluntary_switches_per_s ?? 0)
-      : null,
-    major_faults_per_s: g.counts.major_faults_per_s
-      ? (g.sums.major_faults_per_s ?? 0)
-      : null,
-    read_bps: g.counts.read_bps ? (g.sums.read_bps ?? 0) : null,
-    write_bps: g.counts.write_bps ? (g.sums.write_bps ?? 0) : null,
-  })).sort((a, b) => (b.cpu_pct ?? -1) - (a.cpu_pct ?? -1));
+    })
+    .sort((a, b) => (b.cpu_pct ?? -1) - (a.cpu_pct ?? -1));
 }
 
 function emptyRollupCoverage(): ProfileRollupCoverage {
@@ -471,6 +443,18 @@ function summarize(frames: Frame[], window?: ProfileWindow) {
   const resources = new Set<number>();
   const context: Record<string, Stat> = {};
   const totals: Stats = {};
+  // Per-timestamp role aggregation prevents summing sequential non-overlapping
+  // thread lifetimes (e.g. recycled workers or rows without generation IDs).
+  const roleAgg = new Map<
+    string,
+    {
+      role: string;
+      group: string;
+      family: string;
+      lifetimes: Set<string>;
+      metrics: Stats;
+    }
+  >();
   const findings = new Map<
     string,
     {
@@ -511,6 +495,15 @@ function summarize(frames: Frame[], window?: ProfileWindow) {
       if (isNum(frame.process.started_at)) startedAt = frame.process.started_at;
     }
     const sum: Partial<Record<Metric, number>> = {};
+    const frameRoles = new Map<
+      string,
+      {
+        role: string;
+        group: string;
+        family: string;
+        sum: Partial<Record<Metric, number>>;
+      }
+    >();
     const current = frame.threads.filter(
       (t) => !t.stale && (!isNum(t.last_sample) || inside(t.last_sample)),
     );
@@ -535,11 +528,39 @@ function summarize(frames: Frame[], window?: ProfileWindow) {
       row.observations++;
       count(row.states, t.state);
       count(row.waits, t.wchan);
+      const rk = roleKey(row.group, t.name);
+      let aggRole = roleAgg.get(rk.role);
+      if (!aggRole) {
+        aggRole = {
+          role: rk.role,
+          group: rk.group,
+          family: rk.family,
+          lifetimes: new Set<string>(),
+          metrics: {},
+        };
+        roleAgg.set(rk.role, aggRole);
+      }
+      aggRole.lifetimes.add(id);
+      let fRole = frameRoles.get(rk.role);
+      if (!fRole) {
+        fRole = { ...rk, sum: {} };
+        frameRoles.set(rk.role, fRole);
+      }
       for (const key of metrics) {
         const value = reading(t, key);
         if (!isNum(value)) continue;
         row.metrics[key] = add(row.metrics[key], value, at);
         sum[key] = (sum[key] ?? 0) + value;
+        fRole.sum[key] = (fRole.sum[key] ?? 0) + value;
+      }
+    }
+    for (const fRole of frameRoles.values()) {
+      const aggRole = roleAgg.get(fRole.role);
+      if (!aggRole) continue;
+      for (const key of metrics) {
+        const value = fRole.sum[key];
+        if (isNum(value))
+          aggRole.metrics[key] = add(aggRole.metrics[key], value, at);
       }
     }
     for (const key of metrics) {
@@ -712,6 +733,37 @@ function summarize(frames: Frame[], window?: ProfileWindow) {
     hasRunDelay: totals.run_delay_pct !== undefined,
   });
 
+  const roleMean = (
+    stat: Stat | undefined,
+    totalStat: Stat | undefined,
+  ): number | null => {
+    if (!stat || stat.n <= 0) return null;
+    const denom = Math.max(stat.n, totalStat?.n ?? stat.n);
+    return (stat.mean * stat.n) / denom;
+  };
+  const groups: SavedGroupMetricRow[] = Array.from(roleAgg.values(), (g) => ({
+    role: g.role,
+    group: g.group,
+    family: g.family,
+    thread_lifetimes: g.lifetimes.size,
+    cpu_pct: roleMean(g.metrics.cpu_pct, totals.cpu_pct),
+    run_delay_pct: roleMean(g.metrics.run_delay_pct, totals.run_delay_pct),
+    timeslices_per_s: roleMean(
+      g.metrics.timeslices_per_s,
+      totals.timeslices_per_s,
+    ),
+    voluntary_switches_per_s: roleMean(
+      g.metrics.voluntary_switches_per_s,
+      totals.voluntary_switches_per_s,
+    ),
+    major_faults_per_s: roleMean(
+      g.metrics.major_faults_per_s,
+      totals.major_faults_per_s,
+    ),
+    read_bps: roleMean(g.metrics.read_bps, totals.read_bps),
+    write_bps: roleMean(g.metrics.write_bps, totals.write_bps),
+  })).sort((a, b) => (b.cpu_pct ?? -1) - (a.cpu_pct ?? -1));
+
   return {
     session: session ?? "",
     pid,
@@ -747,7 +799,7 @@ function summarize(frames: Frame[], window?: ProfileWindow) {
       (a, b) => LEVEL_ORDER.indexOf(a.level) - LEVEL_ORDER.indexOf(b.level),
     ) as ProfileFinding[],
     threads,
-    groups: groupsFromThreads(threads),
+    groups,
     series: snapshotSeries,
     pipeline: null as SavedPipelineSummary | null,
     rollups,
@@ -999,7 +1051,7 @@ function buildRollupRun(
     peaks: computePeaks(threads),
     findings: [],
     threads,
-    groups: groupsFromThreads(threads),
+    groups: groupsFromRollups(rs.groups),
     series,
     pipeline: null,
     rollups,
@@ -1128,7 +1180,7 @@ function mergeRollupIntoRun(
     observed_thread_sums: totals,
     peaks: computePeaks(mergedThreads),
     threads: mergedThreads,
-    groups: groupsFromThreads(mergedThreads),
+    groups: rs.groups.length > 0 ? groupsFromRollups(rs.groups) : run.groups,
     series,
     rollups,
     coverage: buildCoverage({
@@ -1354,6 +1406,11 @@ export async function fullRecordedProfile(
     start: String(window.start),
     end: String(window.end),
   });
+  const pipelineParams = new URLSearchParams({
+    start: String(window.start),
+    end: String(window.end),
+  });
+  if (session) pipelineParams.set("session", session);
 
   let base: Profile;
   let rawRollups: unknown = null;
@@ -1371,7 +1428,7 @@ export async function fullRecordedProfile(
       );
     if (includePipeline)
       rawPipeline = await bestEffort(
-        `/api/pipeline/history?${resourceParams.toString()}`,
+        `/api/pipeline/history?${pipelineParams.toString()}`,
       );
   } else {
     [base, rawRollups, rawResources, rawPipeline] = await Promise.all([
@@ -1383,7 +1440,7 @@ export async function fullRecordedProfile(
         ? bestEffort(`/api/resources?${resourceParams.toString()}`)
         : Promise.resolve(null),
       includePipeline
-        ? bestEffort(`/api/pipeline/history?${resourceParams.toString()}`)
+        ? bestEffort(`/api/pipeline/history?${pipelineParams.toString()}`)
         : Promise.resolve(null),
     ]);
   }
@@ -1391,6 +1448,14 @@ export async function fullRecordedProfile(
   const rollupSummary = parseRollupSummary(rawRollups);
   const resourceHistory = parseResourceHistoryRows(rawResources);
   const pipelineHistory = parsePipelineHistory(rawPipeline);
+
+  // Count distinct sessions BEFORE applying the optional `session` filter so
+  // an unfiltered multi-session pipeline reply from an older collector can
+  // never be attached to one filtered run.
+  const unfilteredSessions = new Set<string>([
+    ...base.runs.map((r) => r.session),
+    ...(rollupSummary?.sessions.map((s) => s.session) ?? []),
+  ]);
 
   const runsBySession = new Map<string, ProfileRun>();
   for (const run of base.runs) {
@@ -1415,9 +1480,16 @@ export async function fullRecordedProfile(
     }
   }
 
-  // Only attach pipeline history cleanly when a single session is present
-  // (pipeline_stage_sample queries span the target window across sessions).
-  const singleSession = runsBySession.size === 1;
+  // Attach pipeline history only when it is provably scoped to this single
+  // session (either the unfiltered window has one session, or the collector
+  // echoed back the matching session filter).
+  const safePipelineFor = (runSession: string): PipelineHistory | null => {
+    if (!pipelineHistory) return null;
+    if (pipelineHistory.session === runSession) return pipelineHistory;
+    if (unfilteredSessions.size === 1 && runsBySession.size === 1)
+      return pipelineHistory;
+    return null;
+  };
   const runs = [...runsBySession.values()]
     .map((run) =>
       mergeResourcesAndPipeline(
@@ -1425,7 +1497,7 @@ export async function fullRecordedProfile(
         window,
         resourceHistory?.rows ?? null,
         resourceHistory?.truncated ?? false,
-        singleSession ? pipelineHistory : null,
+        safePipelineFor(run.session),
       ),
     )
     .sort((a, b) => a.first - b.first);

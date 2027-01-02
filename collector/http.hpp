@@ -923,10 +923,22 @@ class DashboardServer
               "application/json");
       return;
     }
+    std::optional<std::string> session;
+    if (const auto session_text = QueryValue(p_request.query_, "session"))
+    {
+      session = PythonInteger(*session_text);
+      if (!session)
+      {
+        RespondJson(p_response, 400,
+                    JsonObject{{"error", "session must be an integer"}});
+        return;
+      }
+    }
     const double bucket =
         std::max({1.0, least_bucket, std::ceil((end - start) / 310.0)});
     const auto history = collector::PipelineHistory(
-        config_.data_dir_, start, end, bucket, p_target.filter_);
+        config_.data_dir_, start, end, bucket, p_target.filter_,
+        session ? std::optional<std::string_view>{*session} : std::nullopt);
     RespondJson(p_response, 200, history);
   }
 
@@ -1170,6 +1182,7 @@ class DashboardServer
 
   void SaveBaseline(httplib::Response& p_response, std::string_view p_body)
   {
+    static_assert(kMaxBaselineBytes == kMaxBaselineBodyBytes);
     const auto saved = baselines_.Save(p_body, WallNow());
     if (!saved)
     {

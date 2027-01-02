@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -23,7 +24,7 @@ namespace triangulator::collector
 {
 
 inline constexpr std::size_t kMaxListedSessions = 256;
-inline constexpr std::size_t kMaxSessionThreadPairs = 100'000;
+inline constexpr std::size_t kMaxSessionScanRows = 100'000;
 inline constexpr std::size_t kMaxExitMatches = 1024;
 inline constexpr std::size_t kMaxRollupSummaryRows = 200'000;
 inline constexpr std::size_t kMaxTrackedLifetimes = 4096;
@@ -37,8 +38,53 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
   return columns && !columns->empty();
 }
 
+// Matches dashboard/src/lib/threads.ts `family(name)`.
+[[nodiscard]] inline std::string ThreadFamily(std::string_view p_name)
+{
+  if (p_name.empty())
+  {
+    return "unnamed";
+  }
+  std::size_t end = p_name.size();
+  while (end > 0 &&
+         std::isdigit(static_cast<unsigned char>(p_name[end - 1])) != 0)
+  {
+    --end;
+  }
+  if (end < p_name.size())
+  {
+    while (end > 0)
+    {
+      const unsigned char ch = static_cast<unsigned char>(p_name[end - 1]);
+      if (std::isspace(ch) != 0 || ch == '#' || ch == ':' || ch == '_' ||
+          ch == '.' || ch == '-')
+      {
+        --end;
+      }
+      else
+      {
+        break;
+      }
+    }
+  }
+  return end > 0 ? std::string{p_name.substr(0, end)} : std::string{p_name};
+}
+
+[[nodiscard]] inline std::string ThreadRoleKey(std::string_view p_group,
+                                               std::string_view p_family)
+{
+  if (!p_group.empty() && p_group != "ungrouped")
+  {
+    return std::format("{}:{}", p_group, p_family);
+  }
+  return std::string{p_family};
+}
+
 // Lists process sessions discovered across SQLite day files in [p_start,
-// p_end]. Runs on HTTP worker threads only; never modifies day files.
+// p_end]. Strictly bounded: discovers sessions via indexed session_target
+// lookups and O(log N) boundary probes, and caps rollup row scans across all
+// day files at kMaxSessionScanRows so multi-day queries cannot stall or time
+// out. Runs on HTTP worker threads only; never modifies day files.
 [[nodiscard]] inline Json ListSessions(
     const std::filesystem::path& p_directory, double p_start, double p_end,
     double p_window_s,
@@ -76,6 +122,9 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
   std::map<std::pair<std::int64_t, std::int64_t>, ExitSummary> exits;
   bool read_error = false;
   bool truncated = false;
+  std::size_t scanned_rows = 0;
+  std::size_t resource_scanned = 0;
+  std::size_t pipeline_scanned = 0;
 
   const auto touch = [&](std::string_view p_session) -> SessionEntry&
   {
@@ -95,10 +144,22 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
     p_entry.last_ts_ =
         p_entry.last_ts_ ? std::max(*p_entry.last_ts_, p_last) : p_last;
   };
+  const auto check_step = [&](int p_status)
+  {
+    if (p_status != SQLITE_ROW && p_status != SQLITE_DONE)
+    {
+      read_error = true;
+    }
+  };
 
   const auto first_day = DayName(UtcDay(p_start));
   const auto last_day = DayName(UtcDay(p_end));
-  for (const auto& path : DayFiles(p_directory))
+  // Visit newest day files first so if the global row budget is reached on a
+  // multi-day retention window, the most recent sessions get full detail.
+  auto files = DayFiles(p_directory);
+  std::ranges::reverse(files);
+
+  for (const auto& path : files)
   {
     const auto stem = path.stem().string();
     if (stem < first_day || stem > last_day)
@@ -113,208 +174,320 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
     }
     ::sqlite3_busy_timeout(database->get(), 2000);
     const bool mapped = HasTargetMappings(database->get());
+    std::vector<std::string> day_sessions;
+    std::set<std::string> all_mapped_sessions;
+    std::set<std::string> allowed_sessions;
+    const bool allow_unmapped = !p_target || (p_target->id_ == "default" &&
+                                              p_target->include_unmapped_);
 
     if (mapped)
     {
-      const std::string sql =
-          p_target
-              ? "SELECT session, host, target, pid, process_start, first_seen "
-                "FROM session_target WHERE (host=? OR host=?) AND target=? "
-                "ORDER BY first_seen DESC LIMIT ?"
-              : "SELECT session, host, target, pid, process_start, first_seen "
-                "FROM session_target ORDER BY first_seen DESC LIMIT ?";
-      if (auto statement = Prepare(database->get(), sql))
+      if (auto statement = Prepare(
+              database->get(),
+              "SELECT session, host, target, pid, process_start, first_seen "
+              "FROM session_target ORDER BY first_seen DESC LIMIT 4096"))
       {
-        Binder binder{statement->get()};
-        if (p_target)
-        {
-          binder.Add(p_target->host_)
-              .Add(p_target->legacy_host_)
-              .Add(p_target->id_);
-        }
-        binder.Add(static_cast<std::int64_t>(kMaxListedSessions * 4));
-        while (::sqlite3_step(statement->get()) == SQLITE_ROW)
+        int status = SQLITE_ROW;
+        while ((status = ::sqlite3_step(statement->get())) == SQLITE_ROW)
         {
           const auto sid = ColumnText(statement->get(), 0);
           if (sid.empty())
           {
             continue;
           }
+          all_mapped_sessions.insert(sid);
+          const auto host = ColumnText(statement->get(), 1);
+          const auto target = ColumnText(statement->get(), 2);
+          const bool matches =
+              !p_target ||
+              ((host == p_target->host_ || host == p_target->legacy_host_) &&
+               target == p_target->id_);
+          if (!matches)
+          {
+            continue;
+          }
+          allowed_sessions.insert(sid);
+          if (day_sessions.size() < kMaxListedSessions * 2)
+          {
+            day_sessions.push_back(sid);
+          }
           auto& entry = touch(sid);
           if (entry.host_.empty())
           {
-            entry.host_ = ColumnText(statement->get(), 1);
+            entry.host_ = host;
           }
           if (entry.target_.empty())
           {
-            entry.target_ = ColumnText(statement->get(), 2);
+            entry.target_ = target;
           }
           if (entry.pid_ == 0)
           {
-            entry.pid_ = ::sqlite3_column_int64(statement->get(), 3);
+            entry.pid_ = static_cast<std::int64_t>(
+                ::sqlite3_column_int64(statement->get(), 3));
           }
           if (entry.process_start_ == 0)
           {
-            entry.process_start_ = ::sqlite3_column_int64(statement->get(), 4);
+            entry.process_start_ = static_cast<std::int64_t>(
+                ::sqlite3_column_int64(statement->get(), 4));
           }
           const double seen = ::sqlite3_column_double(statement->get(), 5);
           entry.first_seen_ =
               entry.first_seen_ ? std::min(*entry.first_seen_, seen) : seen;
         }
+        check_step(status);
+      }
+      else
+      {
+        read_error = true;
       }
     }
 
-    if (TableExists(database->get(), "thread_rollup"))
+    const auto session_allowed = [&](const std::string& p_sid) -> bool
     {
-      const std::string sql =
-          std::string{
-              "SELECT session, MIN(ts), MAX(ts), COUNT(*), "
-              "SUM(CASE WHEN valid=1 THEN 1 ELSE 0 END), "
-              "SUM(samples), SUM(expected_samples) "
-              "FROM thread_rollup WHERE ts>=? AND ts<=?"} +
-          (p_target ? TargetPredicate(mapped) : "") + " GROUP BY session";
-      if (auto statement = Prepare(database->get(), sql))
+      if (!p_target)
       {
-        Binder binder{statement->get()};
-        binder.Add(p_start).Add(p_end);
-        if (p_target)
+        return true;
+      }
+      if (!mapped)
+      {
+        return allow_unmapped;
+      }
+      if (allowed_sessions.contains(p_sid))
+      {
+        return true;
+      }
+      return allow_unmapped && !all_mapped_sessions.contains(p_sid);
+    };
+
+    const bool has_rollups = TableExists(database->get(), "thread_rollup");
+    const bool has_resources = TableExists(database->get(), "resource_sample");
+
+    // Probe O(log N) exact [first_ts, last_ts] from resource_sample using its
+    // PRIMARY KEY(session, sequence) index (zero temp B-tree), so older
+    // sessions keep accurate bounds even when the rollup detail scan caps out.
+    if (has_resources && !day_sessions.empty())
+    {
+      auto first_stmt =
+          Prepare(database->get(),
+                  "SELECT ts FROM resource_sample WHERE session=? "
+                  "ORDER BY sequence ASC LIMIT 1");
+      auto last_stmt = Prepare(database->get(),
+                               "SELECT ts FROM resource_sample WHERE session=? "
+                               "ORDER BY sequence DESC LIMIT 1");
+      if (first_stmt && last_stmt)
+      {
+        for (const auto& sid : day_sessions)
         {
-          BindTarget(binder, *p_target, mapped);
-        }
-        while (::sqlite3_step(statement->get()) == SQLITE_ROW)
-        {
-          const auto sid = ColumnText(statement->get(), 0);
-          if (sid.empty())
+          auto found = sessions.find(sid);
+          if (found == sessions.end())
           {
             continue;
           }
-          auto& entry = touch(sid);
-          update_bounds(entry, ::sqlite3_column_double(statement->get(), 1),
-                        ::sqlite3_column_double(statement->get(), 2));
-          const auto rows = ::sqlite3_column_int64(statement->get(), 3);
-          const auto valid = ::sqlite3_column_int64(statement->get(), 4);
-          entry.rollup_rows_ += rows;
-          entry.valid_rollups_ += valid;
-          entry.invalid_rollups_ += std::max<std::int64_t>(0, rows - valid);
-          entry.samples_ += ::sqlite3_column_int64(statement->get(), 5);
-          entry.expected_samples_ +=
-              ::sqlite3_column_double(statement->get(), 6);
+          Binder bf{first_stmt->get()};
+          bf.Add(sid);
+          int st = ::sqlite3_step(first_stmt->get());
+          if (st == SQLITE_ROW)
+          {
+            const double ts = ::sqlite3_column_double(first_stmt->get(), 0);
+            if (ts >= p_start && ts <= p_end)
+            {
+              update_bounds(found->second, ts, ts);
+            }
+          }
+          else
+          {
+            check_step(st);
+          }
+          ::sqlite3_reset(first_stmt->get());
+
+          Binder bl{last_stmt->get()};
+          bl.Add(sid);
+          st = ::sqlite3_step(last_stmt->get());
+          if (st == SQLITE_ROW)
+          {
+            const double ts = ::sqlite3_column_double(last_stmt->get(), 0);
+            if (ts >= p_start && ts <= p_end)
+            {
+              update_bounds(found->second, ts, ts);
+            }
+          }
+          else
+          {
+            check_step(st);
+          }
+          ::sqlite3_reset(last_stmt->get());
         }
       }
       else
       {
         read_error = true;
       }
+    }
 
-      if (seen_lifetimes.size() < kMaxSessionThreadPairs)
+    // Bounded rollup detail scan across all day files (<= kMaxSessionScanRows).
+    // Uses PRIMARY KEY(ts, session, tid, generation) in reverse with zero temp
+    // B-tree and filters target sessions in C++ so SQLite never falls back to
+    // sorting an entire day's session rows.
+    if (has_rollups)
+    {
+      if (scanned_rows >= kMaxSessionScanRows)
       {
-        const std::string distinct_sql =
-            std::string{
-                "SELECT session, tid, generation FROM thread_rollup "
-                "WHERE ts>=? AND ts<=?"} +
-            (p_target ? TargetPredicate(mapped) : "") +
-            " GROUP BY session, tid, generation LIMIT ?";
-        if (auto statement = Prepare(database->get(), distinct_sql))
+        truncated = true;
+      }
+      else
+      {
+        const std::size_t budget = kMaxSessionScanRows - scanned_rows;
+        if (auto statement = Prepare(
+                database->get(),
+                "SELECT session, ts, tid, generation, valid, samples, "
+                "expected_samples FROM thread_rollup WHERE ts>=? AND ts<=? "
+                "ORDER BY ts DESC LIMIT ?"))
         {
           Binder binder{statement->get()};
-          binder.Add(p_start).Add(p_end);
-          if (p_target)
+          binder.Add(p_start).Add(p_end).Add(
+              static_cast<std::int64_t>(budget + 1));
+          int status = SQLITE_ROW;
+          while ((status = ::sqlite3_step(statement->get())) == SQLITE_ROW)
           {
-            BindTarget(binder, *p_target, mapped);
-          }
-          const auto remaining = kMaxSessionThreadPairs - seen_lifetimes.size();
-          binder.Add(static_cast<std::int64_t>(remaining + 1));
-          while (::sqlite3_step(statement->get()) == SQLITE_ROW)
-          {
-            if (seen_lifetimes.size() >= kMaxSessionThreadPairs)
+            if (scanned_rows >= kMaxSessionScanRows)
             {
               truncated = true;
               break;
             }
+            ++scanned_rows;
             const auto sid = ColumnText(statement->get(), 0);
-            const auto tid = ::sqlite3_column_int64(statement->get(), 1);
-            const auto gen = ::sqlite3_column_int64(statement->get(), 2);
+            if (sid.empty() || !session_allowed(sid))
+            {
+              continue;
+            }
+            auto& entry = touch(sid);
+            const double ts = ::sqlite3_column_double(statement->get(), 1);
+            update_bounds(entry, ts, ts);
+            const auto tid = static_cast<std::int64_t>(
+                ::sqlite3_column_int64(statement->get(), 2));
+            const auto gen = static_cast<std::int64_t>(
+                ::sqlite3_column_int64(statement->get(), 3));
+            const bool valid = ::sqlite3_column_int64(statement->get(), 4) == 1;
+            ++entry.rollup_rows_;
+            if (valid)
+            {
+              ++entry.valid_rollups_;
+            }
+            else
+            {
+              ++entry.invalid_rollups_;
+            }
+            entry.samples_ += static_cast<std::int64_t>(
+                ::sqlite3_column_int64(statement->get(), 5));
+            entry.expected_samples_ +=
+                ::sqlite3_column_double(statement->get(), 6);
             if (seen_lifetimes.emplace(sid, tid, gen).second)
             {
-              auto found = sessions.find(sid);
-              if (found != sessions.end())
-              {
-                ++found->second.thread_lifetimes_;
-              }
+              ++entry.thread_lifetimes_;
             }
           }
+          check_step(status);
+        }
+        else
+        {
+          read_error = true;
         }
       }
     }
 
-    if (TableExists(database->get(), "resource_sample"))
+    // Bounded resource detail scan using resource_time(ts) in reverse with
+    // zero temp B-tree; target filtering runs in C++.
+    if (has_resources)
     {
-      const std::string sql =
-          std::string{
-              "SELECT session, MIN(ts), MAX(ts), COUNT(*), MAX(rss_bytes), "
-              "MAX(pid) FROM resource_sample WHERE ts>=? AND ts<=?"} +
-          (p_target ? TargetPredicate(mapped) : "") + " GROUP BY session";
-      if (auto statement = Prepare(database->get(), sql))
+      if (resource_scanned >= kMaxSessionScanRows)
       {
+        truncated = true;
+      }
+      else if (auto statement = Prepare(
+                   database->get(),
+                   "SELECT session, ts, rss_bytes, pid FROM resource_sample "
+                   "WHERE ts>=? AND ts<=? ORDER BY ts DESC LIMIT ?"))
+      {
+        const std::size_t res_budget = kMaxSessionScanRows - resource_scanned;
         Binder binder{statement->get()};
-        binder.Add(p_start).Add(p_end);
-        if (p_target)
+        binder.Add(p_start).Add(p_end).Add(
+            static_cast<std::int64_t>(res_budget + 1));
+        int status = SQLITE_ROW;
+        while ((status = ::sqlite3_step(statement->get())) == SQLITE_ROW)
         {
-          BindTarget(binder, *p_target, mapped);
-        }
-        while (::sqlite3_step(statement->get()) == SQLITE_ROW)
-        {
+          if (resource_scanned >= kMaxSessionScanRows)
+          {
+            truncated = true;
+            break;
+          }
+          ++resource_scanned;
           const auto sid = ColumnText(statement->get(), 0);
-          if (sid.empty())
+          if (sid.empty() || !session_allowed(sid))
           {
             continue;
           }
           auto& entry = touch(sid);
-          update_bounds(entry, ::sqlite3_column_double(statement->get(), 1),
-                        ::sqlite3_column_double(statement->get(), 2));
-          entry.resource_samples_ +=
-              ::sqlite3_column_int64(statement->get(), 3);
-          if (::sqlite3_column_type(statement->get(), 4) != SQLITE_NULL)
+          const double ts = ::sqlite3_column_double(statement->get(), 1);
+          update_bounds(entry, ts, ts);
+          ++entry.resource_samples_;
+          if (::sqlite3_column_type(statement->get(), 2) != SQLITE_NULL)
           {
             const auto rss = static_cast<std::int64_t>(
-                ::sqlite3_column_int64(statement->get(), 4));
+                ::sqlite3_column_int64(statement->get(), 2));
             entry.peak_rss_bytes_ = entry.peak_rss_bytes_
                                         ? std::max(*entry.peak_rss_bytes_, rss)
                                         : rss;
           }
           if (entry.pid_ == 0 &&
-              ::sqlite3_column_type(statement->get(), 5) != SQLITE_NULL)
+              ::sqlite3_column_type(statement->get(), 3) != SQLITE_NULL)
           {
-            entry.pid_ = ::sqlite3_column_int64(statement->get(), 5);
+            entry.pid_ = static_cast<std::int64_t>(
+                ::sqlite3_column_int64(statement->get(), 3));
           }
         }
+        check_step(status);
+      }
+      else
+      {
+        read_error = true;
       }
     }
 
     if (TableExists(database->get(), "pipeline_stage_sample"))
     {
-      const std::string sql =
-          std::string{
-              "SELECT DISTINCT session FROM pipeline_stage_sample "
-              "WHERE ts>=? AND ts<=?"} +
-          (p_target ? TargetPredicate(mapped) : "") + " LIMIT ?";
-      if (auto statement = Prepare(database->get(), sql))
+      if (pipeline_scanned >= kMaxSessionScanRows)
       {
+        truncated = true;
+      }
+      else if (auto statement =
+                   Prepare(database->get(),
+                           "SELECT session FROM pipeline_stage_sample "
+                           "WHERE ts>=? AND ts<=? ORDER BY ts DESC LIMIT ?"))
+      {
+        const std::size_t pipe_budget = kMaxSessionScanRows - pipeline_scanned;
         Binder binder{statement->get()};
-        binder.Add(p_start).Add(p_end);
-        if (p_target)
+        binder.Add(p_start).Add(p_end).Add(
+            static_cast<std::int64_t>(pipe_budget + 1));
+        int status = SQLITE_ROW;
+        while ((status = ::sqlite3_step(statement->get())) == SQLITE_ROW)
         {
-          BindTarget(binder, *p_target, mapped);
-        }
-        binder.Add(static_cast<std::int64_t>(kMaxListedSessions * 2));
-        while (::sqlite3_step(statement->get()) == SQLITE_ROW)
-        {
+          if (pipeline_scanned >= kMaxSessionScanRows)
+          {
+            truncated = true;
+            break;
+          }
+          ++pipeline_scanned;
           const auto sid = ColumnText(statement->get(), 0);
-          if (!sid.empty())
+          if (!sid.empty() && session_allowed(sid))
           {
             touch(sid).has_pipeline_ = true;
           }
         }
+        check_step(status);
+      }
+      else
+      {
+        read_error = true;
       }
     }
 
@@ -329,16 +502,24 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
         Binder binder{statement->get()};
         binder.Add(p_start).Add(p_end).Add(
             static_cast<std::int64_t>(kMaxExitMatches - exits.size()));
-        while (::sqlite3_step(statement->get()) == SQLITE_ROW)
+        int status = SQLITE_ROW;
+        while ((status = ::sqlite3_step(statement->get())) == SQLITE_ROW)
         {
-          const auto pid = ::sqlite3_column_int64(statement->get(), 1);
-          const auto proc_start = ::sqlite3_column_int64(statement->get(), 2);
+          const auto pid = static_cast<std::int64_t>(
+              ::sqlite3_column_int64(statement->get(), 1));
+          const auto proc_start = static_cast<std::int64_t>(
+              ::sqlite3_column_int64(statement->get(), 2));
           exits.try_emplace(
               std::pair{pid, proc_start},
               ExitSummary{::sqlite3_column_double(statement->get(), 0),
                           ColumnText(statement->get(), 3),
                           ColumnText(statement->get(), 4)});
         }
+        check_step(status);
+      }
+      else
+      {
+        read_error = true;
       }
     }
   }
@@ -350,7 +531,8 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
   for (const auto& [sid, entry] : sessions)
   {
     const bool observed = entry.rollup_rows_ > 0 ||
-                          entry.resource_samples_ > 0 || entry.has_pipeline_;
+                          entry.resource_samples_ > 0 || entry.has_pipeline_ ||
+                          entry.first_ts_.has_value();
     const bool seen_in_range = entry.first_seen_ &&
                                *entry.first_seen_ >= p_start &&
                                *entry.first_seen_ <= p_end;
@@ -419,6 +601,7 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
   }
   return JsonObject{{"sessions", std::move(out)},
                     {"window_s", p_window_s},
+                    {"rows_scanned", static_cast<std::int64_t>(scanned_rows)},
                     {"truncated", truncated},
                     {"read_error", read_error}};
 }
@@ -426,7 +609,8 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
 // Bounded full-window thread_rollup aggregation across day files for
 // [p_start, p_end). Discovers short-lived workers between replay snapshots,
 // preserves (session, tid, generation) isolation, excludes invalid rows from
-// means while reporting them, and builds per-group totals and elapsed-time
+// means while reporting them, aggregates thread roles per timestamp (never
+// summing sequential non-overlapping lifetimes), and builds elapsed-time
 // buckets for run overlays.
 [[nodiscard]] inline Json RollupSummary(
     const std::filesystem::path& p_directory, double p_start, double p_end,
@@ -463,6 +647,17 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
                         {"at", peak_ts_},
                         {"n", n_}};
     }
+
+    [[nodiscard]] Json ToJsonOver(std::int64_t p_total_n) const
+    {
+      if (n_ == 0 || p_total_n <= 0)
+      {
+        return Json(nullptr);
+      }
+      const auto denom = static_cast<double>(std::max(n_, p_total_n));
+      return JsonObject{
+          {"mean", sum_ / denom}, {"peak", peak_}, {"at", peak_ts_}, {"n", n_}};
+    }
   };
 
   struct ThreadAgg
@@ -494,7 +689,9 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
 
   struct GroupAgg
   {
-    std::string name_;
+    std::string role_;
+    std::string group_;
+    std::string family_;
     std::set<std::pair<std::int64_t, std::int64_t>> lifetimes_;
     std::int64_t valid_rows_ = 0;
     std::int64_t invalid_rows_ = 0;
@@ -570,7 +767,7 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
     std::int64_t timeslices_delta_ = 0;
     std::int64_t voluntary_delta_ = 0;
     std::int64_t major_faults_delta_ = 0;
-    std::map<std::string, GroupSlice> groups_;
+    std::map<std::string, GroupSlice> roles_;
   };
 
   struct SessionAgg
@@ -701,10 +898,9 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
       p_agg.voluntary_switches_total_ += slice.voluntary_delta_;
       p_agg.major_faults_total_ += slice.major_faults_delta_;
 
-      for (const auto& [group_name, gs] : slice.groups_)
+      for (const auto& [role_key, gs] : slice.roles_)
       {
-        auto& g = p_agg.groups_[group_name];
-        g.name_ = group_name;
+        auto& g = p_agg.groups_[role_key];
         if (gs.has_cpu_)
         {
           g.cpu_pct_.Add(gs.cpu_, slice.ts_);
@@ -780,17 +976,25 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
                       "SELECT session, host, target, pid, process_start FROM "
                       "session_target LIMIT 4096"))
       {
-        while (::sqlite3_step(meta_stmt->get()) == SQLITE_ROW)
+        int meta_status = SQLITE_ROW;
+        while ((meta_status = ::sqlite3_step(meta_stmt->get())) == SQLITE_ROW)
         {
           const auto sid = ColumnText(meta_stmt->get(), 0);
           if (!sid.empty())
           {
             meta_by_session.try_emplace(
-                sid, TargetMeta{ColumnText(meta_stmt->get(), 1),
-                                ColumnText(meta_stmt->get(), 2),
-                                ::sqlite3_column_int64(meta_stmt->get(), 3),
-                                ::sqlite3_column_int64(meta_stmt->get(), 4)});
+                sid,
+                TargetMeta{ColumnText(meta_stmt->get(), 1),
+                           ColumnText(meta_stmt->get(), 2),
+                           static_cast<std::int64_t>(
+                               ::sqlite3_column_int64(meta_stmt->get(), 3)),
+                           static_cast<std::int64_t>(
+                               ::sqlite3_column_int64(meta_stmt->get(), 4))});
           }
+        }
+        if (meta_status != SQLITE_ROW && meta_status != SQLITE_DONE)
+        {
+          read_error = true;
         }
       }
     }
@@ -819,7 +1023,7 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
         " ORDER BY ts LIMIT ?",
         col_expr("user_pct"), col_expr("system_pct"),
         col_expr("major_faults_delta"), col_expr("read_bps"),
-        col_expr("write_bps"), p_session ? " AND session=?" : "",
+        col_expr("write_bps"), p_session ? " AND +session=?" : "",
         p_target ? TargetPredicate(mapped) : "");
     auto statement = Prepare(database->get(), sql);
     if (!statement)
@@ -873,10 +1077,16 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
       {
         continue;
       }
-      const auto tid = ::sqlite3_column_int64(query, 2);
-      const auto generation = ::sqlite3_column_int64(query, 3);
+      const auto tid =
+          static_cast<std::int64_t>(::sqlite3_column_int64(query, 2));
+      const auto generation =
+          static_cast<std::int64_t>(::sqlite3_column_int64(query, 3));
       const auto name = ColumnText(query, 4);
-      const auto group_name = ColumnText(query, 5);
+      const auto raw_group = ColumnText(query, 5);
+      const std::string group_name =
+          raw_group.empty() ? std::string{"ungrouped"} : raw_group;
+      const auto fam = ThreadFamily(name);
+      const auto role = ThreadRoleKey(group_name, fam);
       const auto cpu = opt_double(6);
       const auto user = opt_double(7);
       const auto sys = opt_double(8);
@@ -885,7 +1095,8 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
       const auto major_faults = opt_int(11);
       const auto read_bps = opt_double(12);
       const auto write_bps = opt_double(13);
-      const auto samples = ::sqlite3_column_int64(query, 14);
+      const auto samples =
+          static_cast<std::int64_t>(::sqlite3_column_int64(query, 14));
       const double expected = ::sqlite3_column_double(query, 15);
       const bool valid = ::sqlite3_column_int64(query, 16) == 1;
       const auto counts_text = ColumnText(query, 17);
@@ -927,8 +1138,13 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
         agg.current_.ts_ = ts;
       }
 
-      auto& grp = agg.groups_[group_name];
-      grp.name_ = group_name;
+      auto& grp = agg.groups_[role];
+      if (grp.role_.empty())
+      {
+        grp.role_ = role;
+        grp.group_ = group_name;
+        grp.family_ = fam;
+      }
       if (grp.lifetimes_.size() < kMaxTrackedLifetimes)
       {
         grp.lifetimes_.emplace(tid, generation);
@@ -1008,7 +1224,7 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
       }
       ++agg.current_.active_threads_;
 
-      auto& gs = agg.current_.groups_[group_name];
+      auto& gs = agg.current_.roles_[role];
       auto& tot = agg.current_.total_;
       const auto add_metric =
           [&](std::optional<double> p_val, double& p_tot_acc, bool& p_tot_has,
@@ -1187,10 +1403,12 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
     }
 
     JsonArray groups_json;
-    for (const auto& [name, g] : agg.groups_)
+    for (const auto& [role_key, g] : agg.groups_)
     {
       groups_json.emplace_back(JsonObject{
-          {"group", name},
+          {"role", role_key},
+          {"group", g.group_},
+          {"family", g.family_},
           {"thread_lifetimes", static_cast<std::int64_t>(g.lifetimes_.size())},
           {"valid_rows", g.valid_rows_},
           {"invalid_rows", g.invalid_rows_},
@@ -1198,16 +1416,21 @@ inline constexpr std::size_t kMaxSummaryBuckets = 120;
           {"voluntary_switches_total", g.voluntary_switches_total_},
           {"major_faults_total", g.major_faults_total_},
           {"metrics",
-           JsonObject{{"cpu_pct", g.cpu_pct_.ToJson()},
-                      {"user_pct", g.user_pct_.ToJson()},
-                      {"system_pct", g.system_pct_.ToJson()},
-                      {"run_delay_pct", g.run_delay_pct_.ToJson()},
-                      {"timeslices_per_s", g.timeslices_per_s_.ToJson()},
-                      {"voluntary_switches_per_s",
-                       g.voluntary_switches_per_s_.ToJson()},
-                      {"major_faults_per_s", g.major_faults_per_s_.ToJson()},
-                      {"read_bps", g.read_bps_.ToJson()},
-                      {"write_bps", g.write_bps_.ToJson()}}}});
+           JsonObject{
+               {"cpu_pct", g.cpu_pct_.ToJsonOver(agg.cpu_pct_.n_)},
+               {"user_pct", g.user_pct_.ToJsonOver(agg.user_pct_.n_)},
+               {"system_pct", g.system_pct_.ToJsonOver(agg.system_pct_.n_)},
+               {"run_delay_pct",
+                g.run_delay_pct_.ToJsonOver(agg.run_delay_pct_.n_)},
+               {"timeslices_per_s",
+                g.timeslices_per_s_.ToJsonOver(agg.timeslices_per_s_.n_)},
+               {"voluntary_switches_per_s",
+                g.voluntary_switches_per_s_.ToJsonOver(
+                    agg.voluntary_switches_per_s_.n_)},
+               {"major_faults_per_s",
+                g.major_faults_per_s_.ToJsonOver(agg.major_faults_per_s_.n_)},
+               {"read_bps", g.read_bps_.ToJsonOver(agg.read_bps_.n_)},
+               {"write_bps", g.write_bps_.ToJsonOver(agg.write_bps_.n_)}}}});
     }
 
     JsonArray series_json;

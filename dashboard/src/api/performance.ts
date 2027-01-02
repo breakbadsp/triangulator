@@ -114,7 +114,9 @@ export interface RollupThreadSummary {
 }
 
 export interface RollupGroupSummary {
+  readonly role?: string;
   readonly group: string;
+  readonly family?: string;
   readonly thread_lifetimes: number;
   readonly valid_rows: number;
   readonly invalid_rows: number;
@@ -202,7 +204,7 @@ export interface RunUserContext {
   readonly build_label?: string | null;
   readonly workload?: string | null;
   readonly goal: GoalMetric;
-  readonly test_mode: TestMode;
+  readonly test_mode: TestMode | null;
   readonly concurrency?: number | null;
   readonly offered_load?: string | null;
   readonly work_completed?: number | null;
@@ -614,7 +616,9 @@ export function parseRollupSummary(raw: unknown): RollupSummaryResponse | null {
       for (const g of item.groups) {
         if (!object(g) || typeof g.group !== "string") continue;
         groups.push({
+          ...(typeof g.role === "string" ? { role: g.role } : {}),
           group: g.group,
+          ...(typeof g.family === "string" ? { family: g.family } : {}),
           thread_lifetimes: numOr(g.thread_lifetimes, 0),
           valid_rows: numOr(g.valid_rows, 0),
           invalid_rows: numOr(g.invalid_rows, 0),
@@ -708,7 +712,7 @@ function parseGoal(raw: unknown): GoalMetric {
 }
 
 function parseUserContext(raw: unknown): RunUserContext {
-  if (!object(raw)) return { goal: "general", test_mode: "fixed_duration" };
+  if (!object(raw)) return { goal: "general", test_mode: null };
   const rawPhases = raw.phases;
   const phases: RunPhases | null =
     object(rawPhases) &&
@@ -726,7 +730,12 @@ function parseUserContext(raw: unknown): RunUserContext {
     build_label: strOrNull(raw.build_label),
     workload: strOrNull(raw.workload),
     goal: parseGoal(raw.goal),
-    test_mode: raw.test_mode === "fixed_work" ? "fixed_work" : "fixed_duration",
+    test_mode:
+      raw.test_mode === "fixed_work"
+        ? "fixed_work"
+        : raw.test_mode === "fixed_duration"
+          ? "fixed_duration"
+          : null,
     concurrency: numOrNull(raw.concurrency),
     offered_load: strOrNull(raw.offered_load),
     work_completed: numOrNull(raw.work_completed),

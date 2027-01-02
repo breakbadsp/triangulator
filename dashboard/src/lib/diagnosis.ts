@@ -272,9 +272,23 @@ export function rankProblems({
     run.coverage.rollup_valid_rows + run.coverage.rollup_invalid_rows;
   const invalidRatio =
     totalRollups > 0 ? run.coverage.rollup_invalid_rows / totalRollups : 0;
-  const majorGap =
+  const expectedStep = Math.max(
+    run.recording_interval_s ?? 5,
+    run.rollups.window_s ?? 5,
+    5,
+  );
+  const snapshotGapThreshold = Math.max(
+    expectedStep * 3,
+    Math.min(30, winDur * 0.15),
+  );
+  const snapshotGap =
     run.coverage.largest_observation_gap_s !== null &&
-    run.coverage.largest_observation_gap_s > Math.max(30, winDur * 0.5);
+    run.coverage.largest_observation_gap_s > snapshotGapThreshold;
+  const rollupIncomplete =
+    run.rollups.available &&
+    winDur > expectedStep * 2 &&
+    run.rollups.observed_duration_s < winDur * 0.85;
+  const majorGap = snapshotGap || rollupIncomplete;
   const singleSnapshot =
     run.frames <= 1 && !run.coverage.rollup_available && run.threads.length > 0;
   const noObservations =
@@ -282,9 +296,13 @@ export function rankProblems({
     !run.coverage.rollup_available &&
     run.threads.length === 0;
 
-  if (majorGap)
+  if (snapshotGap)
     coverageNotes.push(
       `Largest observation gap was ${String(Math.round(run.coverage.largest_observation_gap_s ?? 0))} s out of ${String(Math.round(winDur))} s.`,
+    );
+  if (rollupIncomplete)
+    coverageNotes.push(
+      `Observed rollup time covered ${String(Math.round(run.rollups.observed_duration_s))} s of ${String(Math.round(winDur))} s window.`,
     );
   if (run.coverage.rollup_invalid_rows > 0)
     coverageNotes.push(
@@ -514,20 +532,9 @@ export function rankProblems({
         : "warning";
 
     const measured: MeasuredValue[] = [];
-    if (worstDelayed?.metrics.run_delay_pct) {
-      const refVal = refMetric(reference, "run_delay_pct");
-      measured.push({
-        metric: `${worstDelayed.name} run_delay_pct`,
-        value: worstDelayed.metrics.run_delay_pct.mean,
-        unit: "%",
-        baseline_value: refVal,
-        delta:
-          refVal !== null
-            ? worstDelayed.metrics.run_delay_pct.mean - refVal
-            : null,
-        source: "schedstat",
-      });
-    } else if (runDelayMean !== null && runDelayMean > 0) {
+    // Keep process-level baselines strictly matched against process-level sums
+    // so a single thread is never subtracted from a whole-process baseline.
+    if (runDelayMean !== null && runDelayMean > 0) {
       const refVal = refMetric(reference, "run_delay_pct");
       measured.push({
         metric: "process run_delay_pct",
@@ -535,6 +542,14 @@ export function rankProblems({
         unit: "%",
         baseline_value: refVal,
         delta: refVal !== null ? runDelayMean - refVal : null,
+        source: "schedstat",
+      });
+    }
+    if (worstDelayed?.metrics.run_delay_pct) {
+      measured.push({
+        metric: `${worstDelayed.name} run_delay_pct`,
+        value: worstDelayed.metrics.run_delay_pct.mean,
+        unit: "%",
         source: "schedstat",
       });
     }
@@ -549,14 +564,22 @@ export function rankProblems({
         source: "cgroup cpu.stat",
       });
     }
-    if (worstSat?.metrics.cpu_pct) {
+    if (cpuMean !== null && cpuMean > 0 && reference) {
       const refVal = refMetric(reference, "cpu_pct");
+      measured.push({
+        metric: "process cpu_pct",
+        value: cpuMean,
+        unit: "% of 1 core",
+        baseline_value: refVal,
+        delta: refVal !== null ? cpuMean - refVal : null,
+        source: "task stat",
+      });
+    }
+    if (worstSat?.metrics.cpu_pct) {
       measured.push({
         metric: `${worstSat.name} cpu_pct`,
         value: worstSat.metrics.cpu_pct.mean,
         unit: "% of 1 core",
-        baseline_value: refVal,
-        delta: refVal !== null && cpuMean !== null ? cpuMean - refVal : null,
         source: "task stat",
       });
     }

@@ -310,6 +310,15 @@ test("missing work counts, changed quota, zero baseline, and empty histograms ne
   expect(
     result.metrics.find((m) => m.key === "cpu_ms_per_work"),
   ).toBeUndefined();
+  expect(
+    result.improvements.some(
+      (m) => m.key === "cpu_pct" || m.key === "total_cpu_s",
+    ),
+  ).toBe(false);
+  expect(result.improvements).toEqual([]);
+  expect(result.metrics.find((m) => m.key === "cpu_pct")?.verdict).toBe(
+    "unchanged",
+  );
   const mf = result.metrics.find((m) => m.key === "major_faults_per_s");
   expect(mf).toMatchObject({
     baseline_value: 0,
@@ -520,4 +529,96 @@ test("drilldownStatus marks expired day-file retention explicitly", () => {
   expect(drilldownStatus(b, { first: 900, last: 3000 }).status).toBe(
     "available",
   );
+});
+
+test("partial observation coverage and rollup truncation do not understate per-op cost or inflate throughput", () => {
+  const baseline = makeBaseline({
+    window: {
+      start: 1000,
+      end: 1600,
+      observed_first: 1000,
+      observed_last: 1600,
+      duration_s: 600,
+      observed_duration_s: 600,
+    },
+    user_context: { work_completed: 10_000, work_unit: "orders" },
+    metrics: { cpu_pct: 100, total_cpu_s: 600 },
+    coverage: { largest_observation_gap_s: 5, rollup_truncated: false },
+  });
+  const outageCandidate = makeBaseline({
+    id: "bl-outage",
+    name: "Candidate with 5-min outage",
+    window: {
+      start: 2000,
+      end: 2600,
+      observed_first: 2000,
+      observed_last: 2600,
+      duration_s: 600,
+      observed_duration_s: 300,
+    },
+    user_context: { work_completed: 10_000, work_unit: "orders" },
+    metrics: { cpu_pct: 100, total_cpu_s: 300 },
+    coverage: { largest_observation_gap_s: 300, rollup_truncated: false },
+  });
+  const outageCmp = compareRuns({ baseline, candidate: outageCandidate });
+  expect(outageCmp.comparability_warnings.map((w) => w.code)).toContain(
+    "partial_observation_coverage",
+  );
+  // Throughput divides whole-run work by full window duration (600 s), not 300 s.
+  const tput = outageCmp.metrics.find((m) => m.key === "work_throughput");
+  expect(tput?.baseline_value).toBeCloseTo(10_000 / 600, 4);
+  expect(tput?.candidate_value).toBeCloseTo(10_000 / 600, 4);
+  expect(tput?.verdict).toBe("unchanged");
+  // Per-op cost is suppressed rather than reporting a fake 50% improvement.
+  expect(
+    outageCmp.metrics.find((m) => m.key === "cpu_ms_per_work"),
+  ).toBeUndefined();
+  expect(outageCmp.improvements).toEqual([]);
+  expect(outageCmp.unsupported_claims.join(" ")).toContain("85%");
+
+  // Truncated rollups also emit history_truncated and suppress per-op cost.
+  const truncCandidate = makeBaseline({
+    id: "bl-trunc",
+    name: "Truncated candidate",
+    window: {
+      start: 2000,
+      end: 2600,
+      observed_first: 2000,
+      observed_last: 2600,
+      duration_s: 600,
+      observed_duration_s: 600,
+    },
+    user_context: { work_completed: 10_000, work_unit: "orders" },
+    metrics: { cpu_pct: 100, total_cpu_s: 400 },
+    coverage: { largest_observation_gap_s: 5, rollup_truncated: true },
+  });
+  const truncCmp = compareRuns({ baseline, candidate: truncCandidate });
+  expect(truncCmp.comparability_warnings.map((w) => w.code)).toContain(
+    "history_truncated",
+  );
+  expect(
+    truncCmp.metrics.find((m) => m.key === "cpu_ms_per_work"),
+  ).toBeUndefined();
+
+  // Minor edge gap (90% observed) scales per-op cost to full window and marks as estimate.
+  const minorGapCandidate = makeBaseline({
+    id: "bl-minor",
+    name: "Candidate with 90% coverage",
+    window: {
+      start: 2000,
+      end: 2600,
+      observed_first: 2030,
+      observed_last: 2570,
+      duration_s: 600,
+      observed_duration_s: 540,
+    },
+    user_context: { work_completed: 10_000, work_unit: "orders" },
+    metrics: { cpu_pct: 100, total_cpu_s: 540 },
+    coverage: { largest_observation_gap_s: 5, rollup_truncated: false },
+  });
+  const minorCmp = compareRuns({ baseline, candidate: minorGapCandidate });
+  const scaled = minorCmp.metrics.find((m) => m.key === "cpu_ms_per_work");
+  expect(scaled?.candidate_value).toBeCloseTo(60, 4);
+  expect(scaled?.verdict).toBe("unchanged");
+  expect(scaled?.is_estimate).toBe(true);
 });

@@ -204,13 +204,16 @@ test("select lifetime, save baseline, compare runs, swap direction, and show exp
   await screen.findByText(/Ranked diagnosis/);
   expect(screen.getByText(/Confidence:/)).toBeTruthy();
 
-  // Save as baseline with user build label and work completed.
+  // Save as baseline with fixed_work mode, build label, and work completed.
   fireEvent.click(screen.getByRole("button", { name: "Save as baseline" }));
   fireEvent.change(screen.getByLabelText("Name *"), {
     target: { value: "Before optimization" },
   });
   fireEvent.change(screen.getByLabelText("Build label (user input)"), {
     target: { value: "v1.0" },
+  });
+  fireEvent.change(screen.getByLabelText("Test mode"), {
+    target: { value: "fixed_work" },
   });
   fireEvent.change(screen.getByLabelText("Work completed (user input)"), {
     target: { value: "10000" },
@@ -220,11 +223,15 @@ test("select lifetime, save baseline, compare runs, swap direction, and show exp
   );
   await screen.findByText(/Saved baseline "Before optimization"/);
 
-  // Compare with saved baseline and swap direction.
+  // Enter candidate work context (shared with Save / Compare) and compare directly.
+  // Work count flows into the candidate so per-operation cost is computed and
+  // fixed_work does not trigger a false "Test modes differ" warning.
   fireEvent.click(
     screen.getByRole("button", { name: "Compare with baseline" }),
   );
   await screen.findByText("Run comparison");
+  expect(screen.queryByText(/Test modes differ/)).toBeNull();
+  expect(screen.getByText(/CPU cost per requests/)).toBeTruthy();
   expect(
     screen.getAllByText(/Recordings expired — summary usable/).length,
   ).toBeGreaterThan(0);
@@ -235,4 +242,196 @@ test("select lifetime, save baseline, compare runs, swap direction, and show exp
     screen.getByRole("button", { name: "Swap baseline & candidate" }),
   );
   expect(screen.getByText("Run comparison")).toBeTruthy();
+});
+
+test("Compare with baseline against a fixed_work baseline with unentered candidate mode does not emit a false Test modes differ warning", async () => {
+  const savedBaseline = {
+    id: "bl-fw",
+    schema_version: 1,
+    created_at: 2000,
+    name: "Fixed-work baseline",
+    target_key: "app1/orders",
+    identity: {
+      host: "app1",
+      target: "orders",
+      session: "101",
+      pid: 4200,
+      process_start: 1000,
+      started_at: 1000,
+      executable: "/usr/bin/orders",
+      command: "/usr/bin/orders",
+      cpus_allowed: "0-3",
+      cgroup_quota_us: 200000,
+      cgroup_period_us: 100000,
+      cgroup_memory_max_bytes: null,
+    },
+    window: {
+      start: 1000,
+      end: 1060,
+      observed_first: 1000,
+      observed_last: 1060,
+      duration_s: 60,
+      observed_duration_s: 60,
+      straddles_start: false,
+      straddles_end: false,
+    },
+    user_context: {
+      build_label: "v1.0",
+      workload: "10k batch",
+      goal: "cpu_cost",
+      test_mode: "fixed_work",
+      concurrency: 4,
+      offered_load: null,
+      work_completed: 10000,
+      work_unit: "requests",
+      errors: 0,
+      phases: null,
+    },
+    metrics: {
+      cpu_pct: 100,
+      total_cpu_s: 60,
+      run_delay_pct: 10,
+      peak_rss_bytes: 100 * 2 ** 20,
+      weighting: "rollup_time_weighted",
+      switch_source: "schedstat",
+      thread_lifetimes: 2,
+    },
+    coverage: {
+      replay_snapshots: 12,
+      largest_observation_gap_s: 5,
+      rollup_valid_rows: 12,
+      rollup_invalid_rows: 0,
+      rollup_missing_samples: 0,
+      rollup_truncated: false,
+      short_lived_threads: 0,
+      resource_readings: 12,
+      resource_truncated: false,
+      peak_packet_loss_pct: 0,
+      pipeline_ring_drops: 0,
+      unknowns: [],
+    },
+    groups: [],
+    series: [{ elapsed_s: 0, cpu_pct: 100 }],
+    pipeline: null,
+  };
+  const fetch = vi.fn((url: string) => {
+    const parsed = new URL(url, "http://test");
+    if (parsed.pathname === "/api/sessions") {
+      return Promise.resolve(
+        Response.json({
+          window_s: 5,
+          truncated: false,
+          read_error: false,
+          sessions: [
+            {
+              session: "202",
+              host: "app1",
+              target: "orders",
+              target_key: "app1/orders",
+              pid: 4300,
+              process_start: 2000,
+              first_seen: 2000,
+              first_ts: 2000,
+              last_ts: 2060,
+              rollup_rows: 12,
+              valid_rollups: 12,
+              invalid_rollups: 0,
+              samples: 120,
+              expected_samples: 120,
+              thread_lifetimes: 2,
+              resource_samples: 12,
+              peak_rss_bytes: 100 * 2 ** 20,
+              has_pipeline: false,
+              exit: null,
+            },
+          ],
+        }),
+      );
+    }
+    if (parsed.pathname === "/api/baselines") {
+      const id = parsed.searchParams.get("id");
+      if (id === "bl-fw") return Promise.resolve(Response.json(savedBaseline));
+      return Promise.resolve(
+        Response.json({
+          baselines: [savedBaseline],
+          max_baselines: 100,
+          max_bytes: 262144,
+          read_errors: 0,
+        }),
+      );
+    }
+    if (parsed.pathname === "/api/replay") {
+      const at = Number(parsed.searchParams.get("at"));
+      return Promise.resolve(
+        Response.json({
+          first: 2000,
+          last: 2060,
+          snapshot: {
+            ...view(),
+            recorded_at: Math.min(2060, Math.max(2000, at - 1)),
+            health: {
+              ...view().health,
+              session: "202",
+              pid: 4300,
+              last_seen: 2060,
+            },
+            threads: [
+              {
+                tid: 10,
+                generation: 1,
+                name: "worker-1",
+                group: "workers",
+                cpu_pct: 60,
+                run_delay_pct: 2,
+                switches_per_s: 200,
+                state: "running",
+                last_sample: 2050,
+              },
+            ],
+          },
+        }),
+      );
+    }
+    return Promise.resolve(
+      Response.json({ error: "not found" }, { status: 404 }),
+    );
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  render(
+    <PerformanceProfile
+      targetKey="app1/orders"
+      opened={1}
+      onInspect={vi.fn()}
+    />,
+  );
+  const lifetimeSelect = await screen.findByLabelText("Process lifetime");
+  const option = lifetimeSelect.querySelectorAll("option")[1];
+  fireEvent.change(lifetimeSelect, { target: { value: option?.value ?? "" } });
+  await screen.findByText(/Ranked diagnosis/);
+
+  // Compare immediately without entering candidate context: no false Test modes differ.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Compare with baseline" }),
+  );
+  await screen.findByText("Run comparison");
+  expect(screen.queryByText(/Test modes differ/)).toBeNull();
+
+  // Go back to Inspect & diagnose, set candidate work count via Set run context, re-compare -> per-op cost appears!
+  fireEvent.click(screen.getByRole("tab", { name: "Inspect & diagnose" }));
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Set run context (build / work count)",
+    }),
+  );
+  fireEvent.change(screen.getByLabelText("Work completed (user input)"), {
+    target: { value: "10000" },
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Compare with baseline" }),
+  );
+  expect(
+    (await screen.findAllByText(/CPU cost per requests/)).length,
+  ).toBeGreaterThan(0);
+  expect(screen.queryByText(/Test modes differ/)).toBeNull();
 });

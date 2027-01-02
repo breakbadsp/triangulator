@@ -4958,28 +4958,52 @@ void TestSessionsAndRollupSummary()
                                 true, 40.0, std::nullopt, 250, 0))
               .has_value(),
           "insert fallback session");
-  Require(storage
-              ->Rollup(make_row(86420.0, "201", 10, 1, "worker-1", "workers",
-                                true, 30.0, 2.0, 100, 0))
-              .has_value(),
-          "insert restarted session");
-  Require(storage->Flush(86425.0).has_value(), "flush day files");
+  // Session 201: 10 sequential non-overlapping recycled worker lifetimes at
+  // 50% CPU each -> per-timestamp group aggregate must average 50%, not 500%.
+  for (int idx = 0; idx < 10; ++idx)
+  {
+    Require(storage
+                ->Rollup(make_row(86420.0 + idx * 5.0, "201", 100 + idx, 1,
+                                  std::format("pool-{}", idx), "pool", true,
+                                  50.0, 2.0, 100, 0))
+                .has_value(),
+            "insert sequential recycled worker");
+  }
+  // Pipeline stage rows for sessions 101 and 201 in the same window verify
+  // session-scoped PipelineHistory filtering (R1-4).
+  PipelineStageRow pipe_101;
+  pipe_101.ts_ = 86400.0;
+  pipe_101.session_ = "101";
+  pipe_101.pipeline_name_ = "orders";
+  pipe_101.stage_id_ = 1;
+  pipe_101.name_ = "match";
+  pipe_101.enqueued_delta_ = 1000;
+  pipe_101.exited_delta_ = 1000;
+  Require(storage->PipelineStage(pipe_101).has_value(), "insert pipe 101");
+  PipelineStageRow pipe_201 = pipe_101;
+  pipe_201.ts_ = 86420.0;
+  pipe_201.session_ = "201";
+  pipe_201.enqueued_delta_ = 7000;
+  pipe_201.exited_delta_ = 7000;
+  Require(storage->PipelineStage(pipe_201).has_value(), "insert pipe 201");
+
+  Require(storage->Flush(86480.0).has_value(), "flush day files");
   Require(storage->Close().has_value(), "close storage");
 
   const TargetFilter filter{"app1", "orders", "", false};
-  const auto listed = ListSessions(dir, 86380.0, 86430.0, 5.0, filter);
+  const auto listed = ListSessions(dir, 86380.0, 86480.0, 5.0, filter);
   const auto& sessions = Field(listed, "sessions").AsArray();
   Require(sessions.size() == 3, "three sessions discovered across midnight");
 
   const auto summary =
-      RollupSummary(dir, 86390.0, 86425.0, 5.0, std::nullopt, 200, 20, filter);
+      RollupSummary(dir, 86390.0, 86475.0, 5.0, std::nullopt, 200, 20, filter);
   const auto& sum_sessions = Field(summary, "sessions").AsArray();
   Require(sum_sessions.size() == 3, "rollup summary keeps sessions separate");
 
-  // Find session 101 and verify short-lived worker + excluded transition
-  // timestamp.
+  // Find sessions 101, 102, and 201.
   const Json* s101 = nullptr;
   const Json* s102 = nullptr;
+  const Json* s201 = nullptr;
   for (const auto& entry : sum_sessions)
   {
     if (Field(entry, "session").AsString() == "101")
@@ -4990,8 +5014,13 @@ void TestSessionsAndRollupSummary()
     {
       s102 = &entry;
     }
+    if (Field(entry, "session").AsString() == "201")
+    {
+      s201 = &entry;
+    }
   }
-  Require(s101 != nullptr && s102 != nullptr, "found sessions 101 and 102");
+  Require(s101 != nullptr && s102 != nullptr && s201 != nullptr,
+          "found sessions 101, 102, and 201");
   Require(Field(*s101, "short_lived_threads").AsInt() == 1,
           "short-lived worker counted in session 101");
   Require(Field(*s101, "excluded_transition_timestamps").AsInt() == 1,
@@ -5013,6 +5042,27 @@ void TestSessionsAndRollupSummary()
           "fallback mode populates voluntary switches");
   Require(Field(Field(*s102, "totals"), "run_delay_pct").IsNull(),
           "fallback mode leaves run_delay_pct null");
+
+  // Session 201 sequential recycled pool workers: 10 lifetimes at 50% CPU each
+  // running one at a time -> role group mean is 50%, not 500%.
+  const auto& s201_groups = Field(*s201, "groups").AsArray();
+  Require(s201_groups.size() == 1, "one role group in session 201");
+  Require(Field(s201_groups[0], "role").AsString() == "pool:pool",
+          "role key combines group and stripped family");
+  Require(Field(s201_groups[0], "thread_lifetimes").AsInt() == 10,
+          "all 10 recycled lifetimes counted");
+  RequireNear(Field(Field(Field(s201_groups[0], "metrics"), "cpu_pct"), "mean")
+                  .AsNumber(),
+              50.0, "sequential lifetimes do not sum across time");
+
+  // Session-filtered PipelineHistory returns only session 101's 1000 exits.
+  const auto pipe_only_101 = PipelineHistory(dir, 86380.0, 86480.0, 5.0, filter,
+                                             std::string_view{"101"});
+  Require(Field(pipe_only_101, "session").AsString() == "101",
+          "pipeline history echoes session filter");
+  const auto& p_stages = Field(pipe_only_101, "stages").AsArray();
+  Require(p_stages.size() == 1 && Field(p_stages[0], "exited").AsInt() == 1000,
+          "pipeline history excludes session 201 exits");
 
   std::filesystem::remove_all(dir, ignored);
 }

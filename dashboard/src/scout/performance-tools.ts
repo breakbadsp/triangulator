@@ -70,10 +70,14 @@ function baselineIdInput(value: unknown): string {
 }
 
 function parseOptionalUserContext(value: unknown): RunUserContext {
-  if (!object(value)) return { goal: "general", test_mode: "fixed_duration" };
+  if (!object(value)) return { goal: "general", test_mode: null };
   const goal = value.goal === undefined ? "general" : goalInput(value.goal);
-  const testMode: TestMode =
-    value.test_mode === "fixed_work" ? "fixed_work" : "fixed_duration";
+  const testMode: TestMode | null =
+    value.test_mode === "fixed_work"
+      ? "fixed_work"
+      : value.test_mode === "fixed_duration"
+        ? "fixed_duration"
+        : null;
   const num = (v: unknown) =>
     typeof v === "number" && Number.isFinite(v) ? v : null;
   const str = (v: unknown) =>

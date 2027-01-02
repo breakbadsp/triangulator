@@ -301,3 +301,159 @@ test("fullRecordedProfile merges rollup-discovered short-lived workers and resou
   expect(run?.context.rss_bytes?.peak).toBe(75 * 2 ** 20);
   expect(run?.observed_thread_sums.cpu_pct?.mean).toBe(55);
 });
+
+test("sequential recycled thread lifetimes and missing generations do not sum group CPU across time", () => {
+  // 60 sequential non-overlapping lifetimes, one worker active per frame at 50% CPU.
+  const recycledFrames = Array.from({ length: 60 }, (_, i) => {
+    const at = 1000 + i;
+    return {
+      ...frame(at, 100 + i, at, "s1", 1),
+      threads: [
+        {
+          name: `worker-${String(i)}`,
+          group: "workers",
+          tid: 200 + i,
+          generation: 1,
+          cpu_pct: 50,
+          user_pct: 40,
+          system_pct: 10,
+          run_delay_pct: 2,
+          switches_per_s: 100,
+          major_faults_per_s: 0,
+          state: "running",
+          last_sample: at,
+        },
+      ],
+    };
+  });
+  const recycledRun = profile(recycledFrames, {
+    start: 1000,
+    end: 1060,
+  }).runs[0];
+  expect(recycledRun?.groups).toHaveLength(1);
+  expect(recycledRun?.groups[0]).toMatchObject({
+    role: "workers:worker",
+    thread_lifetimes: 60,
+  });
+  expect(recycledRun?.groups[0]?.cpu_pct).toBeCloseTo(50, 4);
+
+  // Observations without a generation ID also must not sum across frames.
+  const noGenFrames = Array.from({ length: 60 }, (_, i) => {
+    const at = 2000 + i;
+    return {
+      ...frame(at, 100 + i, at, "s2", 1),
+      threads: [
+        {
+          name: "worker-1",
+          group: "workers",
+          tid: 1,
+          cpu_pct: 50,
+          run_delay_pct: 2,
+          switches_per_s: 100,
+          major_faults_per_s: 0,
+          state: "running",
+          last_sample: at,
+        },
+      ],
+    };
+  });
+  const noGenRun = profile(noGenFrames, { start: 2000, end: 2060 }).runs[0];
+  expect(noGenRun?.groups[0]?.cpu_pct).toBeCloseTo(50, 4);
+});
+
+test("session filter in a two-session window never mixes unfiltered pipeline history across restarts", async () => {
+  const s1Frame = frame(1010, 100, 1010, "101", 1);
+  const s2Frame = frame(1050, 200, 1050, "202", 1);
+  const makePipePayload = (session: string | null) => ({
+    available: true,
+    pipeline_name: "orders",
+    ...(session !== null ? { session } : {}),
+    bucket_s: 5,
+    truncated: false,
+    ring_drops: 0,
+    bucket_edges: [{ lo_ns: 0, hi_ns: 1000 }],
+    stages: [
+      {
+        id: 1,
+        name: "match",
+        enqueued: 5000,
+        exited: 5000,
+        dropped: 0,
+        rate_hz: 50,
+        sla_ns: 10000,
+        sla_breaches: 0,
+        max_queue_depth: 2,
+        wait: {
+          count: 10,
+          p50_ns: 100,
+          p95_ns: 200,
+          p99_ns: 300,
+          p999_ns: 400,
+          max_ns: 500,
+          mean_ns: 150,
+          buckets: [10],
+        },
+        svc: {
+          count: 10,
+          p50_ns: 100,
+          p95_ns: 200,
+          p99_ns: 300,
+          p999_ns: 400,
+          max_ns: 500,
+          mean_ns: 150,
+          buckets: [10],
+        },
+      },
+    ],
+  });
+
+  // Case A: older collector ignores ?session= and returns unfiltered pipeline (no session field).
+  let seenPipePath = "";
+  const unfiltered = await fullRecordedProfile(
+    { start: 1000, end: 1100 },
+    (path) => {
+      if (path.startsWith("/api/replay?")) {
+        const at = Number(new URL(path, "http://test").searchParams.get("at"));
+        return Promise.resolve({
+          first: 1000,
+          last: 1100,
+          interval_s: 1,
+          snapshot: at > 1050 ? s2Frame : s1Frame,
+        });
+      }
+      if (path.startsWith("/api/pipeline/history?")) {
+        seenPipePath = path;
+        return Promise.resolve(makePipePayload(null));
+      }
+      return Promise.reject(Error("404"));
+    },
+    { session: "101", includeRollups: false, includeResources: false },
+  );
+  expect(seenPipePath).toContain("session=101");
+  expect(unfiltered.runs).toHaveLength(1);
+  expect(unfiltered.runs[0]?.session).toBe("101");
+  expect(unfiltered.runs[0]?.pipeline).toBeNull();
+
+  // Case B: updated collector echoes session="101" -> pipeline is attached safely.
+  const filtered = await fullRecordedProfile(
+    { start: 1000, end: 1100 },
+    (path) => {
+      if (path.startsWith("/api/replay?")) {
+        const at = Number(new URL(path, "http://test").searchParams.get("at"));
+        return Promise.resolve({
+          first: 1000,
+          last: 1100,
+          interval_s: 1,
+          snapshot: at > 1050 ? s2Frame : s1Frame,
+        });
+      }
+      if (path.startsWith("/api/pipeline/history?")) {
+        return Promise.resolve(makePipePayload("101"));
+      }
+      return Promise.reject(Error("404"));
+    },
+    { session: "101", includeRollups: false, includeResources: false },
+  );
+  expect(filtered.runs).toHaveLength(1);
+  expect(filtered.runs[0]?.pipeline?.stages[0]?.exited).toBe(5000);
+});
