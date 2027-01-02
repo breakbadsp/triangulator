@@ -144,29 +144,28 @@ The order is proposed. Tool names, storage choices and thresholds are open.
 
 ### REQ-0025: Give agents access to performance measurements
 
-Status: Owner decision. Brainstorm the first useful answer before implementation.
+Status: Initial dashboard and Scout profiles use existing recordings. Deep
+profiling is deferred to REQ-0030. The remaining coverage goals below
+are proposals.
 
 **User question.** “What are my busiest threads doing now, and how did
 their CPU time, scheduling delays, switches and page faults look during
 yesterday's load test?” An agent should be able to answer without knowing
 the SQLite schema, fetching every recording or guessing what a value means.
 
-**Starting point.** Scout already has [live assessments and history
-tools](../README.md#ask-an-ai-agent). Historical queries cover CPU, run
-delay and read/write rates. Discovery inspects up to 64 recordings and
-64 session/thread pairs per window. A late-starting worker can be absent
-from the result. Replay snapshots, resource samples and memory summaries
-carry additional evidence at different cadences. Raw ticks are optional.
+**Current behavior.** [Profile](../README.md#performance-profiles) and
+Scout's `performance_profile` share one summary with thread and metric
+detail. Start and End mark a range in the existing recordings. The profile
+checks up to 64 snapshots spread across a window and includes all observed
+thread lifetimes. It can miss short-lived workers between snapshots.
+The separate rollup tools still discover at most 64 session/thread pairs.
+Raw ticks are optional.
 
-**Questions for the first discussion**
+**Follow-up questions**
 
-- Which question should one call answer? Compare a compact process summary
-  with drill-down by metric and thread against extending the existing
-  `timeseries` and `top_threads` calls alone. Sketch the answer on a
-  healthy process and on a busy one with incomplete recordings.
-- Which measurements deserve the first release? For each, identify its
-  source, scope, units, sampling interval, valid aggregation and availability
-  in live views, historical rollups and replay. Check older recordings too.
+- How often do recording gaps, slow memory updates or missing fields in
+  older recordings prevent a useful answer? Which gaps can the existing
+  rollups and resource history fill without mixing scopes?
 - Can the existing read-only interfaces give adequate coverage and query
   cost for a long window or a large thread pool? Identify what remains
   unknowable before proposing new collection or storage.
@@ -317,7 +316,7 @@ unavailable baseline in dashboard help and manual QA cases.
 
 ### REQ-0030: Evaluate gaps that need profiling
 
-Status: Owner decision. Revisit after trying REQ-0025 through REQ-0029.
+Status: Deferred. Revisit optional deep profiling after trying REQ-0025 through REQ-0029.
 
 **Decision to make.** Which frequently unanswered questions justify
 collecting more evidence? Record examples where a diagnosis stops at a

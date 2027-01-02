@@ -1,3 +1,4 @@
+import { PerformanceProfile } from "./components/PerformanceProfile";
 import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import { getJson } from "./api/client";
 import { parseLive } from "./api/replay";
@@ -303,6 +304,21 @@ function TargetPage({ page }: { page: Extract<Page, { kind: "target" }> }) {
                 setTimelineSeen(true);
               }}
               past={past}
+            />
+            <PerformanceProfile
+              recordedAt={
+                mode.kind === "recorded" ? view?.recorded_at : undefined
+              }
+              onInspect={(at) => {
+                void display.inspect(at).then((opened) => {
+                  if (opened) {
+                    closeThread();
+                    document
+                      .getElementById("overview")
+                      ?.scrollIntoView({ behavior: "smooth" });
+                  }
+                });
+              }}
             />
             <Pipeline
               available={Boolean(view?.pipeline_available)}

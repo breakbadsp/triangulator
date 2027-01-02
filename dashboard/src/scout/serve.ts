@@ -1,3 +1,4 @@
+import { profileTool } from "./profile-tool";
 // tri-scout serve: the MCP server on stdio. It reads the [scout] switch at
 // start and before each tool call, and sends only GET requests, one at a
 // time, to endpoints that the dashboard already reads.
@@ -88,6 +89,7 @@ function scoutTools(collectorUrl: () => string): Tool[] {
   const now = () => Date.now() / 1000;
   return [
     ...historyTools((path) => getJson(`${collectorUrl()}${path}`)),
+    profileTool((path) => getJson(`${collectorUrl()}${path}`), fleet),
     {
       name: "list_targets",
       description:

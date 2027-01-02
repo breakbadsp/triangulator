@@ -23,7 +23,7 @@ const MAX_THREADS = 64;
 const MAX_RECORDINGS = 64;
 const MAX_POINTS = 100;
 
-function windowInput(value: unknown): Window {
+export function windowInput(value: unknown): Window {
   if (
     !object(value) ||
     !finite(value.start) ||
@@ -199,7 +199,7 @@ function bounded(result: object, rows: object[]) {
     rows.pop();
   }
 }
-const windowSchema = {
+export const windowSchema = {
   type: "object",
   required: ["start", "end"],
   properties: {

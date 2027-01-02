@@ -173,6 +173,7 @@ test("status_now gives the target page assessment with data completeness, using 
     "timeseries",
     "top_threads",
     "compare",
+    "performance_profile",
     "list_targets",
     "status_now",
     "list_incidents",
@@ -319,4 +320,101 @@ test("turning the switch off ends a running session at its next tool call", asyn
     [2, true],
   ]);
   expect(requests).toEqual(["GET /api/fleet"]);
+});
+
+test("live performance profiles page and focus on workers within the byte limit", async () => {
+  const busy = live(100);
+  const threads = Array.from({ length: 100 }, (_, i) => ({
+    name: "worker",
+    tid: i + 1,
+    generation: 1,
+    cpu_pct: i,
+    user_pct: i,
+    system_pct: 0,
+    switches_per_s: 100 - i,
+    run_delay_pct: 0,
+    read_bps: 42,
+    write_bps: 50,
+    major_faults_per_s: 0,
+  }));
+  const { port, requests } = await collector({
+    list: {
+      targets: [target("orders", { access: "limited", throttled: true })],
+    },
+    live: { orders: { ...busy, threads } },
+  });
+  const query = (id: number, args: object) =>
+    call(id, "performance_profile", { target: "orders", ...args });
+  const run = await session(config(enabled(port)), [
+    query(1, {}),
+    query(2, { detail: true, offset: 3 }),
+    query(3, { tid: 4 }),
+    query(4, { metric: "timeslices_per_s" }),
+    query(5, { window: { start: 100, end: 100 } }),
+  ]);
+  const read = (i: number) =>
+    JSON.parse(resultText(run.replies[i])) as {
+      threads: { tid: number }[];
+      next_offset: number;
+    };
+  expect(read(0)).toMatchObject({
+    source: "live fleet",
+    thread_count: 100,
+    access: "limited",
+    sampler_throttled: true,
+    next_offset: 3,
+  });
+  expect(read(0).threads[0]?.tid).toBe(100);
+  expect(read(1).threads[0]?.tid).toBe(97);
+  expect(Buffer.byteLength(resultText(run.replies[1]))).toBeLessThanOrEqual(
+    16384,
+  );
+  expect(read(2).threads.map((t) => t.tid)).toEqual([4]);
+  expect(read(3).threads[0]?.tid).toBe(1);
+  expect(run.replies[4]?.result?.isError).toBe(true);
+  expect(requests).toEqual(Array<string>(4).fill("GET /api/fleet"));
+});
+
+test("historical performance profiles use exact target replay and report missing memory baselines", async () => {
+  const snapshot = {
+    ...live(40),
+    recorded_at: 100,
+    threads: [
+      {
+        tid: 7,
+        generation: 2,
+        name: "worker",
+        run_delay_pct: null,
+        switches_per_s: 100,
+      },
+    ],
+    memory: memorySummary({ minor_faults: 200 }, { pid: 7, updated: 100 }),
+  };
+  const { port, requests } = await collector({
+    first: 100,
+    last: 100,
+    interval_s: 1,
+    snapshot,
+  });
+  const run = await session(config(enabled(port)), [
+    call(1, "performance_profile", {
+      target: "host/orders",
+      window: { start: 100, end: 101 },
+    }),
+  ]);
+  expect(JSON.parse(resultText(run.replies[0]))).toMatchObject({
+    source: "sampled replay",
+    recordings: 1,
+    coverage: "unknown",
+    minor_faults: { n: 1, per_s: null },
+    observed_thread_sums: { voluntary_switches_per_s: { mean: 100 } },
+  });
+  expect(requests).toHaveLength(2);
+  expect(
+    requests.every(
+      (path) =>
+        path.startsWith("GET /api/replay?") &&
+        path.includes("target=host%2Forders"),
+    ),
+  ).toBe(true);
 });

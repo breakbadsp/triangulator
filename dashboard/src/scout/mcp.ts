@@ -24,7 +24,7 @@ const INSTRUCTIONS =
   "Triangulator dashboard shows them. Each target has a data object. State " +
   "its gaps in the answer: a target that is not live, an unreadable view, " +
   "limited access (no I/O or wait channels), a throttled sampler, packet " +
-  "loss, or an old last sample.";
+  "loss, or an old last sample. For performance measurements use performance_profile with an exact target key. Omit window for live data, or give a recorded interval. Report sampling limits and missing data.";
 
 type Id = string | number;
 type Reply =

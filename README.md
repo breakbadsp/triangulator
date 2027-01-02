@@ -484,6 +484,21 @@ browser. They can miss brief problems and are computed again after a page
 reload.
 [Recording and replay limits](docs/measurement-limits.md#sampling-and-history)
 
+## Performance profiles
+
+On a target page, select **Profile** → **Start profiling**, run the workload,
+then **End profiling**. Keep the tab open while timing the run. For a past
+run, enter local **From** and **To** times and select **View profile**.
+Select a finding or a thread peak to inspect its recording. Multiple process
+sessions appear separately.
+
+The profile uses existing recordings and leaves sampling unchanged. Up to
+64 observations span the interval. Means give each available reading equal
+weight. A peak is the highest observed value and brief events can be missed.
+Thread rates cover preceding work, which can start before the chosen range.
+Process fault rates need two distinct memory updates in the same session.
+A missing value appears as a dash. Recording must be enabled during the run.
+
 ## Ask an AI agent
 
 `tri-scout` is an optional program that gives an LLM client, such as Claude
@@ -511,12 +526,20 @@ the LLM. Triangulator holds no API key and calls no LLM. `make all`,
    From another machine, use `ssh collector-host node /path/to/tri-scout.mjs serve`
    as the command.
 
-`tri-scout serve` exposes seven read-only MCP tools:
+`tri-scout serve` exposes eight read-only MCP tools:
 
 - **Live status:** `list_targets` and `status_now`. Ask, for example, "Is
   something wrong with my processes now?". `status_now` fetches stored resource
   samples (`/api/resources`) per target so its verdicts and findings match a
   process's **Summary** page (including RSS growth), and states data gaps.
+- **Performance profiles** use `performance_profile(target)` for live
+  measurements. Add `window: {start, end}` in Unix seconds for the dashboard
+  profile over a recorded interval, end exclusive. Use the exact key from
+  `list_targets`. Set `detail: true` for larger pages, pass `next_offset` as
+  `offset` for additional threads and `next_run` as `run` for another session.
+  Filter by `tid` or order by a peak `metric` such as `timeslices_per_s`.
+  A live snapshot gives cumulative process fault counters. Select an interval
+  with multiple memory updates for rates.
 - **Recorded history:** `timeseries(target, thread?, metric, window, step?)`,
   `top_threads(target, metric, window, n)`, and `compare(target, window_a,
   window_b)`. Use an exact target key from `list_targets`. Windows use
@@ -679,8 +702,8 @@ recorded execution result.
 | PASSED | 15 | - |
 | FAILED | 1 | QA-154 |
 | BLOCKED | 16 | QA-126, QA-127, QA-128, QA-129, QA-130, QA-131, QA-132, QA-133, QA-005, QA-102, QA-104, QA-105, QA-109, QA-112, QA-113, QA-118 |
-| NOT_RUN | 131 | QA-171, QA-170, QA-169, QA-168, QA-167, QA-166, QA-165, QA-164, QA-163, QA-162, QA-161, QA-160, QA-159, QA-158, QA-157, QA-156, QA-155, QA-153, QA-152, QA-151, QA-150, QA-149, QA-148, QA-147, QA-146, QA-145, QA-144, QA-143, QA-142, QA-141, QA-123, QA-124, QA-125, QA-134, QA-135, QA-136, QA-137, QA-138, QA-139, QA-140, QA-004, QA-006, QA-007, QA-008, QA-009, QA-010, QA-011, QA-012, QA-013, QA-014, QA-015, QA-016, QA-017, QA-018, QA-019, QA-020, QA-021, QA-022, QA-023, QA-024, QA-025, QA-026, QA-028, QA-029, QA-030, QA-031, QA-032, QA-033, QA-034, QA-035, QA-036, QA-037, QA-038, QA-039, QA-045, QA-046, QA-047, QA-048, QA-049, QA-050, QA-051, QA-052, QA-053, QA-054, QA-055, QA-056, QA-057, QA-058, QA-059, QA-060, QA-061, QA-062, QA-063, QA-064, QA-065, QA-067, QA-068, QA-069, QA-070, QA-071, QA-072, QA-073, QA-074, QA-075, QA-076, QA-077, QA-078, QA-079, QA-080, QA-081, QA-082, QA-083, QA-084, QA-085, QA-086, QA-087, QA-088, QA-089, QA-090, QA-091, QA-092, QA-093, QA-094, QA-095, QA-096, QA-098, QA-099, QA-100, QA-107, QA-121, QA-122 |
-| **Total** | **163** | |
+| NOT_RUN | 133 | QA-174, QA-173, QA-171, QA-170, QA-169, QA-168, QA-167, QA-166, QA-165, QA-164, QA-163, QA-162, QA-161, QA-160, QA-159, QA-158, QA-157, QA-156, QA-155, QA-153, QA-152, QA-151, QA-150, QA-149, QA-148, QA-147, QA-146, QA-145, QA-144, QA-143, QA-142, QA-141, QA-123, QA-124, QA-125, QA-134, QA-135, QA-136, QA-137, QA-138, QA-139, QA-140, QA-004, QA-006, QA-007, QA-008, QA-009, QA-010, QA-011, QA-012, QA-013, QA-014, QA-015, QA-016, QA-017, QA-018, QA-019, QA-020, QA-021, QA-022, QA-023, QA-024, QA-025, QA-026, QA-028, QA-029, QA-030, QA-031, QA-032, QA-033, QA-034, QA-035, QA-036, QA-037, QA-038, QA-039, QA-045, QA-046, QA-047, QA-048, QA-049, QA-050, QA-051, QA-052, QA-053, QA-054, QA-055, QA-056, QA-057, QA-058, QA-059, QA-060, QA-061, QA-062, QA-063, QA-064, QA-065, QA-067, QA-068, QA-069, QA-070, QA-071, QA-072, QA-073, QA-074, QA-075, QA-076, QA-077, QA-078, QA-079, QA-080, QA-081, QA-082, QA-083, QA-084, QA-085, QA-086, QA-087, QA-088, QA-089, QA-090, QA-091, QA-092, QA-093, QA-094, QA-095, QA-096, QA-098, QA-099, QA-100, QA-107, QA-121, QA-122 |
+| **Total** | **165** | |
 <!-- qa-summary:end -->
 
 [All case results](docs/qa/test-cases.md#current-results) ·

@@ -1026,6 +1026,7 @@ test("dashboard has one source button per section and none on labels or controls
   const ids = [
     "overview",
     "timeline",
+    "performance-profile",
     "threads-section",
     "resources",
     "memory-map",

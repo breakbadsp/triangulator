@@ -1,0 +1,135 @@
+.performance-profile .help-anchor {
+  display: flex;
+  justify-content: space-between;
+}
+.performance-profile h2,
+.performance-profile h3 {
+  margin: 0;
+}
+.profile-controls,
+.performance-profile form,
+.performance-profile label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.profile-controls,
+.performance-profile details {
+  margin: 16px 0;
+}
+.performance-profile input,
+.performance-profile select {
+  max-width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.profile-note {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.profile-summary,
+.profile-peaks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr));
+  gap: 10px;
+}
+.profile-summary span,
+.profile-peaks button {
+  padding: 12px;
+  background: var(--surface-2);
+  text-align: left;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--ink-2);
+  white-space: normal;
+}
+.profile-summary strong,
+.profile-peaks strong {
+  display: block;
+  font-size: 21px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  margin: 4px 0;
+}
+.profile-peaks button:hover,
+.profile-findings button:hover {
+  background: var(--accent-wash);
+}
+.profile-findings {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+  max-height: 230px;
+  overflow: auto;
+}
+.profile-findings button {
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.profile-findings strong {
+  display: block;
+  margin-bottom: 4px;
+}
+.profile-findings .critical {
+  color: var(--critical);
+}
+.profile-findings .serious {
+  color: var(--serious);
+}
+.profile-findings .warning {
+  color: var(--warning);
+}
+.performance-profile summary {
+  cursor: pointer;
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.profile-scroll {
+  max-height: 420px;
+  overflow: auto;
+  margin: 10px 0;
+}
+.performance-profile table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: right;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.performance-profile th,
+.performance-profile td {
+  white-space: nowrap;
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.performance-profile th:first-child {
+  text-align: left;
+  position: sticky;
+  left: 0;
+  background: var(--surface);
+}
+.performance-profile thead th {
+  background: var(--surface-2);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.performance-profile thead th:first-child {
+  z-index: 2;
+}
+.performance-profile td button {
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
+}
+.performance-profile td button:hover {
+  text-decoration: underline;
+}

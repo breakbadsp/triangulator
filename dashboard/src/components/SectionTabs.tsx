@@ -7,6 +7,7 @@ export interface Section {
 export const sections: readonly Section[] = [
   { id: "overview", label: "Summary" },
   { id: "timeline", label: "Timeline" },
+  { id: "performance-profile", label: "Profile" },
   { id: "threads-section", label: "Threads" },
   { id: "resources", label: "Resources" },
   { id: "memory-map", label: "Memory" },
